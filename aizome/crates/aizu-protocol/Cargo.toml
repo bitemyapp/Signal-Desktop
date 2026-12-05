@@ -1,0 +1,19 @@
+[package]
+name = "aizu-protocol"
+description = "Typed IPC protocol and process supervisor for Aizu's headless Signal-Desktop core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aizu-keyring.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

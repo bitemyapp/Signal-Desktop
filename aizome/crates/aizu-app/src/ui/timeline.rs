@@ -1,0 +1,706 @@
+//! Center message timeline: conversation header, collapsible in-chat FTS5 search,
+//! date separators, smart sender grouping, quoted replies, inline media/files/links,
+//! interactive reaction pills, delivery/read checkmarks, context menus, and a
+//! floating "↓ Latest" jump pill.
+
+use std::collections::BTreeMap;
+
+use aizome_kit::{column, prelude::*, row, stack};
+use aizu_protocol::{ConversationKind, MessageStatus, WireAttachment, WireConversation, WireMessage};
+
+use crate::format::{
+    day_key, format_bytes, format_date_divider, format_duration_ms, format_expire_timer, format_message_time,
+    signal_accent_color,
+};
+use crate::state::{AizuState, Msg};
+use crate::ui::composer::view_composer;
+use crate::ui::sidebar::avatar_tile;
+
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
+
+pub fn view_conversation_pane(state: &AizuState) -> Element<Msg> {
+    let Some(convo) = state.active_conversation() else {
+        return view_empty_stage();
+    };
+
+    let header = view_header(state, convo);
+    let search_bar: Element<Msg> = if state.in_chat_search_open { view_in_chat_search(state) } else { space(0.0) };
+
+    let timeline_stage = view_timeline_stage(state, convo);
+    let composer = view_composer(state, convo);
+
+    let pane = column![header, search_bar, timeline_stage, composer].width(Fill).height(Fill);
+
+    // Drag files anywhere onto the active conversation to attach them immediately!
+    mouse_area(pane)
+        .on_drop(|d: Dropped| {
+            let paths: Vec<_> =
+                d.urls.into_iter().filter_map(|u| u.strip_prefix("file://").map(percent_decode_path)).collect();
+            Msg::DropFiles(paths)
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+fn percent_decode_path(raw: &str) -> std::path::PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(s, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::path::PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn view_empty_stage() -> Element<Msg> {
+    container(
+        column![
+            icon(Icon::MessageSquare).size(32.0).role(Role::Text3),
+            text("Select a conversation").size(16.0).semibold().role(Role::Text2),
+            row![
+                text("Press").size(12.5).role(Role::Text3),
+                keycap("❖K"),
+                text("to jump to any chat, or").size(12.5).role(Role::Text3),
+                keycap("⇧❖F"),
+                text("to search all messages.").size(12.5).role(Role::Text3),
+            ]
+            .spacing(6.0),
+        ]
+        .spacing(10.0)
+        .align(Align::Center),
+    )
+    .fill(Tone::Surface)
+    .center()
+    .width(Fill)
+    .height(Fill)
+    .into()
+}
+
+fn view_header(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
+    let subtitle = if !convo.typing_users.is_empty() {
+        format!("{} typing…", convo.typing_users.join(", "))
+    } else if convo.is_note_to_self {
+        "Private notes synced to your Signal devices".to_owned()
+    } else if convo.kind == ConversationKind::Group {
+        let mut parts = vec![format!("{} members", convo.member_count)];
+        if convo.expire_timer > 0 {
+            parts.push(format!("Disappearing: {}", format_expire_timer(convo.expire_timer)));
+        }
+        if convo.is_muted {
+            parts.push("Muted".to_owned());
+        }
+        parts.join(" · ")
+    } else {
+        let mut parts = Vec::new();
+        if let Some(u) = &convo.username {
+            parts.push(format!("@{u}"));
+        } else if let Some(phone) = &convo.e164 {
+            parts.push(phone.clone());
+        }
+        if convo.is_verified {
+            parts.push("Verified".to_owned());
+        }
+        if convo.expire_timer > 0 {
+            parts.push(format!("Disappearing: {}", format_expire_timer(convo.expire_timer)));
+        }
+        if convo.is_muted {
+            parts.push("Muted".to_owned());
+        }
+        if parts.is_empty() { "End-to-end encrypted".to_owned() } else { parts.join(" · ") }
+    };
+
+    let sub_role = if !convo.typing_users.is_empty() {
+        Role::Accent
+    } else if convo.is_verified {
+        Role::Success
+    } else {
+        Role::Text3
+    };
+
+    container(
+        row![
+            avatar_tile(state, convo, 32.0),
+            column![
+                row![
+                    text(convo.title.clone()).size(14.5).semibold(),
+                    if convo.is_verified {
+                        Element::<Msg>::from(icon(Icon::ShieldCheck).size(13.0).role(Role::Success))
+                    } else {
+                        space(0.0)
+                    },
+                    if convo.is_pinned {
+                        Element::<Msg>::from(icon(Icon::Pin).size(12.0).role(Role::Text3))
+                    } else {
+                        space(0.0)
+                    },
+                ]
+                .spacing(6.0),
+                text(subtitle).size(11.5).role(sub_role),
+            ]
+            .spacing(1.0)
+            .width(Fill),
+            icon_button(Icon::Search)
+                .toolbar()
+                .selected(state.in_chat_search_open)
+                .tooltip("Search in conversation (❖F)")
+                .on_press(Msg::InChatSearchToggle),
+            icon_button(Icon::Info)
+                .toolbar()
+                .selected(state.inspector_open)
+                .tooltip("Conversation details & media (❖I)")
+                .on_press(Msg::ToggleInspector),
+        ]
+        .spacing(10.0),
+    )
+    .padding([8.0, 14.0])
+    .fill(Tone::Chrome)
+    .edges(Edge::BevelLo, Sides::BOTTOM)
+    .width(Fill)
+    .into()
+}
+
+fn view_in_chat_search(state: &AizuState) -> Element<Msg> {
+    let mut rows: Vec<Element<Msg>> = vec![
+        row![
+            search_field(&state.in_chat_query)
+                .placeholder("Search messages in this chat…")
+                .on_change(Msg::InChatSearchChanged)
+                .id("in-chat-search")
+                .width(Fill),
+            text(format!("{} matches", state.in_chat_results.len())).size(11.5).mono().role(Role::Text3),
+            icon_button(Icon::X).compact().plain().on_press(Msg::InChatSearchToggle),
+        ]
+        .spacing(8.0)
+        .into(),
+    ];
+
+    if !state.in_chat_results.is_empty() {
+        let items: Vec<Element<Msg>> = state
+            .in_chat_results
+            .iter()
+            .take(5)
+            .map(|res| {
+                let cid = res.message.conversation_id.clone();
+                let mid = res.message.id.clone();
+                mouse_area(
+                    container(
+                        row![
+                            text(res.message.author_name.clone()).size(11.5).semibold().role(Role::Accent),
+                            text(res.snippet.replace('\n', " ")).size(12.0).role(Role::Text2).width(Fill),
+                            text(format_message_time(res.message.timestamp)).size(11.0).mono().role(Role::Text3),
+                        ]
+                        .spacing(8.0),
+                    )
+                    .padding([4.0, 8.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .width(Fill),
+                )
+                .on_press(Msg::JumpToMessage { conversation_id: cid, message_id: mid })
+                .into()
+            })
+            .collect();
+        rows.push(column(items).spacing(3.0).into());
+    }
+
+    container(column(rows).spacing(6.0))
+        .padding([8.0, 14.0])
+        .fill(Tone::Chrome)
+        .edges(Edge::Line, Sides::BOTTOM)
+        .width(Fill)
+        .into()
+}
+
+fn view_timeline_stage(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
+    let msgs = state.active_messages();
+    let has_more = state.has_more_older.get(&convo.id).copied().unwrap_or(false);
+    let is_group = convo.kind == ConversationKind::Group;
+
+    let mut nodes: Vec<Element<Msg>> = Vec::with_capacity(msgs.len() + 8);
+
+    if has_more {
+        let older_el: Element<Msg> = if state.loading_older {
+            row![progress_indeterminate().width(100.0), text("Loading earlier messages…").size(11.5).role(Role::Text3)]
+                .spacing(8.0)
+                .into()
+        } else {
+            button("Load earlier messages").compact().on_press(Msg::LoadOlderMessages).into()
+        };
+        nodes.push(container(older_el).padding([8.0, 0.0]).center().width(Fill).into());
+    }
+
+    if msgs.is_empty() {
+        nodes.push(
+            container(
+                column![
+                    icon(Icon::Lock).size(20.0).role(Role::Text3),
+                    text("Messages are end-to-end encrypted with Signal Protocol.").size(12.5).role(Role::Text3),
+                ]
+                .spacing(6.0)
+                .align(Align::Center),
+            )
+            .padding(32.0)
+            .center()
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    let mut prev_day: Option<(i32, u32)> = None;
+    let mut prev_author: Option<&str> = None;
+    let mut prev_ts: u64 = 0;
+
+    for msg in msgs {
+        let dk = day_key(msg.timestamp);
+        if prev_day != Some(dk) && msg.timestamp > 0 {
+            nodes.push(view_date_divider(msg.timestamp));
+            prev_day = Some(dk);
+            prev_author = None;
+        }
+
+        if msg.is_system() {
+            nodes.push(view_system_event(msg));
+            prev_author = None;
+            continue;
+        }
+
+        let same_sender_burst =
+            prev_author == Some(msg.author_id.as_str()) && msg.timestamp.saturating_sub(prev_ts) <= 10 * 60 * 1000;
+        let show_author = is_group && !msg.is_outgoing() && !same_sender_burst;
+
+        nodes.push(view_message_row(state, msg, show_author, same_sender_burst));
+
+        prev_author = Some(msg.author_id.as_str());
+        prev_ts = msg.timestamp;
+    }
+
+    // Bottom breathing room above composer
+    nodes.push(space(8.0));
+
+    let timeline_scroll = scroll(column(nodes).spacing(2.0).padding([8.0, 16.0]).width(Fill))
+        .key(format!("timeline-{}", convo.id))
+        .id("timeline")
+        .stick_to_bottom(true)
+        .scroll_to_bottom(state.snap_bottom_token)
+        .preserve_top_prepend(state.prepend_token)
+        .on_edge_change(Msg::TimelineEdgesChanged)
+        .width(Fill)
+        .height(Fill);
+
+    if !state.scroll_edges.at_bottom && state.scroll_edges.overflow_y {
+        let label = if state.unseen_while_scrolled_up > 0 {
+            format!("{} new", state.unseen_while_scrolled_up)
+        } else {
+            "Latest".to_owned()
+        };
+        let jump_pill = container(button(label).icon(Icon::ArrowDown).primary().compact().on_press(Msg::JumpToBottom))
+            .padding([0.0, 18.0, 14.0, 0.0]);
+
+        stack![timeline_scroll, container(jump_pill).align_x(Align::End).align_y(Align::End).width(Fill).height(Fill),]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    } else {
+        timeline_scroll.into()
+    }
+}
+
+fn view_date_divider(ts_ms: u64) -> Element<Msg> {
+    row![
+        container(divider()).width(Fill),
+        container(text(format_date_divider(ts_ms)).size(11.0).mono().role(Role::Text3))
+            .padding([3.0, 10.0])
+            .fill(Tone::Chrome)
+            .border(Edge::Line),
+        container(divider()).width(Fill),
+    ]
+    .spacing(10.0)
+    .padding([10.0, 0.0, 6.0, 0.0])
+    .width(Fill)
+    .into()
+}
+
+fn view_system_event(msg: &WireMessage) -> Element<Msg> {
+    container(
+        container(
+            row![icon(Icon::Shield).size(12.0).role(Role::Text3), text(msg.body.clone()).size(11.5).role(Role::Text3),]
+                .spacing(6.0),
+        )
+        .padding([4.0, 10.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line),
+    )
+    .padding([4.0, 0.0])
+    .center()
+    .width(Fill)
+    .into()
+}
+
+fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, grouped: bool) -> Element<Msg> {
+    let outgoing = msg.is_outgoing();
+    let highlighted = state.highlighted_message_id.as_deref() == Some(msg.id.as_str());
+
+    let mut content: Vec<Element<Msg>> = Vec::new();
+
+    if show_author {
+        let color = signal_accent_color(&msg.author_color);
+        content.push(text(msg.author_name.clone()).size(12.0).semibold().color(color).into());
+    }
+
+    // Quoted reply block with our new aizome-kit left_bar(Edge::Focus, 3.0)!
+    if let Some(q) = &msg.quote {
+        let quote_preview = if q.text.is_empty() && q.has_attachment {
+            "Attachment".to_owned()
+        } else if q.text.is_empty() {
+            "Quoted message".to_owned()
+        } else {
+            q.text.clone()
+        };
+        content.push(
+            container(
+                column![
+                    text(q.author_name.clone()).size(11.5).semibold().role(Role::Accent),
+                    text(quote_preview).size(12.0).role(Role::Text2).wrap().max_lines(2),
+                ]
+                .spacing(2.0),
+            )
+            .padding([5.0, 8.0, 5.0, 10.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Line)
+            .left_bar(Edge::Focus, 3.0)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    // Attachments (images, voice notes, files)
+    for att in &msg.attachments {
+        content.push(view_attachment_card(state, msg, att));
+    }
+
+    // Sticker indicator
+    if msg.is_sticker {
+        let label = msg.sticker_emoji.as_deref().unwrap_or("Sticker");
+        content.push(text(format!("Sticker {label}")).size(22.0).into());
+    }
+
+    // Body text (or deleted/view-once tombstone)
+    if msg.is_deleted {
+        content.push(
+            row![
+                icon(Icon::Trash).size(12.0).role(Role::Text3),
+                text("This message was deleted").size(12.5).italic().role(Role::Text3),
+            ]
+            .spacing(6.0)
+            .into(),
+        );
+    } else if msg.is_view_once {
+        content.push(
+            row![
+                icon(Icon::EyeOff).size(13.0).role(Role::Text2),
+                text("View-once media (open on phone)").size(12.5).italic().role(Role::Text2),
+            ]
+            .spacing(6.0)
+            .into(),
+        );
+    } else if !msg.body.is_empty() {
+        content.push(text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into());
+    }
+
+    // Link preview cards
+    for lp in &msg.link_previews {
+        let url = lp.url.clone();
+        let title = lp.title.clone().unwrap_or_else(|| lp.url.clone());
+        let mut lp_col: Vec<Element<Msg>> = vec![
+            row![
+                icon(Icon::ExternalLink).size(12.0).role(Role::Accent),
+                text(title).size(12.5).semibold().width(Fill),
+            ]
+            .spacing(6.0)
+            .into(),
+        ];
+        if let Some(desc) = &lp.description {
+            lp_col.push(text(desc.clone()).size(11.5).role(Role::Text2).wrap().max_lines(2).into());
+        }
+        lp_col.push(text(lp.url.clone()).size(11.0).mono().role(Role::Text3).into());
+        content.push(
+            mouse_area(
+                container(column(lp_col).spacing(2.0))
+                    .padding([6.0, 8.0, 6.0, 10.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .left_bar(Edge::Line2, 2.0)
+                    .width(Fill),
+            )
+            .on_press(Msg::OpenExternalUrl(url))
+            .into(),
+        );
+    }
+
+    // Footer metadata: time, edited tag, expire timer, delivery/read receipt or retry error
+    let mut footer: Vec<Element<Msg>> = Vec::new();
+    if msg.is_edited {
+        footer.push(text("edited").size(10.5).italic().role(Role::Text3).into());
+    }
+    if msg.expire_timer > 0 {
+        footer.push(icon(Icon::Clock).size(10.5).role(Role::Text3).into());
+    }
+    footer.push(text(format_message_time(msg.timestamp)).size(10.5).mono().tabular().role(Role::Text3).into());
+
+    if outgoing {
+        match msg.status {
+            Some(MessageStatus::Sending) => footer.push(icon(Icon::Clock).size(11.5).role(Role::Text3).into()),
+            Some(MessageStatus::Sent) => footer.push(icon(Icon::Check).size(12.0).role(Role::Text3).into()),
+            Some(MessageStatus::Delivered) => footer.push(icon(Icon::CheckCheck).size(12.0).role(Role::Text2).into()),
+            Some(MessageStatus::Read | MessageStatus::Viewed) => {
+                footer.push(icon(Icon::CheckCheck).size(12.0).role(Role::Accent).into())
+            }
+            Some(MessageStatus::Error) => {
+                footer.push(icon(Icon::CircleX).size(12.0).role(Role::Danger).into());
+                footer.push(button("Retry").compact().destructive().on_press(Msg::RetryMessage(msg.id.clone())).into());
+            }
+            None => {}
+        }
+    }
+
+    content.push(row(footer).spacing(5.0).into());
+
+    // Bubble styling: crisp Aizome geometry (hugs short messages cleanly, caps at 520pt)
+    let mut bubble = container(column(content).spacing(6.0))
+        .padding([8.0, 12.0])
+        .fill(if highlighted {
+            Tone::Selection
+        } else if outgoing {
+            Tone::Raised
+        } else {
+            Tone::Chrome
+        })
+        .border(if highlighted { Edge::Focus } else { Edge::Line })
+        .max_width(520.0)
+        .min_width(110.0);
+
+    if outgoing {
+        bubble = bubble.bevel().left_bar(Edge::Focus, 2.0);
+    }
+
+    let mut stack_items: Vec<Element<Msg>> = vec![bubble.into()];
+
+    // Grouped reaction pills right below the bubble
+    if !msg.reactions.is_empty() {
+        let mut grouped_rx: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
+        for r in &msg.reactions {
+            let entry = grouped_rx.entry(r.emoji.as_str()).or_insert((0, false));
+            entry.0 += 1;
+            if r.is_me {
+                entry.1 = true;
+            }
+        }
+        let mut pills: Vec<Element<Msg>> = Vec::new();
+        for (emoji, (count, is_me)) in grouped_rx {
+            let label = if count > 1 { format!("{emoji} {count}") } else { emoji.to_owned() };
+            let mid = msg.id.clone();
+            let emo = emoji.to_owned();
+            pills.push(
+                mouse_area(
+                    container(text(label).size(11.5).mono().role(if is_me { Role::OnSelection } else { Role::Text }))
+                        .padding([2.0, 7.0])
+                        .fill(if is_me { Tone::Selection } else { Tone::Chrome })
+                        .border(if is_me { Edge::Focus } else { Edge::Line }),
+                )
+                .on_press(Msg::ToggleReaction { message_id: mid, emoji: emo, remove: is_me })
+                .into(),
+            );
+        }
+        pills.push(
+            icon_button(Icon::Smile)
+                .compact()
+                .plain()
+                .tooltip("Add reaction")
+                .on_press(Msg::OpenReactionPicker(msg.id.clone()))
+                .into(),
+        );
+        stack_items.push(row(pills).spacing(4.0).padding([2.0, 0.0, 0.0, 0.0]).into());
+    }
+
+    let aligned = column(stack_items).align(if outgoing { Align::End } else { Align::Start });
+    let top_pad = if grouped { 1.0 } else { 8.0 };
+
+    let row_el: Element<Msg> = if outgoing {
+        row![spacer(), aligned].padding([top_pad, 0.0, 1.0, 48.0]).width(Fill).into()
+    } else {
+        row![aligned, spacer()].padding([top_pad, 48.0, 1.0, 0.0]).width(Fill).into()
+    };
+
+    context_menu(row_el, build_message_context_menu(msg))
+        .key(format!("msg-{}", msg.id))
+        .id(format!("msg-{}", msg.id))
+        .into()
+}
+
+fn view_attachment_card(state: &AizuState, msg: &WireMessage, att: &WireAttachment) -> Element<Msg> {
+    let media_key = format!("att:{}:{}", msg.id, att.index);
+
+    if att.is_image() {
+        let preview: Element<Msg> = if let Some(img) = state.media_cache.get(&media_key) {
+            let (w, h) = img.pixel_size();
+            let (dw, dh) = fit_dimensions(w as f64, h as f64, 420.0, 260.0);
+            image(img.clone()).fit(Fit::Contain).width(dw).height(dh).into()
+        } else {
+            container(
+                row![
+                    icon(Icon::Image).size(16.0).role(Role::Text2),
+                    text(if att.pending {
+                        "Downloading image…"
+                    } else {
+                        att.file_name.as_deref().unwrap_or("Photo")
+                    })
+                    .size(12.0)
+                    .role(Role::Text2),
+                ]
+                .spacing(6.0),
+            )
+            .padding([16.0, 20.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Line)
+            .into()
+        };
+
+        let mut col_items = vec![
+            mouse_area(container(preview).border(Edge::Line).clip())
+                .on_press(Msg::OpenAttachment { message_id: msg.id.clone(), attachment_index: att.index })
+                .into(),
+        ];
+        if let Some(cap) = &att.caption
+            && !cap.is_empty()
+        {
+            col_items.push(text(cap.clone()).size(12.0).role(Role::Text2).wrap().into());
+        }
+        return column(col_items).spacing(4.0).into();
+    }
+
+    if att.is_audio() {
+        let dur = att.duration_ms.map(format_duration_ms).unwrap_or_else(|| "Audio".to_owned());
+        return mouse_area(
+            container(
+                row![
+                    icon(Icon::Volume2).size(16.0).role(Role::Accent),
+                    column![
+                        text(if att.is_voice_note {
+                            "Voice message"
+                        } else {
+                            att.file_name.as_deref().unwrap_or("Audio")
+                        })
+                        .size(12.5)
+                        .semibold(),
+                        text(format!("{dur} · {}", format_bytes(att.size))).size(11.0).mono().role(Role::Text3),
+                    ]
+                    .spacing(1.0)
+                    .width(Fill),
+                    icon(Icon::ExternalLink).size(13.0).role(Role::Text3),
+                ]
+                .spacing(10.0),
+            )
+            .padding([8.0, 10.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Line)
+            .min_width(220.0),
+        )
+        .on_press(Msg::OpenAttachment { message_id: msg.id.clone(), attachment_index: att.index })
+        .into();
+    }
+
+    let name = att.file_name.clone().unwrap_or_else(|| att.content_type.clone());
+    let file_icon = if att.is_video() { Icon::FilePlay } else { Icon::FileText };
+    mouse_area(
+        container(
+            row![
+                icon(file_icon).size(18.0).role(Role::Accent),
+                column![
+                    text(name.clone()).size(12.5).semibold(),
+                    text(format!("{} · {}", format_bytes(att.size), att.content_type))
+                        .size(11.0)
+                        .mono()
+                        .role(Role::Text3),
+                ]
+                .spacing(1.0)
+                .width(Fill),
+                icon_button(Icon::Download).compact().plain().tooltip("Save attachment…").on_press(
+                    Msg::SaveAttachment {
+                        message_id: msg.id.clone(),
+                        attachment_index: att.index,
+                        suggested_name: name,
+                    }
+                ),
+            ]
+            .spacing(10.0),
+        )
+        .padding([8.0, 10.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line)
+        .min_width(240.0),
+    )
+    .on_press(Msg::OpenAttachment { message_id: msg.id.clone(), attachment_index: att.index })
+    .into()
+}
+
+fn fit_dimensions(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
+    if w <= 0.0 || h <= 0.0 {
+        return (240.0, 160.0);
+    }
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    ((w * scale).round().max(80.0), (h * scale).round().max(60.0))
+}
+
+fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
+    let mut items = Vec::new();
+    let quick: Vec<MenuItem<Msg>> = QUICK_REACTIONS
+        .iter()
+        .map(|&e| {
+            let already = msg.reactions.iter().any(|r| r.is_me && r.emoji == e);
+            MenuItem::new(
+                if already { format!("Remove {e}") } else { format!("React {e}") },
+                Msg::ToggleReaction { message_id: msg.id.clone(), emoji: e.to_owned(), remove: already },
+            )
+        })
+        .collect();
+    items.push(MenuItem::submenu(Menu::new("Quick React").items(quick)));
+    items.push(MenuItem::new("More Reactions…", Msg::OpenReactionPicker(msg.id.clone())));
+    items.push(MenuItem::separator());
+    items.push(MenuItem::new("Reply", Msg::StartReply(msg.id.clone())));
+    if !msg.body.is_empty() {
+        items.push(MenuItem::new("Copy Text", Msg::CopyMessageText(msg.body.clone())));
+    }
+    if msg.is_outgoing() && !msg.is_deleted {
+        items.push(MenuItem::new("Edit Message", Msg::StartEdit(msg.id.clone())));
+    }
+    if msg.status == Some(MessageStatus::Error) {
+        items.push(MenuItem::new("Retry Send", Msg::RetryMessage(msg.id.clone())));
+    }
+    if let Some(att) = msg.attachments.first() {
+        let name = att.file_name.clone().unwrap_or_else(|| "attachment".to_owned());
+        items.push(MenuItem::new(
+            "Save Attachment…",
+            Msg::SaveAttachment { message_id: msg.id.clone(), attachment_index: att.index, suggested_name: name },
+        ));
+    }
+    items.push(MenuItem::separator());
+    items.push(MenuItem::new(
+        "Delete Message…",
+        Msg::RequestDeleteMessage {
+            message_id: msg.id.clone(),
+            can_delete_for_everyone: msg.is_outgoing() && !msg.is_deleted,
+        },
+    ));
+    Menu::new("Message").items(items)
+}

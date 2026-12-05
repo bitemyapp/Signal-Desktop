@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/aizu-keyring",
+    "crates/aizu-protocol",
+    "crates/aizu-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+repository = "https://github.com/bitemyapp/Signal-Desktop"
+
+[workspace.dependencies]
+aizome-kit = { path = "../../sekka-aizome-kit/desktop/aizome/crates/aizome-kit" }
+aizome-theme = { path = "../../sekka-aizome-kit/desktop/aizome/crates/aizome-theme" }
+aizu-keyring = { path = "crates/aizu-keyring" }
+aizu-protocol = { path = "crates/aizu-protocol" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+thiserror = "2"
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+zeroize = { version = "1", features = ["derive"] }
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+qrcode = { version = "0.14", default-features = false }
+tempfile = "3"
+rand = "0.9"
+unicode-segmentation = "1.12"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.dev.package.tiny-skia]
+overflow-checks = false
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 4
+
+[patch.crates-io]
+moxcms = { git = "https://github.com/bitemyapp/moxcms", rev = "b63298023362c19b0ea5499c2c8d35802fc1adac" }
+zune-core = { git = "https://github.com/bitemyapp/zune-image", branch = "scaled-idct" }

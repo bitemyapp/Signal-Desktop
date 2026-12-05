@@ -1,0 +1,436 @@
+//! Typed wire models and process supervisor for the headless Signal-Desktop core.
+
+pub mod client;
+
+use serde::{Deserialize, Serialize};
+
+pub use client::{CoreConfig, CoreError, CoreHandle, CoreLaunchPaths};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConversationKind {
+    Private,
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGroupMember {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub aci: Option<String>,
+    #[serde(default)]
+    pub e164: Option<String>,
+    #[serde(default = "default_color")]
+    pub color: String,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+}
+
+fn default_color() -> String {
+    "ultramarine".to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireConversation {
+    pub id: String,
+    pub kind: ConversationKind,
+    pub title: String,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub e164: Option<String>,
+    #[serde(default)]
+    pub aci: Option<String>,
+    #[serde(default = "default_color")]
+    pub color: String,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+    #[serde(default)]
+    pub avatar_key: Option<String>,
+    #[serde(default)]
+    pub avatar_size: Option<u64>,
+    #[serde(default)]
+    pub avatar_version: Option<u32>,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub marked_unread: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_archived: bool,
+    #[serde(default)]
+    pub is_muted: bool,
+    #[serde(default)]
+    pub mute_expires_at: Option<u64>,
+    #[serde(default)]
+    pub is_blocked: bool,
+    #[serde(default)]
+    pub is_verified: bool,
+    #[serde(default)]
+    pub is_note_to_self: bool,
+    #[serde(default)]
+    pub is_message_request: bool,
+    #[serde(default)]
+    pub expire_timer: u64,
+    #[serde(default)]
+    pub last_message: Option<String>,
+    #[serde(default)]
+    pub last_message_timestamp: Option<u64>,
+    #[serde(default)]
+    pub last_message_status: Option<String>,
+    #[serde(default)]
+    pub last_message_author: Option<String>,
+    #[serde(default)]
+    pub draft: Option<String>,
+    #[serde(default)]
+    pub draft_timestamp: Option<u64>,
+    #[serde(default)]
+    pub active_at: Option<u64>,
+    #[serde(default)]
+    pub member_count: u32,
+    #[serde(default)]
+    pub about: Option<String>,
+    #[serde(default)]
+    pub about_emoji: Option<String>,
+    #[serde(default)]
+    pub members: Option<Vec<WireGroupMember>>,
+    #[serde(default)]
+    pub typing_users: Vec<String>,
+}
+
+impl WireConversation {
+    pub fn sort_timestamp(&self) -> u64 {
+        self.active_at.or(self.last_message_timestamp).unwrap_or(0)
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.unread_count > 0 || self.marked_unread
+    }
+
+    pub fn initials(&self) -> String {
+        let mut out = String::new();
+        for part in self.title.split_whitespace().take(2) {
+            if let Some(ch) = part.chars().next() {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+            }
+        }
+        if out.is_empty() { "?".to_owned() } else { out }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireAttachment {
+    pub index: usize,
+    pub content_type: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub is_voice_note: bool,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub local_key: Option<String>,
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub blur_hash: Option<String>,
+}
+
+impl WireAttachment {
+    pub fn is_image(&self) -> bool {
+        self.content_type.starts_with("image/")
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.content_type.starts_with("video/")
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.is_voice_note || self.content_type.starts_with("audio/")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireReaction {
+    pub emoji: String,
+    pub from_id: String,
+    pub from_name: String,
+    #[serde(default)]
+    pub timestamp: u64,
+    #[serde(default)]
+    pub is_me: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireQuote {
+    pub id: u64,
+    pub author_id: String,
+    pub author_name: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub has_attachment: bool,
+    #[serde(default)]
+    pub referenced_message_not_found: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireLinkPreview {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub has_image: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageKind {
+    Incoming,
+    Outgoing,
+    GroupV2Change,
+    CallHistory,
+    ProfileChange,
+    Keychange,
+    VerifiedChange,
+    TimerNotification,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageStatus {
+    Sending,
+    Sent,
+    Delivered,
+    Read,
+    Viewed,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireMessage {
+    pub id: String,
+    pub conversation_id: String,
+    #[serde(default)]
+    pub timestamp: u64,
+    #[serde(default)]
+    pub received_at: u64,
+    #[serde(default)]
+    pub server_timestamp: Option<u64>,
+    pub kind: MessageKind,
+    pub author_id: String,
+    pub author_name: String,
+    #[serde(default = "default_color")]
+    pub author_color: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub is_edited: bool,
+    #[serde(default)]
+    pub is_deleted: bool,
+    #[serde(default)]
+    pub is_view_once: bool,
+    #[serde(default)]
+    pub expire_timer: u64,
+    #[serde(default)]
+    pub expiration_start_timestamp: Option<u64>,
+    #[serde(default)]
+    pub status: Option<MessageStatus>,
+    #[serde(default)]
+    pub error_text: Option<String>,
+    #[serde(default)]
+    pub quote: Option<WireQuote>,
+    #[serde(default)]
+    pub reactions: Vec<WireReaction>,
+    #[serde(default)]
+    pub attachments: Vec<WireAttachment>,
+    #[serde(default)]
+    pub link_previews: Vec<WireLinkPreview>,
+    #[serde(default)]
+    pub sticker_emoji: Option<String>,
+    #[serde(default)]
+    pub is_sticker: bool,
+    #[serde(default)]
+    pub has_story_reply: bool,
+}
+
+impl WireMessage {
+    pub fn is_system(&self) -> bool {
+        !matches!(self.kind, MessageKind::Incoming | MessageKind::Outgoing)
+    }
+
+    pub fn is_outgoing(&self) -> bool {
+        matches!(self.kind, MessageKind::Outgoing)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireSearchResult {
+    pub message: WireMessage,
+    pub conversation_title: String,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireSafetyNumber {
+    pub conversation_id: String,
+    pub number: String,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireLinkingState {
+    pub step: String,
+    #[serde(default)]
+    pub qr_code_uri: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketInfo {
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketStatusSnapshot {
+    #[serde(default)]
+    pub authenticated: SocketInfo,
+    #[serde(default)]
+    pub unauthenticated: SocketInfo,
+}
+
+impl SocketStatusSnapshot {
+    pub fn is_connected(&self) -> bool {
+        self.authenticated.status.eq_ignore_ascii_case("OPEN")
+            || self.authenticated.status.eq_ignore_ascii_case("CONNECTED")
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self.authenticated.status.to_ascii_uppercase().as_str() {
+            "OPEN" | "CONNECTED" => "Connected",
+            "CONNECTING" => "Connecting…",
+            "CLOSING" => "Reconnecting…",
+            "CLOSED" | "" => "Offline",
+            _ => "Syncing…",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitResult {
+    pub status: String,
+    pub signal_version: String,
+    #[serde(default)]
+    pub self_id: Option<String>,
+    #[serde(default)]
+    pub self_aci: Option<String>,
+    #[serde(default)]
+    pub self_title: Option<String>,
+    #[serde(default)]
+    pub conversation_count: usize,
+    #[serde(default)]
+    pub socket_status: SocketStatusSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedMedia {
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaGalleryItem {
+    pub message_id: String,
+    pub timestamp: u64,
+    pub author_name: String,
+    #[serde(default)]
+    pub attachment: Option<WireAttachment>,
+    #[serde(default)]
+    pub link: Option<WireLinkPreview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationEvent {
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub silent: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreMetrics {
+    pub pid: u32,
+    pub rss_bytes: u64,
+    pub heap_used_bytes: u64,
+    pub uptime_secs: f64,
+}
+
+/// Real-time push events emitted by the headless Signal core to the UI.
+#[derive(Clone, Debug)]
+pub enum CoreEvent {
+    SocketStatus(SocketStatusSnapshot),
+    ConversationsUpdated(Vec<WireConversation>),
+    MessageAdded(WireMessage),
+    MessageUpdated(WireMessage),
+    MessageRemoved { id: String, conversation_id: String },
+    Notification(NotificationEvent),
+    BadgeCount(u32),
+    LinkingState(WireLinkingState),
+    CoreError(String),
+    Exited(Option<i32>),
+}

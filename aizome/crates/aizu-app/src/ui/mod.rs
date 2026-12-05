@@ -1,0 +1,525 @@
+//! Top-level Aizu view composer and power-user modal overlays:
+//! - Quick Switcher (`❖K`)
+//! - Global FTS5 Message Search (`⇧❖F`)
+//! - Settings & Keyring Manager (`❖,`)
+//! - Lightbox Image Viewer
+//! - Full Reaction Picker & Delete Confirmation
+
+pub mod composer;
+pub mod inspector;
+pub mod keyring_ui;
+pub mod sidebar;
+pub mod timeline;
+
+use aizome_kit::{column, prelude::*, row, stack};
+
+use crate::format::{format_bytes, format_sidebar_time};
+use crate::state::{AizuState, Msg, Overlay, Phase, SettingsTab};
+use crate::ui::inspector::view_inspector;
+use crate::ui::keyring_ui::{view_discovering, view_keyring_chooser, view_linking, view_unlocking};
+use crate::ui::sidebar::{avatar_tile, view_sidebar};
+use crate::ui::timeline::view_conversation_pane;
+
+const REACTION_GRID: [&str; 24] = [
+    "👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🔥", "🎉", "🙏", "✅", "❌", "👀", "🤔", "💯", "🚀", "👏", "🤝", "✨",
+    "💡", "⚡", "🫡", "🫶", "😬",
+];
+
+pub fn view_root(state: &AizuState) -> Element<Msg> {
+    let base: Element<Msg> = match &state.phase {
+        Phase::Discovering => view_discovering(),
+        Phase::ChooseKeyring { error } => view_keyring_chooser(state, error.as_deref()),
+        Phase::Unlocking { profile_label, source_label } => view_unlocking(profile_label, source_label),
+        Phase::Linking { state: link_state } => view_linking(link_state),
+        Phase::Ready => view_workspace(state),
+    };
+
+    let with_banner: Element<Msg> = if let Some((msg, is_error)) = &state.status_banner {
+        let banner = container(
+            row![
+                icon(if *is_error { Icon::CircleX } else { Icon::CircleCheck }).size(14.0).role(if *is_error {
+                    Role::Danger
+                } else {
+                    Role::Success
+                }),
+                text(msg.clone()).size(12.5).width(Fill),
+                icon_button(Icon::X).compact().plain().on_press(Msg::DismissBanner),
+            ]
+            .spacing(8.0),
+        )
+        .padding([6.0, 12.0])
+        .fill(Tone::Chrome)
+        .edges(Edge::Line, Sides::BOTTOM)
+        .left_bar(if *is_error { Edge::Color(Color::rgb(0.84, 0.27, 0.32)) } else { Edge::Focus }, 3.0)
+        .width(Fill);
+
+        column![banner, base].width(Fill).height(Fill).into()
+    } else {
+        base
+    };
+
+    match &state.overlay {
+        Overlay::None => with_banner,
+        overlay => stack![with_banner, view_overlay(state, overlay)].width(Fill).height(Fill).into(),
+    }
+}
+
+fn view_workspace(state: &AizuState) -> Element<Msg> {
+    let left = view_sidebar(state);
+    let center = view_conversation_pane(state);
+
+    let main_area: Element<Msg> = if state.inspector_open
+        && let Some(convo) = state.active_conversation()
+    {
+        row![center, view_inspector(state, convo)].width(Fill).height(Fill).into()
+    } else {
+        center
+    };
+
+    split(left, main_area).first_size(state.sidebar_width).min_sizes(220.0, 420.0).width(Fill).height(Fill).into()
+}
+
+fn view_overlay(state: &AizuState, overlay: &Overlay) -> Element<Msg> {
+    let dialog_content: Element<Msg> = match overlay {
+        Overlay::None => return space(0.0),
+        Overlay::QuickSwitcher { query, selected } => view_quick_switcher(state, query, *selected),
+        Overlay::GlobalSearch { query, results, searching } => view_global_search(query, results, *searching),
+        Overlay::Settings { tab } => view_settings(state, *tab),
+        Overlay::Lightbox { title, subtitle, image_key, file_path } => {
+            view_lightbox(state, title, subtitle, image_key, file_path.as_deref())
+        }
+        Overlay::ReactionPicker { message_id } => view_reaction_picker(message_id),
+        Overlay::ConfirmDelete { message_id, can_delete_for_everyone } => {
+            view_confirm_delete(message_id, *can_delete_for_everyone)
+        }
+    };
+
+    container(dialog_content)
+        .fill(Tone::Color(Color::rgba(0.04, 0.05, 0.08, 0.72)))
+        .center()
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+fn view_quick_switcher(state: &AizuState, query: &str, selected: usize) -> Element<Msg> {
+    let matches = state.quick_switcher_matches(query);
+    let rows: Vec<Element<Msg>> = if matches.is_empty() {
+        vec![container(text("No matching conversations").role(Role::Text3)).padding(16.0).center().width(Fill).into()]
+    } else {
+        matches
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let is_sel = i == selected.min(matches.len().saturating_sub(1));
+                mouse_area(
+                    container(
+                        row![
+                            avatar_tile(state, c, 28.0),
+                            column![
+                                text(c.title.clone()).size(13.0).semibold().role(if is_sel {
+                                    Role::OnSelection
+                                } else {
+                                    Role::Text
+                                }),
+                                text(c.last_message.as_deref().unwrap_or("").replace('\n', " "))
+                                    .size(11.5)
+                                    .role(if is_sel { Role::OnSelection } else { Role::Text3 }),
+                            ]
+                            .spacing(1.0)
+                            .width(Fill),
+                            if c.unread_count > 0 {
+                                Element::<Msg>::from(badge(c.unread_count.to_string()).role(if is_sel {
+                                    Role::Warning
+                                } else {
+                                    Role::Accent
+                                }))
+                            } else {
+                                space(0.0)
+                            },
+                        ]
+                        .spacing(10.0),
+                    )
+                    .padding([6.0, 10.0])
+                    .fill(if is_sel { Tone::Selection } else { Tone::Chrome })
+                    .left_bar(if is_sel { Edge::Focus } else { Edge::Line }, if is_sel { 3.0 } else { 0.0 })
+                    .width(Fill),
+                )
+                .on_press(Msg::SelectConversation(c.id.clone()))
+                .into()
+            })
+            .collect()
+    };
+
+    container(
+        column![
+            row![
+                icon(Icon::Keyboard).size(15.0).role(Role::Accent),
+                text("Quick Switcher").semibold(),
+                spacer(),
+                keycap("↩"),
+                text("open").size(11.0).role(Role::Text3),
+                keycap("⎋"),
+                text("close").size(11.0).role(Role::Text3),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(6.0),
+            search_field(query)
+                .placeholder("Jump to conversation by name, @username, or number…")
+                .on_change(Msg::QuickSwitcherQuery)
+                .on_submit(Msg::QuickSwitcherConfirm)
+                .id("quick-switcher-input")
+                .width(Fill),
+            divider(),
+            scroll(column(rows).spacing(2.0)).height(320.0).width(Fill),
+        ]
+        .spacing(10.0)
+        .width(500.0),
+    )
+    .padding(14.0)
+    .floating()
+    .into()
+}
+
+fn view_global_search(query: &str, results: &[aizu_protocol::WireSearchResult], searching: bool) -> Element<Msg> {
+    let body: Element<Msg> = if searching {
+        container(
+            row![
+                progress_indeterminate().width(140.0),
+                text("Searching encrypted SQLCipher FTS5 index…").role(Role::Text2)
+            ]
+            .spacing(10.0),
+        )
+        .padding(24.0)
+        .center()
+        .width(Fill)
+        .into()
+    } else if query.trim().is_empty() {
+        container(text("Type to search across every Signal conversation locally.").role(Role::Text3))
+            .padding(24.0)
+            .center()
+            .width(Fill)
+            .into()
+    } else if results.is_empty() {
+        container(text("No messages matched.").role(Role::Text3)).padding(24.0).center().width(Fill).into()
+    } else {
+        let cards: Vec<Element<Msg>> = results
+            .iter()
+            .map(|r| {
+                let cid = r.message.conversation_id.clone();
+                let mid = r.message.id.clone();
+                mouse_area(
+                    container(
+                        column![
+                            row![
+                                text(r.conversation_title.clone()).size(12.5).semibold(),
+                                text(format!("· {}", r.message.author_name)).size(11.5).role(Role::Accent),
+                                spacer(),
+                                text(format_sidebar_time(r.message.timestamp)).size(11.0).mono().role(Role::Text3),
+                            ]
+                            .spacing(6.0),
+                            text(r.snippet.replace('\n', " ")).size(12.5).role(Role::Text2).wrap().max_lines(2),
+                        ]
+                        .spacing(3.0),
+                    )
+                    .padding([8.0, 10.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .width(Fill),
+                )
+                .on_press(Msg::JumpToMessage { conversation_id: cid, message_id: mid })
+                .into()
+            })
+            .collect();
+        scroll(column(cards).spacing(6.0)).height(380.0).width(Fill).into()
+    };
+
+    container(
+        column![
+            row![
+                icon(Icon::Search).size(15.0).role(Role::Accent),
+                text("Search All Messages").semibold(),
+                spacer(),
+                text(format!("{} results", results.len())).size(11.5).mono().role(Role::Text3),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(8.0),
+            search_field(query)
+                .placeholder("Full-text search across all Signal history…")
+                .on_change(Msg::GlobalSearchQuery)
+                .id("global-search-input")
+                .width(Fill),
+            divider(),
+            body,
+        ]
+        .spacing(10.0)
+        .width(600.0),
+    )
+    .padding(16.0)
+    .floating()
+    .into()
+}
+
+fn view_settings(state: &AizuState, tab: SettingsTab) -> Element<Msg> {
+    let tab_idx = match tab {
+        SettingsTab::Keyring => 0,
+        SettingsTab::Appearance => 1,
+        SettingsTab::Shortcuts => 2,
+        SettingsTab::Diagnostics => 3,
+    };
+
+    let content: Element<Msg> = match tab {
+        SettingsTab::Keyring => {
+            let p = &state.provenance;
+            let profile_path =
+                p.profile_path.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "(demo mode)".to_owned());
+            let backup_str = p.backup_note.as_deref().unwrap_or("No migration backup needed");
+            column![
+                form_section(
+                    "Active Session & Keyring",
+                    vec![
+                        form_row("Profile", text(p.profile_label.clone()).semibold()).into(),
+                        form_row("Profile Path", text(profile_path).size(11.5).mono().role(Role::Text2)).into(),
+                        form_row("Key Source", text(p.key_source_label.clone()).role(Role::Success)).into(),
+                        form_row("Key Detail", text(p.key_source_detail.clone()).size(11.5).role(Role::Text2)).into(),
+                        form_row("Safety Backup", text(backup_str).size(11.5).mono().role(Role::Text2)).into(),
+                    ],
+                ),
+                row![
+                    button(if p.native_binding_saved {
+                        "Saved in Aizu Keyring ✓"
+                    } else {
+                        "Save Native Aizu Keyring Binding"
+                    })
+                    .icon(Icon::KeyRound)
+                    .primary()
+                    .enabled(!p.native_binding_saved && state.active_key_for_save.is_some())
+                    .on_press(Msg::SaveNativeKeyringBinding),
+                    button("Switch Profile / Keyring…").on_press(Msg::OpenKeyringChooser),
+                ]
+                .spacing(8.0),
+                text("Saving a native Aizu binding stores a clean entry under org.aizome.Aizu in your desktop Secret Service without modifying Signal Desktop's own config.json.")
+                    .size(11.5)
+                    .role(Role::Text3)
+                    .wrap(),
+            ]
+            .spacing(12.0)
+            .into()
+        }
+        SettingsTab::Appearance => column![
+            form_section(
+                "Aizome Appearance",
+                vec![
+                    form_row("Theme", row![button("Toggle Day / Night").on_press(Msg::ToggleTheme),].spacing(8.0),)
+                        .into(),
+                ],
+            ),
+            text("Aizu follows your Aizome desktop theme, focus color, and font scale automatically.")
+                .size(12.0)
+                .role(Role::Text3)
+                .wrap(),
+        ]
+        .spacing(12.0)
+        .into(),
+        SettingsTab::Shortcuts => {
+            let pairs = [
+                ("❖K", "Quick Switcher — jump to any chat"),
+                ("❖F", "Search in current conversation"),
+                ("⇧❖F", "Global full-text search across all chats"),
+                ("❖I", "Toggle conversation details & media inspector"),
+                ("❖↑ / ❖↓", "Previous / next conversation"),
+                ("❖1 / 2 / 3 / 4", "All / Unread / Groups / Archived filters"),
+                ("↩ / ⇧↩", "Send message / insert newline"),
+                ("↑ (empty composer)", "Quick-edit your last sent message"),
+                ("❖V (image)", "Paste screenshot from clipboard as attachment"),
+                ("⎋", "Cancel reply/edit or close overlay"),
+                ("❖,", "Open Settings & Keyring Manager"),
+                ("❖Q", "Cleanly checkpoint database and quit"),
+            ];
+            let rows: Vec<Element<Msg>> = pairs
+                .into_iter()
+                .map(|(k, desc)| {
+                    row![container(keycap(k)).width(130.0), text(desc).size(12.5).role(Role::Text2),]
+                        .spacing(10.0)
+                        .padding([3.0, 0.0])
+                        .into()
+                })
+                .collect();
+            scroll(column(rows).spacing(4.0)).height(300.0).width(Fill).into()
+        }
+        SettingsTab::Diagnostics => {
+            let rss = state.core_metrics.as_ref().map(|m| format_bytes(m.rss_bytes)).unwrap_or_else(|| "—".to_owned());
+            let heap =
+                state.core_metrics.as_ref().map(|m| format_bytes(m.heap_used_bytes)).unwrap_or_else(|| "—".to_owned());
+            let pid = state.core_metrics.as_ref().map(|m| m.pid.to_string()).unwrap_or_else(|| "—".to_owned());
+            column![
+                form_section(
+                    "Headless Signal Core",
+                    vec![
+                        form_row("Upstream Signal-Desktop Core", text(state.provenance.signal_version.clone()).mono())
+                            .into(),
+                        form_row("Socket State", text(state.socket_status.display_label()).mono()).into(),
+                        form_row("Core PID", text(pid).mono()).into(),
+                        form_row("Core RSS / Heap", text(format!("{rss} / {heap}")).mono()).into(),
+                        form_row("Conversations Loaded", text(state.conversations.len().to_string()).mono()).into(),
+                    ],
+                ),
+                row![
+                    button("Refresh Metrics").on_press(Msg::RefreshMetrics),
+                    button("Link Another Device…").icon(Icon::QrCode).on_press(Msg::StartLinkingNewDevice),
+                ]
+                .spacing(8.0),
+            ]
+            .spacing(12.0)
+            .into()
+        }
+    };
+
+    container(
+        column![
+            row![
+                icon(Icon::Settings).size(16.0).role(Role::Accent),
+                text("Aizu Settings").size(15.0).semibold(),
+                spacer(),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(8.0),
+            segmented(["Keyring", "Appearance", "Shortcuts", "Diagnostics"], tab_idx)
+                .on_select(|i| {
+                    let next = match i {
+                        1 => SettingsTab::Appearance,
+                        2 => SettingsTab::Shortcuts,
+                        3 => SettingsTab::Diagnostics,
+                        _ => SettingsTab::Keyring,
+                    };
+                    Msg::OpenSettings(next)
+                })
+                .width(Fill),
+            divider(),
+            content,
+        ]
+        .spacing(12.0)
+        .width(580.0),
+    )
+    .padding(18.0)
+    .floating()
+    .into()
+}
+
+fn view_lightbox(
+    state: &AizuState,
+    title: &str,
+    subtitle: &str,
+    image_key: &str,
+    file_path: Option<&std::path::Path>,
+) -> Element<Msg> {
+    let img_view: Element<Msg> = if let Some(img) = state.media_cache.get(image_key) {
+        image(img.clone()).fit(Fit::Contain).width(720.0).height(480.0).into()
+    } else {
+        container(progress_indeterminate().width(140.0)).width(720.0).height(480.0).center().into()
+    };
+
+    let open_btn: Element<Msg> = if let Some(p) = file_path {
+        button("Open Externally")
+            .icon(Icon::ExternalLink)
+            .on_press(Msg::OpenExternalUrl(format!("file://{}", p.display())))
+            .into()
+    } else {
+        space(0.0)
+    };
+
+    container(
+        column![
+            row![
+                column![text(title.to_owned()).semibold(), text(subtitle.to_owned()).size(11.5).role(Role::Text3),]
+                    .spacing(1.0),
+                spacer(),
+                open_btn,
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(10.0),
+            divider(),
+            container(img_view).fill(Tone::Sunk).border(Edge::Line).center(),
+        ]
+        .spacing(10.0)
+        .width(760.0),
+    )
+    .padding(16.0)
+    .floating()
+    .into()
+}
+
+fn view_reaction_picker(message_id: &str) -> Element<Msg> {
+    let mut rows_el: Vec<Element<Msg>> = Vec::new();
+    for chunk in REACTION_GRID.chunks(8) {
+        let btns: Vec<Element<Msg>> = chunk
+            .iter()
+            .map(|&e| {
+                button(e)
+                    .plain()
+                    .on_press(Msg::ToggleReaction {
+                        message_id: message_id.to_owned(),
+                        emoji: e.to_owned(),
+                        remove: false,
+                    })
+                    .width(38.0)
+                    .into()
+            })
+            .collect();
+        rows_el.push(row(btns).spacing(4.0).into());
+    }
+
+    container(
+        column![
+            row![
+                icon(Icon::Smile).size(15.0).role(Role::Accent),
+                text("React to Message").semibold(),
+                spacer(),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(8.0),
+            divider(),
+            column(rows_el).spacing(4.0),
+        ]
+        .spacing(10.0),
+    )
+    .padding(14.0)
+    .floating()
+    .into()
+}
+
+fn view_confirm_delete(message_id: &str, can_delete_for_everyone: bool) -> Element<Msg> {
+    let mut actions = vec![
+        button("Cancel").cancel().on_press(Msg::CloseOverlay).into(),
+        spacer().into(),
+        button("Delete for Me")
+            .destructive()
+            .on_press(Msg::ConfirmDeleteMessage { message_id: message_id.to_owned(), for_everyone: false })
+            .into(),
+    ];
+    if can_delete_for_everyone {
+        actions.push(
+            button("Delete for Everyone")
+                .destructive()
+                .on_press(Msg::ConfirmDeleteMessage { message_id: message_id.to_owned(), for_everyone: true })
+                .into(),
+        );
+    }
+
+    container(
+        column![
+            row![icon(Icon::Trash).size(16.0).role(Role::Danger), text("Delete Message").size(15.0).semibold(),]
+                .spacing(8.0),
+            text("Choose whether to remove this message locally or delete it for everyone in the conversation.")
+                .size(12.5)
+                .role(Role::Text2)
+                .wrap(),
+            row(actions).spacing(8.0),
+        ]
+        .spacing(14.0)
+        .width(420.0),
+    )
+    .padding(18.0)
+    .floating()
+    .into()
+}

@@ -1,0 +1,322 @@
+//! End-to-end integration tests, visual audit snapshots, and frame-budget
+//! measurements for Aizu (`aizu-app`) driven through `aizome_kit::testing::Harness`.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use aizome_kit::prelude::*;
+use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+use aizome_kit::testing::Harness;
+use aizome_kit::theme::{Appearance, ThemeChoice};
+use aizu_app::app::AizuApp;
+use aizu_app::state::{ChatFilter, ComposerMode, InspectorTab, LaunchOptions, Msg, Overlay, Phase, SettingsTab};
+use aizu_keyring::os_crypt::{OsCryptVersion, SecretHexKey};
+use aizu_keyring::secret_service::CollectionInfo;
+use aizu_keyring::{
+    CandidateStatus, DiscoveryReport, KeyCandidate, KeySourceKind, ProfileKeyFormat, ProfileResolution, SignalProfile,
+};
+use aizu_protocol::WireLinkingState;
+
+fn demo_harness() -> (Harness<AizuApp>, WindowKey) {
+    let opts = LaunchOptions { demo: true, offline_only: true, isolated_instance: true, ..LaunchOptions::default() };
+    let mut h = Harness::new(AizuApp::new(opts));
+    let w = h.window();
+    h.resize(w, Size::new(1280.0, 800.0));
+    h.render(w, 1.0);
+    (h, w)
+}
+
+fn synthetic_discovery_report() -> DiscoveryReport {
+    let fake_key = SecretHexKey::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+    DiscoveryReport {
+        profiles: vec![
+            ProfileResolution {
+                profile: SignalProfile {
+                    id: "signal-desktop".into(),
+                    label: "Signal Desktop (~/.config/Signal)".into(),
+                    path: PathBuf::from("/home/demo/.config/Signal"),
+                    has_db: true,
+                    db_size_bytes: 10_584_064,
+                    db_modified: None,
+                    safe_storage_backend: Some("kwallet6".into()),
+                    key_format: ProfileKeyFormat::Encrypted { version: OsCryptVersion::V11, ciphertext_len: 80 },
+                },
+                candidates: vec![
+                    KeyCandidate {
+                        id: "ss:login:qt-chromium".into(),
+                        kind: KeySourceKind::SecretServiceQtKeychain,
+                        label: "GNOME Keyring · login (Qt/KWallet)".into(),
+                        detail: "org.qt.keychain · Chromium Keys / Chromium Safe Storage".into(),
+                        collection_path: Some("/org/freedesktop/secrets/collection/login".into()),
+                        status: CandidateStatus::Verified,
+                        resolved_key: fake_key,
+                    },
+                    KeyCandidate {
+                        id: "ss:login:chrome-v2".into(),
+                        kind: KeySourceKind::SecretServiceLibsecret,
+                        label: "GNOME Keyring · login (libsecret)".into(),
+                        detail: "chrome_libsecret_os_crypt_password_v2 · chromium".into(),
+                        collection_path: Some("/org/freedesktop/secrets/collection/login".into()),
+                        status: CandidateStatus::WrongKey,
+                        resolved_key: None,
+                    },
+                    KeyCandidate {
+                        id: "ss:work:locked".into(),
+                        kind: KeySourceKind::SecretServiceGeneric,
+                        label: "GNOME Keyring · work".into(),
+                        detail: "Locked collection — unlock to check for keys".into(),
+                        collection_path: Some("/org/freedesktop/secrets/collection/work".into()),
+                        status: CandidateStatus::Locked,
+                        resolved_key: None,
+                    },
+                ],
+                locked_collections: vec![CollectionInfo {
+                    path: "/org/freedesktop/secrets/collection/work".into(),
+                    label: "work".into(),
+                    locked: true,
+                    item_count: 1,
+                }],
+                secret_service_available: true,
+                secret_service_error: None,
+            },
+            ProfileResolution {
+                profile: SignalProfile {
+                    id: "aizu-standalone".into(),
+                    label: "Aizu Standalone (~/.local/share/aizu/profile)".into(),
+                    path: PathBuf::from("/home/demo/.local/share/aizu/profile"),
+                    has_db: false,
+                    db_size_bytes: 0,
+                    db_modified: None,
+                    safe_storage_backend: None,
+                    key_format: ProfileKeyFormat::None,
+                },
+                candidates: vec![],
+                locked_collections: vec![],
+                secret_service_available: true,
+                secret_service_error: None,
+            },
+        ],
+        secret_service_available: true,
+        secret_service_error: None,
+    }
+}
+
+#[test]
+fn demo_workspace_full_messaging_workflow() {
+    let (mut h, w) = demo_harness();
+
+    // Starts in Ready phase with seeded conversations and active chat.
+    assert!(matches!(h.program().state.phase, Phase::Ready));
+    assert!(h.program().state.conversations.len() >= 5);
+    let initial_cid = h.program().state.active_conversation_id.clone().expect("active chat");
+    let initial_count = h.program().state.active_messages().len();
+    assert!(initial_count >= 5);
+
+    // Filter tabs work cleanly.
+    h.send(Msg::SetFilter(ChatFilter::Unread));
+    assert!(h.program().state.visible_conversations().iter().all(|c| c.unread_count > 0 && !c.is_archived));
+    h.send(Msg::SetFilter(ChatFilter::Groups));
+    assert!(h.program().state.visible_conversations().iter().all(|c| c.kind == aizu_protocol::ConversationKind::Group));
+    h.send(Msg::SetFilter(ChatFilter::Archived));
+    assert!(h.program().state.visible_conversations().iter().all(|c| c.is_archived));
+    h.send(Msg::SetFilter(ChatFilter::All));
+
+    // Sidebar search narrows visible conversations.
+    h.send(Msg::SidebarQueryChanged("Sekka".into()));
+    let filtered = h.program().state.visible_conversations();
+    assert_eq!(filtered.len(), 1);
+    assert!(filtered[0].title.contains("Sekka"));
+    h.send(Msg::SidebarQueryChanged(String::new()));
+
+    // Type a message into the composer and submit via Enter (our aizome-kit extension!).
+    h.send(Msg::SelectConversation(initial_cid.clone()));
+    let composer_rect = h.find_id(w, "composer-input").expect("composer-input mounted");
+    h.click(w, composer_rect.center());
+    h.type_text(w, "Native Wayland build looks crisp");
+    // Shift+Enter inserts a newline without sending.
+    h.named(w, NamedKey::Enter, Modifiers::SHIFT);
+    h.type_text(w, "second line");
+    assert_eq!(h.program().state.active_messages().len(), initial_count);
+    assert!(h.program().state.composer.text().contains('\n'));
+
+    // Bare Enter submits the message!
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    let msgs = h.program().state.active_messages();
+    assert_eq!(msgs.len(), initial_count + 1);
+    let sent = msgs.last().expect("sent message");
+    assert_eq!(sent.body, "Native Wayland build looks crisp\nsecond line");
+    let sent_id = sent.id.clone();
+
+    // Up arrow on an empty composer enters edit mode for the last outgoing message!
+    assert!(h.program().state.composer.text().is_empty());
+    h.named(w, NamedKey::ArrowUp, Modifiers::NONE);
+    assert!(matches!(h.program().state.composer_mode, ComposerMode::Edit { .. }));
+    assert!(h.program().state.composer.text().contains("Native Wayland"));
+
+    // Escape cancels edit mode and clears the editor.
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert!(matches!(h.program().state.composer_mode, ComposerMode::Normal));
+
+    // Reply mode + send attaches quote to the new message.
+    h.send(Msg::StartReply(sent_id.clone()));
+    assert!(matches!(h.program().state.composer_mode, ComposerMode::Reply { .. }));
+    h.type_text(w, "Confirmed on device");
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    let latest = h.program().state.active_messages().last().expect("reply message");
+    assert!(latest.quote.is_some());
+
+    // Toggle a reaction on the sent message.
+    h.send(Msg::ToggleReaction { message_id: sent_id.clone(), emoji: "🔥".into(), remove: false });
+    let updated = h.program().state.active_messages().iter().find(|m| m.id == sent_id).unwrap();
+    assert!(updated.reactions.iter().any(|r| r.emoji == "🔥"));
+
+    // Quick Switcher opens with ❖K, filters, and switches conversation cleanly.
+    h.command(w, 'k');
+    assert!(matches!(h.program().state.overlay, Overlay::QuickSwitcher { .. }));
+    h.send(Msg::QuickSwitcherQuery("Note to Self".into()));
+    h.send(Msg::QuickSwitcherConfirm);
+    assert!(matches!(h.program().state.overlay, Overlay::None));
+    assert_eq!(h.program().state.active_conversation().unwrap().title, "Note to Self");
+
+    // Global Search overlay works and finds messages across conversations.
+    h.send(Msg::OpenGlobalSearch);
+    h.send(Msg::GlobalSearchQuery("Night theme".into()));
+    assert!(matches!(h.program().state.overlay, Overlay::GlobalSearch { ref results, .. } if !results.is_empty()));
+    h.send(Msg::CloseOverlay);
+
+    // Inspector opens and switches tabs cleanly.
+    h.send(Msg::SelectConversation(initial_cid));
+    h.send(Msg::ToggleInspector);
+    assert!(h.program().state.inspector_open);
+    for tab in [InspectorTab::Info, InspectorTab::Media, InspectorTab::Files, InspectorTab::Links] {
+        h.send(Msg::SetInspectorTab(tab));
+        h.render(w, 1.0);
+    }
+
+    // Settings tabs render cleanly.
+    for tab in [SettingsTab::Keyring, SettingsTab::Appearance, SettingsTab::Shortcuts, SettingsTab::Diagnostics] {
+        h.send(Msg::OpenSettings(tab));
+        h.render(w, 1.0);
+    }
+    h.send(Msg::CloseOverlay);
+
+    // Theme toggle works cleanly between Night and Day.
+    h.send(Msg::ToggleTheme);
+    assert!(!h.theme().is_dark());
+    h.render(w, 1.0);
+    h.send(Msg::ToggleTheme);
+    assert!(h.theme().is_dark());
+    h.render(w, 1.0);
+
+    // Exact incremental damage oracle matches full redraw!
+    let check = h.check_frame_exact(w, 1.0);
+    assert_eq!(check.differing_pixels, 0, "incremental damage diverged from full redraw: {check:?}");
+}
+
+#[test]
+fn keyring_chooser_and_qr_linking_views_render_cleanly() {
+    let (mut h, w) = demo_harness();
+
+    h.program_mut().state.discovery = Some(synthetic_discovery_report());
+    h.program_mut().state.selected_profile_idx = 0;
+    h.program_mut().state.phase = Phase::ChooseKeyring { error: None };
+    h.send(Msg::DismissBanner);
+
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t.contains("Signal Desktop")));
+    assert!(texts.iter().any(|t| t.contains("Verified")));
+    h.render(w, 1.0);
+
+    // Exercise QR linking view too!
+    h.program_mut().state.phase = Phase::Linking {
+        state: WireLinkingState {
+            step: "waiting_scan".into(),
+            qr_code_uri: Some(
+                "sgnl://linkdevice?uuid=4f2b8a9c-1e7d-4a5b-9c3f-8b1e2d4f6a0c&pub_key=BTestDemoPublicKeyForAizuLinkQrCode1234567890"
+                    .into(),
+            ),
+            error: None,
+        },
+    };
+    h.send(Msg::DismissBanner);
+    let link_texts = h.texts(w);
+    assert!(link_texts.iter().any(|t| t.contains("Link") || t.contains("Scan")));
+    h.render(w, 1.0);
+}
+
+#[test]
+fn render_visual_audit_snapshots_and_measure_frame_budget() {
+    let snap_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/aizu-snapshots");
+    std::fs::create_dir_all(&snap_dir).expect("create snapshot dir");
+
+    let (mut h, w) = demo_harness();
+
+    // 1. Main workspace — Night theme (default)
+    h.save_png(w, snap_dir.join("01-main-night.png"), 1.0);
+
+    // 2. Main workspace with Inspector open — Night theme
+    h.send(Msg::ToggleInspector);
+    h.save_png(w, snap_dir.join("02-inspector-night.png"), 1.0);
+
+    // 2b. 1:1 conversation with quoted reply, outgoing messages, and Safety Number!
+    let first_cid = h.program().state.conversations[0].id.clone();
+    h.send(Msg::SelectConversation("demo-hana".into()));
+    h.send(Msg::LoadSafetyNumber("demo-hana".into()));
+    h.save_png(w, snap_dir.join("08-1on1-safety-night.png"), 1.0);
+    h.send(Msg::SelectConversation(first_cid));
+    h.send(Msg::ToggleInspector);
+
+    // 3. Main workspace — Day theme
+    h.set_appearance(Appearance { theme: ThemeChoice::Day, ..Appearance::default() });
+    h.save_png(w, snap_dir.join("03-main-day.png"), 1.0);
+
+    // 4. Quick Switcher overlay — Night theme
+    h.set_appearance(Appearance { theme: ThemeChoice::Night, ..Appearance::default() });
+    h.send(Msg::OpenQuickSwitcher);
+    h.save_png(w, snap_dir.join("04-quick-switcher-night.png"), 1.0);
+    h.send(Msg::CloseOverlay);
+
+    // 5. Settings / Keyring tab — Night theme
+    h.send(Msg::OpenSettings(SettingsTab::Keyring));
+    h.save_png(w, snap_dir.join("05-settings-keyring-night.png"), 1.0);
+    h.send(Msg::CloseOverlay);
+
+    // 6. Multi-source Keyring Chooser — Night theme
+    h.program_mut().state.discovery = Some(synthetic_discovery_report());
+    h.program_mut().state.selected_profile_idx = 0;
+    h.program_mut().state.phase = Phase::ChooseKeyring { error: None };
+    h.send(Msg::DismissBanner);
+    h.save_png(w, snap_dir.join("06-keyring-chooser-night.png"), 1.0);
+
+    // 7. QR Device Linking — Night theme
+    h.program_mut().state.phase = Phase::Linking {
+        state: WireLinkingState {
+            step: "waiting_scan".into(),
+            qr_code_uri: Some(
+                "sgnl://linkdevice?uuid=4f2b8a9c-1e7d-4a5b-9c3f-8b1e2d4f6a0c&pub_key=BTestDemoPublicKeyForAizuLinkQrCode1234567890"
+                    .into(),
+            ),
+            error: None,
+        },
+    };
+    h.send(Msg::DismissBanner);
+    h.save_png(w, snap_dir.join("07-qr-linking-night.png"), 1.0);
+
+    // 8. Frame-time benchmark on main workspace (switch back to Ready).
+    h.program_mut().state.phase = Phase::Ready;
+    h.send(Msg::DismissBanner);
+    let cids: Vec<String> = h.program().state.conversations.iter().map(|c| c.id.clone()).collect();
+    let mut times_us: Vec<u128> = Vec::with_capacity(40);
+    for i in 0..40 {
+        let cid = cids[i % cids.len()].clone();
+        let t0 = Instant::now();
+        h.send(Msg::SelectConversation(cid));
+        let _ = h.take_damage(w);
+        times_us.push(t0.elapsed().as_micros());
+    }
+    times_us.sort_unstable();
+    let p50_ms = times_us[times_us.len() / 2] as f64 / 1000.0;
+    let p95_ms = times_us[(times_us.len() * 95) / 100] as f64 / 1000.0;
+    eprintln!("[aizu-bench] conversation-switch build+layout p50={p50_ms:.2}ms p95={p95_ms:.2}ms (n=40)");
+    assert!(p95_ms < 50.0, "unexpectedly slow layout p95={p95_ms:.2}ms");
+}

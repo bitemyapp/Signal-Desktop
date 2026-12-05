@@ -1,0 +1,34 @@
+[package]
+name = "aizu-app"
+description = "Aizu 合図 — Native Signal client for Aizome and Sekka"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "aizome-aizu"
+path = "src/main.rs"
+
+[dependencies]
+aizome-kit.workspace = true
+aizome-theme.workspace = true
+aizu-keyring.workspace = true
+aizu-protocol.workspace = true
+chrono.workspace = true
+env_logger.workspace = true
+image.workspace = true
+libc.workspace = true
+log.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+unicode-segmentation.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

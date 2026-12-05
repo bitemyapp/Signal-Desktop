@@ -1,0 +1,1549 @@
+//! `aizome_kit::Program` implementation for Aizu 合図 (native Signal client).
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use aizome_kit::WindowState;
+use aizome_kit::prelude::*;
+use aizome_kit::theme::ThemeChoice;
+use aizu_keyring::os_crypt::SecretHexKey;
+use aizu_keyring::{CandidateStatus, KeyCandidate, KeySourceKind, SignalProfile};
+use aizu_protocol::{
+    CoreConfig, CoreEvent, CoreHandle, CoreLaunchPaths, MessageKind, MessageStatus, WireAttachment, WireConversation,
+    WireLinkingState, WireMessage, WireQuote, WireReaction, WireSafetyNumber, WireSearchResult,
+};
+use serde_json::json;
+
+use crate::demo::build_demo_dataset;
+use crate::format::format_bytes;
+use crate::instance::{SingleInstance, acquire};
+use crate::media::{decode_image_file, generate_demo_photo};
+use crate::state::{
+    AizuState, ChatFilter, ComposerMode, InspectorTab, LaunchOptions, Msg, Overlay, Phase, SessionProvenance,
+    SettingsTab, StagedAttachment,
+};
+use crate::ui::view_root;
+
+pub struct AizuApp {
+    pub state: AizuState,
+    _instance: Option<SingleInstance>,
+}
+
+impl AizuApp {
+    pub fn new(options: LaunchOptions) -> Self {
+        Self { state: AizuState::new(options), _instance: None }
+    }
+
+    fn state_dir() -> PathBuf {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")).join(".local/state")
+            });
+        base.join("aizome").join("aizu")
+    }
+
+    fn init_demo(&mut self) {
+        let demo = build_demo_dataset();
+        self.state.provenance = SessionProvenance {
+            profile_id: "demo".into(),
+            profile_label: "Demo Profile (Fictional Data)".into(),
+            profile_path: None,
+            key_source_label: "Offline Demo".into(),
+            key_source_detail: "No network or keyring access".into(),
+            backup_note: Some("Demo mode — no disk writes".into()),
+            native_binding_saved: false,
+            signal_version: "8.37.0 (demo)".into(),
+            self_id: Some(demo.self_id),
+            self_title: Some("You".into()),
+        };
+        self.state.conversations = demo.conversations;
+        self.state.messages = demo.messages_by_convo;
+        self.state.media_cache.insert("att:m-4:0".into(), generate_demo_photo(640, 360, 3));
+        self.state.active_conversation_id = self.state.conversations.first().map(|c| c.id.clone());
+        self.state.phase = Phase::Ready;
+        self.state.snap_bottom_token += 1;
+    }
+
+    fn start_discovery(&mut self, cx: &mut Cx<Msg>) {
+        self.state.phase = Phase::Discovering;
+        let extra = self.state.options.profile.clone();
+        cx.spawn(move || {
+            let report = aizu_keyring::discover_all(extra.as_deref(), Duration::from_secs(3));
+            Msg::DiscoveryFinished(report)
+        });
+    }
+
+    fn boot_with_key(&mut self, profile: SignalProfile, candidate: KeyCandidate, cx: &mut Cx<Msg>) {
+        let Some(hex_key) = candidate.resolved_key.clone() else {
+            self.state.phase =
+                Phase::ChooseKeyring { error: Some("Selected keyring entry has no decrypted key.".into()) };
+            return;
+        };
+
+        // Shut down any previous core cleanly before switching profiles.
+        if let Some(prev) = self.state.core.take() {
+            prev.shutdown();
+        }
+        self.state.active_key_for_save = Some(hex_key.clone());
+        self.state.phase =
+            Phase::Unlocking { profile_label: profile.label.clone(), source_label: candidate.label.clone() };
+
+        let sender = cx.stream();
+        let override_core_dir = self.state.options.core_dir.clone();
+        let offline_only = self.state.options.offline_only;
+        let state_dir = Self::state_dir();
+
+        cx.spawn(move || {
+            let backup_note = match aizu_keyring::backup::ensure_safety_backup(&profile.path, &state_dir) {
+                Ok(Some(receipt)) => Some(if receipt.created_now {
+                    format!("Backed up {} to {}", format_bytes(receipt.db_bytes), receipt.backup_dir.display())
+                } else {
+                    format!("Snapshot up-to-date ({})", format_bytes(receipt.db_bytes))
+                }),
+                Ok(None) => None,
+                Err(e) => Some(format!("Backup skipped: {e}")),
+            };
+
+            let res = (|| -> Result<(CoreHandle, aizu_protocol::InitResult), String> {
+                let paths = CoreLaunchPaths::discover(override_core_dir.as_deref()).map_err(|e| e.to_string())?;
+                let handle = CoreHandle::spawn(CoreConfig { paths, offline_only }, move |ev| {
+                    let _ = sender.send(Msg::CoreEvent(ev));
+                })
+                .map_err(|e| e.to_string())?;
+                let init = handle.init(&profile.path, &hex_key, offline_only).map_err(|e| {
+                    handle.shutdown();
+                    e.to_string()
+                })?;
+                Ok((handle, init))
+            })();
+
+            Msg::CoreBootFinished { profile, candidate, backup_note, result: res }
+        });
+    }
+
+    fn load_conversations(&self, cx: &mut Cx<Msg>) {
+        let Some(core) = self.state.core.clone() else {
+            return;
+        };
+        cx.spawn(move || Msg::ConversationsLoaded(core.list_conversations().map_err(|e| e.to_string())));
+    }
+
+    fn load_messages(&mut self, conversation_id: String, before: Option<u64>, prepend: bool, cx: &mut Cx<Msg>) {
+        if self.state.options.demo {
+            return;
+        }
+        let Some(core) = self.state.core.clone() else {
+            return;
+        };
+        if prepend {
+            self.state.loading_older = true;
+        }
+        cx.spawn(move || {
+            let res = core.get_messages(&conversation_id, before, 60).map_err(|e| e.to_string());
+            Msg::MessagesLoaded { conversation_id, prepend, result: res }
+        });
+    }
+
+    fn queue_avatar_decodes(&mut self, cx: &mut Cx<Msg>) {
+        if self.state.options.demo {
+            return;
+        }
+        let Some(core) = self.state.core.clone() else {
+            return;
+        };
+        let to_fetch: Vec<String> = self
+            .state
+            .conversations
+            .iter()
+            .filter(|c| c.avatar_path.is_some())
+            .take(40)
+            .filter_map(|c| {
+                let key = format!("avatar:{}", c.id);
+                (!self.state.media_cache.is_pending_or_known(&key)).then_some(c.id.clone())
+            })
+            .collect();
+
+        for cid in to_fetch {
+            let key = format!("avatar:{cid}");
+            self.state.media_cache.mark_in_flight(key.clone());
+            let c = core.clone();
+            cx.spawn(move || {
+                let res = c.resolve_avatar(&cid).map_err(|e| e.to_string()).and_then(|opt| match opt {
+                    Some(p) => decode_image_file(&p, 96),
+                    None => Err("no avatar".into()),
+                });
+                Msg::MediaDecoded { key, result: res }
+            });
+        }
+    }
+
+    fn queue_active_media_decodes(&mut self, cx: &mut Cx<Msg>) {
+        if self.state.options.demo {
+            return;
+        }
+        let Some(core) = self.state.core.clone() else {
+            return;
+        };
+        let to_fetch: Vec<(String, usize)> = self
+            .state
+            .active_messages()
+            .iter()
+            .flat_map(|m| m.attachments.iter().filter(|a| a.is_image() && !a.pending).map(|a| (m.id.clone(), a.index)))
+            .filter(|(mid, idx)| {
+                let key = format!("att:{mid}:{idx}");
+                !self.state.media_cache.is_pending_or_known(&key)
+            })
+            .take(24)
+            .collect();
+
+        for (mid, idx) in to_fetch {
+            let key = format!("att:{mid}:{idx}");
+            self.state.media_cache.mark_in_flight(key.clone());
+            let c = core.clone();
+            cx.spawn(move || {
+                let res =
+                    c.resolve_attachment(&mid, idx, true).map_err(|e| e.to_string()).and_then(
+                        |resolved| match resolved.path {
+                            Some(p) => decode_image_file(Path::new(&p), 640),
+                            None => Err("pending".into()),
+                        },
+                    );
+                Msg::MediaDecoded { key, result: res }
+            });
+        }
+    }
+
+    fn select_conversation(&mut self, id: String, cx: &mut Cx<Msg>) {
+        // Persist draft from previous conversation.
+        if let Some(prev_id) = self.state.active_conversation_id.clone() {
+            let draft_text = self.state.composer.text();
+            if draft_text.trim().is_empty() {
+                self.state.drafts.remove(&prev_id);
+            } else {
+                self.state.drafts.insert(prev_id.clone(), draft_text.clone());
+            }
+            if let Some(core) = self.state.core.clone() {
+                let prev_copy = prev_id;
+                let draft_copy = draft_text;
+                cx.spawn(move || {
+                    let _ = core.set_conversation_state(&prev_copy, json!({ "draft": draft_copy }));
+                    Msg::ActionCompleted(Ok(()))
+                });
+            }
+        }
+
+        // Restore draft for newly selected conversation.
+        let next_draft = self
+            .state
+            .drafts
+            .get(&id)
+            .cloned()
+            .or_else(|| self.state.conversations.iter().find(|c| c.id == id).and_then(|c| c.draft.clone()))
+            .unwrap_or_default();
+
+        self.state.active_conversation_id = Some(id.clone());
+        self.state.composer = EditorContent::new(&next_draft);
+        self.state.composer_mode = ComposerMode::Normal;
+        self.state.staged_attachments.clear();
+        self.state.emoji_popover_open = false;
+        self.state.unseen_while_scrolled_up = 0;
+        self.state.snap_bottom_token += 1;
+        self.state.scroll_edges.at_bottom = true;
+        self.state.highlighted_message_id = None;
+        self.state.in_chat_search_open = false;
+        self.state.in_chat_query.clear();
+        self.state.in_chat_results.clear();
+        self.state.safety_number = None;
+        self.state.gallery_items.clear();
+
+        if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == id) {
+            c.unread_count = 0;
+            c.marked_unread = false;
+        }
+
+        self.load_messages(id.clone(), None, false, cx);
+
+        if let Some(core) = self.state.core.clone() {
+            let cid = id.clone();
+            cx.spawn(move || {
+                let _ = core.mark_read(&cid);
+                Msg::ConversationDetailLoaded(core.get_conversation(&cid).map_err(|e| e.to_string()))
+            });
+        }
+
+        if self.state.inspector_open && self.state.inspector_tab != InspectorTab::Info {
+            self.load_gallery(id, self.state.inspector_tab, cx);
+        }
+
+        self.queue_active_media_decodes(cx);
+        cx.focus("composer-input");
+    }
+
+    fn load_gallery(&self, conversation_id: String, tab: InspectorTab, cx: &mut Cx<Msg>) {
+        let kind = match tab {
+            InspectorTab::Media => "media",
+            InspectorTab::Files => "documents",
+            InspectorTab::Links => "links",
+            InspectorTab::Info => return,
+        };
+        if self.state.options.demo {
+            return;
+        }
+        let Some(core) = self.state.core.clone() else {
+            return;
+        };
+        cx.spawn(move || {
+            let res = core.get_conversation_media(&conversation_id, kind, 60).map_err(|e| e.to_string());
+            Msg::GalleryLoaded { conversation_id, tab, result: res }
+        });
+    }
+
+    fn upsert_conversation(&mut self, incoming: WireConversation) {
+        if let Some(existing) = self.state.conversations.iter_mut().find(|c| c.id == incoming.id) {
+            let prev_members = existing.members.clone();
+            *existing = incoming;
+            if existing.members.is_none() {
+                existing.members = prev_members;
+            }
+        } else {
+            self.state.conversations.push(incoming);
+        }
+    }
+
+    fn upsert_message(&mut self, msg: WireMessage, cx: &mut Cx<Msg>) {
+        let cid = msg.conversation_id.clone();
+        let is_active = self.state.active_conversation_id.as_deref() == Some(cid.as_str());
+        let list = self.state.messages.entry(cid.clone()).or_default();
+        let mut was_new = false;
+        if let Some(slot) = list.iter_mut().find(|m| m.id == msg.id) {
+            *slot = msg.clone();
+        } else {
+            was_new = true;
+            list.push(msg.clone());
+            list.sort_by_key(|m| (m.received_at, m.timestamp));
+        }
+
+        if was_new && is_active {
+            if !self.state.scroll_edges.at_bottom && !msg.is_outgoing() {
+                self.state.unseen_while_scrolled_up += 1;
+            } else if self.state.window_focused
+                && let Some(core) = self.state.core.clone()
+            {
+                let cid2 = cid.clone();
+                cx.spawn(move || {
+                    let _ = core.mark_read(&cid2);
+                    Msg::ActionCompleted(Ok(()))
+                });
+            }
+            self.queue_active_media_decodes(cx);
+        }
+    }
+
+    fn stage_files(&mut self, paths: Vec<PathBuf>, is_temp: bool) {
+        for path in paths {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let file_name =
+                path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".to_owned());
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+            self.state.staged_attachments.push(StagedAttachment {
+                path,
+                file_name,
+                size_bytes: meta.len(),
+                is_image,
+                is_temp,
+            });
+        }
+    }
+
+    fn update_window_title(&self, cx: &mut Cx<Msg>) {
+        let Some(win) = self.state.main_window else {
+            return;
+        };
+        let unread = self.state.total_unread();
+        let title = match (&self.state.phase, self.state.active_conversation()) {
+            (Phase::Ready, Some(c)) if unread > 0 => format!("({unread}) {} — Aizu", c.title),
+            (Phase::Ready, Some(c)) => format!("{} — Aizu", c.title),
+            _ => "Aizu — Signal".to_owned(),
+        };
+        cx.set_title(win, title);
+    }
+}
+
+impl Program for AizuApp {
+    type Msg = Msg;
+
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.Aizu", "Aizu", "Signal").icon(Icon::MessageSquare)
+    }
+
+    fn launched(&mut self, cx: &mut Cx<Msg>) {
+        let win = cx.open_window(WindowSpec::new("Aizu — Signal").size(1200.0, 780.0).min_size(760.0, 500.0));
+        self.state.main_window = Some(win);
+
+        self._instance = acquire(
+            self.state.options.isolated_instance || self.state.options.demo,
+            cx.stream(),
+            Msg::ExternalActivation,
+        );
+
+        if self.state.options.demo {
+            self.init_demo();
+            self.update_window_title(cx);
+        } else {
+            self.start_discovery(cx);
+        }
+    }
+
+    fn menus(&self) -> MenuBar<Msg> {
+        let info = self.info();
+        let app_menu = Menu::new(info.name.clone())
+            .item(MenuItem::role_item("About Aizu", MenuRole::About))
+            .separator()
+            .item(
+                MenuItem::new("Settings & Keyring…", Msg::OpenSettings(SettingsTab::Keyring))
+                    .shortcut(Shortcut::cmd(',')),
+            )
+            .item(MenuItem::new("Switch Signal Profile / Keyring…", Msg::OpenKeyringChooser))
+            .separator()
+            .item(MenuItem::role_item("Hide Aizu", MenuRole::Hide).shortcut(Shortcut::cmd('H')))
+            .item(MenuItem::role_item("Hide Others", MenuRole::HideOthers).shortcut(Shortcut::cmd('H').alt()))
+            .separator()
+            .item(MenuItem::new("Quit Aizu", Msg::QuitRequested).shortcut(Shortcut::cmd('Q')));
+
+        let edit_menu = Menu::new("Edit")
+            .item(MenuItem::role_item("Undo", MenuRole::Undo).shortcut(Shortcut::cmd('Z')))
+            .item(MenuItem::role_item("Redo", MenuRole::Redo).shortcut(Shortcut::cmd('Z').shift()))
+            .separator()
+            .item(MenuItem::role_item("Cut", MenuRole::Cut).shortcut(Shortcut::cmd('X')))
+            .item(MenuItem::role_item("Copy", MenuRole::Copy).shortcut(Shortcut::cmd('C')))
+            .item(MenuItem::role_item("Paste", MenuRole::Paste).shortcut(Shortcut::cmd('V')))
+            .item(MenuItem::role_item("Select All", MenuRole::SelectAll).shortcut(Shortcut::cmd('A')))
+            .separator()
+            .item(MenuItem::new("Find in Conversation…", Msg::InChatSearchToggle).shortcut(Shortcut::cmd('F')))
+            .item(MenuItem::new("Search All Messages…", Msg::OpenGlobalSearch).shortcut(Shortcut::cmd('F').shift()));
+
+        let convo_menu = Menu::new("Conversation")
+            .item(MenuItem::new("Quick Switcher…", Msg::OpenQuickSwitcher).shortcut(Shortcut::cmd('K')))
+            .separator()
+            .item(
+                MenuItem::new("Previous Conversation", Msg::SelectNextConversation(-1))
+                    .shortcut(Shortcut::cmd_key(ShortcutKey::Up)),
+            )
+            .item(
+                MenuItem::new("Next Conversation", Msg::SelectNextConversation(1))
+                    .shortcut(Shortcut::cmd_key(ShortcutKey::Down)),
+            )
+            .separator()
+            .item(MenuItem::new("All Chats", Msg::SetFilter(ChatFilter::All)).shortcut(Shortcut::cmd('1')))
+            .item(MenuItem::new("Unread Chats", Msg::SetFilter(ChatFilter::Unread)).shortcut(Shortcut::cmd('2')))
+            .item(MenuItem::new("Group Chats", Msg::SetFilter(ChatFilter::Groups)).shortcut(Shortcut::cmd('3')))
+            .item(MenuItem::new("Archived Chats", Msg::SetFilter(ChatFilter::Archived)).shortcut(Shortcut::cmd('4')))
+            .separator()
+            .item(MenuItem::new("Attach File…", Msg::PickAttachments).shortcut(Shortcut::cmd('O')))
+            .item(MenuItem::new("Toggle Details Inspector", Msg::ToggleInspector).shortcut(Shortcut::cmd('I')));
+
+        let view_menu = Menu::new("View")
+            .item(MenuItem::new("Toggle Day / Night Theme", Msg::ToggleTheme))
+            .item(MenuItem::new("Jump to Latest Message", Msg::JumpToBottom).shortcut(Shortcut::cmd('J')))
+            .item(MenuItem::new("Keyboard Shortcuts", Msg::OpenSettings(SettingsTab::Shortcuts)));
+
+        MenuBar::standard(&info)
+            .replace(&info.name, app_menu)
+            .replace("Edit", edit_menu)
+            .with_menu(convo_menu)
+            .with_menu(view_menu)
+    }
+
+    fn close_requested(&mut self, _window: WindowKey, cx: &mut Cx<Msg>) -> bool {
+        if let Some(core) = self.state.core.take() {
+            core.shutdown();
+        }
+        cx.quit();
+        true
+    }
+
+    fn window_state(&mut self, _window: WindowKey, state: WindowState, cx: &mut Cx<Msg>) {
+        let focused = !state.suspended;
+        if self.state.window_focused != focused {
+            self.state.window_focused = focused;
+            if let Some(core) = self.state.core.clone() {
+                cx.spawn(move || {
+                    let _ = core.set_window_focus(focused);
+                    Msg::ActionCompleted(Ok(()))
+                });
+            }
+        }
+    }
+
+    fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        match msg {
+            Msg::DiscoveryFinished(report) => {
+                let auto = if !self.state.options.choose_keyring {
+                    report.auto_select(self.state.options.profile.as_deref()).map(|(p, c)| (p.clone(), c.clone()))
+                } else {
+                    None
+                };
+                self.state.discovery = Some(report);
+                if let Some((profile, cand)) = auto {
+                    self.boot_with_key(profile, cand, cx);
+                } else {
+                    self.state.phase = Phase::ChooseKeyring { error: None };
+                }
+            }
+            Msg::RescanKeyrings => self.start_discovery(cx),
+            Msg::SelectProfileCandidate { profile_idx, candidate_idx } => {
+                let pair = self.state.discovery.as_ref().and_then(|r| {
+                    let pres = r.profiles.get(profile_idx)?;
+                    let cand = pres.candidates.get(candidate_idx)?;
+                    Some((pres.profile.clone(), cand.clone()))
+                });
+                if let Some((profile, cand)) = pair {
+                    self.boot_with_key(profile, cand, cx);
+                }
+            }
+            Msg::UnlockCollection(path) => {
+                let path_clone = path.clone();
+                cx.spawn(move || {
+                    let res = aizu_keyring::secret_service::unlock_collection(&path_clone, Duration::from_secs(5));
+                    Msg::UnlockCollectionFinished { path: path_clone, result: res }
+                });
+            }
+            Msg::UnlockCollectionFinished { result, .. } => match result {
+                Ok(true) => self.start_discovery(cx),
+                Ok(false) => {
+                    self.state.phase =
+                        Phase::ChooseKeyring { error: Some("Keyring unlock prompt was dismissed.".into()) };
+                }
+                Err(e) => {
+                    self.state.phase = Phase::ChooseKeyring { error: Some(format!("Failed to unlock keyring: {e}")) };
+                }
+            },
+            Msg::BrowseCustomProfile => {
+                if let Some(win) = self.state.main_window {
+                    cx.open_panel(
+                        win,
+                        FileDialog::new().title("Choose Signal Profile Folder").directories(),
+                        |paths| Msg::CustomProfilePicked(paths.unwrap_or_default()),
+                    );
+                }
+            }
+            Msg::CustomProfilePicked(paths) => {
+                if let Some(dir) = paths.into_iter().next() {
+                    self.state.options.profile = Some(dir);
+                    self.state.options.choose_keyring = true;
+                    self.start_discovery(cx);
+                }
+            }
+            Msg::StartFreshStandaloneProfile => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                let xdg =
+                    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+                let dir = xdg.join("aizome/aizu-profile");
+                let _ = fs::create_dir_all(&dir);
+                let key = SecretHexKey::generate();
+                let profile = aizu_keyring::inspect_profile("Aizu Standalone Profile", dir);
+                let cand = KeyCandidate {
+                    id: format!("fresh:{}", profile.id),
+                    kind: KeySourceKind::AizuNativeSecretService,
+                    label: "New Aizu Keyring Entry".into(),
+                    detail: "Fresh 256-bit SQLCipher key".into(),
+                    collection_path: None,
+                    status: CandidateStatus::Verified,
+                    resolved_key: Some(key),
+                };
+                self.boot_with_key(profile, cand, cx);
+            }
+            Msg::CoreBootFinished { profile, candidate, backup_note, result } => match result {
+                Ok((handle, init)) => {
+                    let native_already = candidate.kind == KeySourceKind::AizuNativeSecretService;
+                    self.state.core = Some(handle.clone());
+                    self.state.socket_status = init.socket_status.clone();
+                    self.state.provenance = SessionProvenance {
+                        profile_id: profile.id.clone(),
+                        profile_label: profile.label.clone(),
+                        profile_path: Some(profile.path.clone()),
+                        key_source_label: candidate.label.clone(),
+                        key_source_detail: format!("{} — {}", candidate.kind.display_name(), candidate.detail),
+                        backup_note,
+                        native_binding_saved: native_already,
+                        signal_version: init.signal_version.clone(),
+                        self_id: init.self_id.clone(),
+                        self_title: init.self_title.clone(),
+                    };
+
+                    if init.status == "linked" {
+                        self.state.phase = Phase::Ready;
+                        self.load_conversations(cx);
+                        cx.send(Msg::RefreshMetrics);
+                    } else {
+                        self.state.phase = Phase::Linking {
+                            state: WireLinkingState { step: "Starting…".into(), qr_code_uri: None, error: None },
+                        };
+                        cx.send(Msg::StartLinkingNewDevice);
+                    }
+                    self.update_window_title(cx);
+                }
+                Err(err) => {
+                    self.state.phase = Phase::ChooseKeyring { error: Some(err) };
+                }
+            },
+            Msg::SaveNativeKeyringBinding => {
+                if let Some(key) = self.state.active_key_for_save.clone() {
+                    let pid = self.state.provenance.profile_id.clone();
+                    let label = self.state.provenance.profile_label.clone();
+                    cx.spawn(move || {
+                        let res = aizu_keyring::secret_service::store_native_key(
+                            &pid,
+                            &label,
+                            key.as_str(),
+                            Duration::from_secs(5),
+                        );
+                        Msg::NativeKeyringSaved(res)
+                    });
+                }
+            }
+            Msg::NativeKeyringSaved(res) => match res {
+                Ok(()) => {
+                    self.state.provenance.native_binding_saved = true;
+                    self.state.status_banner =
+                        Some(("Saved clean Aizu keyring binding in Secret Service.".into(), false));
+                }
+                Err(e) => {
+                    self.state.status_banner = Some((format!("Could not save keyring binding: {e}"), true));
+                }
+            },
+            Msg::StartLinkingNewDevice => {
+                self.state.overlay = Overlay::None;
+                if let Some(core) = self.state.core.clone() {
+                    self.state.phase = Phase::Linking {
+                        state: WireLinkingState { step: "Connecting…".into(), qr_code_uri: None, error: None },
+                    };
+                    cx.spawn(move || Msg::LinkingStarted(core.start_linking().map_err(|e| e.to_string())));
+                }
+            }
+            Msg::LinkingStarted(res) => match res {
+                Ok(st) => self.state.phase = Phase::Linking { state: st },
+                Err(e) => {
+                    self.state.phase = Phase::Linking {
+                        state: WireLinkingState { step: "Error".into(), qr_code_uri: None, error: Some(e) },
+                    };
+                }
+            },
+            Msg::CancelLinking => {
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        let _ = core.cancel_linking();
+                        Msg::ActionCompleted(Ok(()))
+                    });
+                }
+                if self.state.provenance.self_id.is_some() {
+                    self.state.phase = Phase::Ready;
+                } else {
+                    self.state.phase = Phase::ChooseKeyring { error: None };
+                }
+            }
+            Msg::RefreshMetrics => {
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || Msg::MetricsLoaded(core.get_metrics().map_err(|e| e.to_string())));
+                }
+            }
+            Msg::MetricsLoaded(Ok(m)) => self.state.core_metrics = Some(m),
+            Msg::MetricsLoaded(Err(_)) => {}
+
+            Msg::CoreEvent(ev) => match ev {
+                CoreEvent::SocketStatus(s) => self.state.socket_status = s,
+                CoreEvent::ConversationsUpdated(batch) => {
+                    for c in batch {
+                        self.upsert_conversation(c);
+                    }
+                    self.queue_avatar_decodes(cx);
+                    self.update_window_title(cx);
+                }
+                CoreEvent::MessageAdded(m) => {
+                    self.upsert_message(m, cx);
+                    self.update_window_title(cx);
+                }
+                CoreEvent::MessageUpdated(m) => {
+                    self.upsert_message(m, cx);
+                }
+                CoreEvent::MessageRemoved { id, conversation_id } => {
+                    if let Some(list) = self.state.messages.get_mut(&conversation_id) {
+                        list.retain(|m| m.id != id);
+                    }
+                }
+                CoreEvent::Notification(n) => {
+                    if !n.silent && !self.state.window_focused {
+                        cx.notify(&n.title, n.body.as_deref().unwrap_or("New Signal message"));
+                    }
+                }
+                CoreEvent::BadgeCount(_) => self.update_window_title(cx),
+                CoreEvent::LinkingState(st) => {
+                    if st.step.eq_ignore_ascii_case("Done") || st.step.eq_ignore_ascii_case("Complete") {
+                        self.state.phase = Phase::Ready;
+                        self.load_conversations(cx);
+                        cx.send(Msg::SaveNativeKeyringBinding);
+                    } else if matches!(self.state.phase, Phase::Linking { .. }) {
+                        self.state.phase = Phase::Linking { state: st };
+                    }
+                }
+                CoreEvent::CoreError(err) => {
+                    self.state.status_banner = Some((format!("Signal core notice: {err}"), true));
+                }
+                CoreEvent::Exited(code) => {
+                    if self.state.core.is_some() && code != Some(0) {
+                        self.state.status_banner =
+                            Some((format!("Signal core exited unexpectedly (code {code:?})."), true));
+                    }
+                }
+            },
+
+            Msg::SetFilter(f) => self.state.filter = f,
+            Msg::SidebarQueryChanged(q) => self.state.sidebar_query = q,
+            Msg::SelectConversation(id) => {
+                self.state.overlay = Overlay::None;
+                self.select_conversation(id, cx);
+                self.update_window_title(cx);
+            }
+            Msg::SelectNextConversation(delta) => {
+                let ids: Vec<String> = self.state.visible_conversations().into_iter().map(|c| c.id.clone()).collect();
+                if ids.is_empty() {
+                    return;
+                }
+                let cur = self
+                    .state
+                    .active_conversation_id
+                    .as_deref()
+                    .and_then(|id| ids.iter().position(|x| x == id))
+                    .unwrap_or(0);
+                let next = (cur as i32 + delta).rem_euclid(ids.len() as i32) as usize;
+                self.select_conversation(ids[next].clone(), cx);
+                self.update_window_title(cx);
+            }
+            Msg::SelectPinnedIndex(idx) => {
+                let pinned: Vec<String> = self
+                    .state
+                    .conversations
+                    .iter()
+                    .filter(|c| c.is_pinned && !c.is_archived)
+                    .map(|c| c.id.clone())
+                    .collect();
+                if let Some(id) = pinned.get(idx).cloned() {
+                    self.select_conversation(id, cx);
+                }
+            }
+            Msg::ConversationsLoaded(Ok(list)) => {
+                self.state.conversations = list;
+                if self.state.active_conversation_id.is_none()
+                    && let Some(first) = self.state.visible_conversations().first()
+                {
+                    let id = first.id.clone();
+                    self.select_conversation(id, cx);
+                }
+                self.queue_avatar_decodes(cx);
+                self.update_window_title(cx);
+            }
+            Msg::ConversationsLoaded(Err(e)) => {
+                self.state.status_banner = Some((format!("Failed to load conversations: {e}"), true));
+            }
+            Msg::ConversationDetailLoaded(Ok(detail)) => {
+                self.upsert_conversation(detail);
+            }
+            Msg::ConversationDetailLoaded(Err(_)) => {}
+
+            Msg::MessagesLoaded { conversation_id, prepend, result } => {
+                self.state.loading_older = false;
+                match result {
+                    Ok((mut msgs, has_more)) => {
+                        self.state.has_more_older.insert(conversation_id.clone(), has_more);
+                        if prepend {
+                            let entry = self.state.messages.entry(conversation_id.clone()).or_default();
+                            let existing_ids: std::collections::HashSet<String> =
+                                entry.iter().map(|m| m.id.clone()).collect();
+                            msgs.retain(|m| !existing_ids.contains(&m.id));
+                            if !msgs.is_empty() {
+                                msgs.append(entry);
+                                *entry = msgs;
+                                entry.sort_by_key(|m| (m.received_at, m.timestamp));
+                                self.state.prepend_token += 1;
+                            }
+                        } else {
+                            self.state.messages.insert(conversation_id.clone(), msgs);
+                            self.state.snap_bottom_token += 1;
+                        }
+                        if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str()) {
+                            self.queue_active_media_decodes(cx);
+                        }
+                    }
+                    Err(e) => {
+                        self.state.status_banner = Some((format!("Failed to load messages: {e}"), true));
+                    }
+                }
+            }
+            Msg::LoadOlderMessages => {
+                if self.state.loading_older {
+                    return;
+                }
+                let Some(cid) = self.state.active_conversation_id.clone() else {
+                    return;
+                };
+                if !self.state.has_more_older.get(&cid).copied().unwrap_or(false) {
+                    return;
+                }
+                let oldest = self.state.messages.get(&cid).and_then(|v| v.first()).map(|m| m.received_at);
+                self.load_messages(cid, oldest, true, cx);
+            }
+            Msg::TimelineEdgesChanged(edges) => {
+                self.state.scroll_edges = edges;
+                if edges.at_bottom {
+                    self.state.unseen_while_scrolled_up = 0;
+                }
+                if edges.near_top && !self.state.loading_older {
+                    cx.send(Msg::LoadOlderMessages);
+                }
+            }
+            Msg::JumpToBottom => {
+                self.state.snap_bottom_token += 1;
+                self.state.unseen_while_scrolled_up = 0;
+                self.state.scroll_edges.at_bottom = true;
+            }
+            Msg::ClearHighlight => self.state.highlighted_message_id = None,
+
+            Msg::InChatSearchToggle => {
+                self.state.in_chat_search_open = !self.state.in_chat_search_open;
+                if self.state.in_chat_search_open {
+                    cx.focus("in-chat-search");
+                } else {
+                    self.state.in_chat_query.clear();
+                    self.state.in_chat_results.clear();
+                }
+            }
+            Msg::InChatSearchChanged(q) => {
+                self.state.in_chat_query = q.clone();
+                if q.trim().is_empty() {
+                    self.state.in_chat_results.clear();
+                    return;
+                }
+                let Some(cid) = self.state.active_conversation_id.clone() else {
+                    return;
+                };
+                if self.state.options.demo {
+                    let ql = q.to_ascii_lowercase();
+                    let title = self.state.active_conversation().map(|c| c.title.clone()).unwrap_or_default();
+                    self.state.in_chat_results = self
+                        .state
+                        .active_messages()
+                        .iter()
+                        .filter(|m| m.body.to_ascii_lowercase().contains(&ql))
+                        .map(|m| WireSearchResult {
+                            message: m.clone(),
+                            conversation_title: title.clone(),
+                            snippet: m.body.clone(),
+                        })
+                        .collect();
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::InChatSearchLoaded(core.search_messages(&q, Some(&cid), 40).map_err(|e| e.to_string()))
+                    });
+                }
+            }
+            Msg::InChatSearchLoaded(Ok(res)) => self.state.in_chat_results = res,
+            Msg::InChatSearchLoaded(Err(_)) => {}
+            Msg::JumpToMessage { conversation_id, message_id } => {
+                self.state.overlay = Overlay::None;
+                if self.state.active_conversation_id.as_deref() != Some(conversation_id.as_str()) {
+                    self.select_conversation(conversation_id, cx);
+                }
+                self.state.highlighted_message_id = Some(message_id);
+                cx.after(Duration::from_secs(3), Msg::ClearHighlight);
+            }
+
+            // Composer & sending
+            Msg::ComposerEdit(action) => {
+                self.state.composer.perform(action);
+                // Throttled typing indicator (every 8s while actively typing).
+                if !self.state.options.demo
+                    && !self.state.composer.text().trim().is_empty()
+                    && self.state.last_typing_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(8))
+                    && let (Some(core), Some(cid)) =
+                        (self.state.core.clone(), self.state.active_conversation_id.clone())
+                {
+                    self.state.last_typing_sent = Some(Instant::now());
+                    cx.spawn(move || {
+                        let _ = core.send_typing(&cid, true);
+                        Msg::ActionCompleted(Ok(()))
+                    });
+                }
+            }
+            Msg::ComposerEscape => {
+                if !matches!(self.state.overlay, Overlay::None) {
+                    self.state.overlay = Overlay::None;
+                } else if self.state.emoji_popover_open {
+                    self.state.emoji_popover_open = false;
+                } else if !matches!(self.state.composer_mode, ComposerMode::Normal) {
+                    self.state.composer_mode = ComposerMode::Normal;
+                    self.state.composer = EditorContent::new("");
+                }
+            }
+            Msg::ComposerUpWhenEmpty => {
+                if let Some(last_mine) = self
+                    .state
+                    .active_messages()
+                    .iter()
+                    .rev()
+                    .find(|m| m.is_outgoing() && !m.is_deleted && !m.body.is_empty())
+                {
+                    let id = last_mine.id.clone();
+                    let body = last_mine.body.clone();
+                    self.state.composer_mode = ComposerMode::Edit { message_id: id, original_body: body.clone() };
+                    self.state.composer = EditorContent::new(&body);
+                }
+            }
+            Msg::ComposerPasteNonText => {
+                let clip = cx.clipboard_read();
+                cx.spawn(move || {
+                    let mimes = clip.types();
+                    let picked = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp")]
+                        .into_iter()
+                        .find(|(m, _)| mimes.iter().any(|x| x == m));
+
+                    let result = picked.and_then(|(mime, ext)| {
+                        let bytes = clip.read_type(mime, Duration::from_secs(2), 25 * 1024 * 1024)?;
+                        let base = std::env::var_os("XDG_RUNTIME_DIR")
+                            .map(PathBuf::from)
+                            .filter(|p| p.is_dir())
+                            .unwrap_or_else(std::env::temp_dir);
+                        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                        let name = format!("clipboard-{stamp}.{ext}");
+                        let dest = base.join(format!("aizu-paste-{}-{name}", std::process::id()));
+                        fs::write(&dest, &bytes).ok()?;
+                        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+                        Some((dest, name, bytes.len() as u64))
+                    });
+                    Msg::ClipboardImageReady(result)
+                });
+            }
+            Msg::ClipboardImageReady(Some((path, file_name, size_bytes))) => {
+                self.state.staged_attachments.push(StagedAttachment {
+                    path,
+                    file_name,
+                    size_bytes,
+                    is_image: true,
+                    is_temp: true,
+                });
+            }
+            Msg::ClipboardImageReady(None) => {}
+            Msg::ComposerSubmit => {
+                let Some(cid) = self.state.active_conversation_id.clone() else {
+                    return;
+                };
+                let body = self.state.composer.text();
+                let trimmed = body.trim().to_owned();
+                if trimmed.is_empty() && self.state.staged_attachments.is_empty() {
+                    return;
+                }
+
+                let mode = std::mem::take(&mut self.state.composer_mode);
+                let staged = std::mem::take(&mut self.state.staged_attachments);
+                self.state.composer = EditorContent::new("");
+                self.state.drafts.remove(&cid);
+                self.state.emoji_popover_open = false;
+                self.state.last_typing_sent = None;
+                self.state.snap_bottom_token += 1;
+
+                match mode {
+                    ComposerMode::Edit { message_id, .. } => {
+                        if self.state.options.demo {
+                            if let Some(list) = self.state.messages.get_mut(&cid)
+                                && let Some(m) = list.iter_mut().find(|m| m.id == message_id)
+                            {
+                                m.body = trimmed;
+                                m.is_edited = true;
+                            }
+                        } else if let Some(core) = self.state.core.clone() {
+                            cx.spawn(move || {
+                                Msg::ActionCompleted(
+                                    core.edit_message(&cid, &message_id, &trimmed).map_err(|e| e.to_string()),
+                                )
+                            });
+                        }
+                    }
+                    ComposerMode::Normal | ComposerMode::Reply { .. } => {
+                        let quote_id = match &mode {
+                            ComposerMode::Reply { message_id, .. } => Some(message_id.clone()),
+                            _ => None,
+                        };
+                        if self.state.options.demo {
+                            self.state.demo_next_msg_id += 1;
+                            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                            let quote = match mode {
+                                ComposerMode::Reply { author_name, preview, .. } => Some(WireQuote {
+                                    id: now_ms.saturating_sub(1000),
+                                    author_id: "demo-reply".into(),
+                                    author_name,
+                                    text: preview,
+                                    has_attachment: false,
+                                    referenced_message_not_found: false,
+                                }),
+                                _ => None,
+                            };
+                            let attachments: Vec<WireAttachment> = staged
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, s)| WireAttachment {
+                                    index: i,
+                                    content_type: if s.is_image {
+                                        "image/png".into()
+                                    } else {
+                                        "application/octet-stream".into()
+                                    },
+                                    file_name: Some(s.file_name),
+                                    size: s.size_bytes,
+                                    width: None,
+                                    height: None,
+                                    caption: None,
+                                    is_voice_note: false,
+                                    duration_ms: None,
+                                    path: Some(s.path.display().to_string()),
+                                    thumbnail_path: None,
+                                    local_key: None,
+                                    version: None,
+                                    pending: false,
+                                    blur_hash: None,
+                                })
+                                .collect();
+                            let msg = WireMessage {
+                                id: format!("demo-sent-{}", self.state.demo_next_msg_id),
+                                conversation_id: cid.clone(),
+                                timestamp: now_ms,
+                                received_at: now_ms,
+                                server_timestamp: Some(now_ms),
+                                kind: MessageKind::Outgoing,
+                                author_id: "demo-self".into(),
+                                author_name: "You".into(),
+                                author_color: "ultramarine".into(),
+                                body: trimmed.clone(),
+                                is_edited: false,
+                                is_deleted: false,
+                                is_view_once: false,
+                                expire_timer: 0,
+                                expiration_start_timestamp: None,
+                                status: Some(MessageStatus::Delivered),
+                                error_text: None,
+                                quote,
+                                reactions: vec![],
+                                attachments,
+                                link_previews: vec![],
+                                sticker_emoji: None,
+                                is_sticker: false,
+                                has_story_reply: false,
+                            };
+                            self.upsert_message(msg, cx);
+                            if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
+                                c.last_message = Some(trimmed);
+                                c.last_message_timestamp = Some(now_ms);
+                                c.active_at = Some(now_ms);
+                                c.last_message_status = Some("delivered".into());
+                            }
+                        } else if let Some(core) = self.state.core.clone() {
+                            let paths: Vec<PathBuf> = staged.iter().map(|s| s.path.clone()).collect();
+                            let temp_paths: Vec<PathBuf> =
+                                staged.into_iter().filter(|s| s.is_temp).map(|s| s.path).collect();
+                            let cid_clone = cid.clone();
+                            cx.spawn(move || {
+                                let res = core
+                                    .send_message(&cid_clone, &trimmed, quote_id.as_deref(), &paths)
+                                    .map_err(|e| e.to_string());
+                                for tp in temp_paths {
+                                    let _ = fs::remove_file(tp);
+                                }
+                                Msg::MessageSent { conversation_id: cid_clone, result: res }
+                            });
+                        }
+                    }
+                }
+            }
+            Msg::MessageSent { result, .. } => match result {
+                Ok(Some(msg)) => {
+                    self.upsert_message(msg, cx);
+                    self.state.snap_bottom_token += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.state.status_banner = Some((format!("Failed to send message: {e}"), true));
+                }
+            },
+
+            Msg::StartReply(message_id) => {
+                if let Some(m) = self.state.active_messages().iter().find(|m| m.id == message_id) {
+                    let preview = if m.body.is_empty() && !m.attachments.is_empty() {
+                        "Attachment".to_owned()
+                    } else {
+                        m.body.clone()
+                    };
+                    self.state.composer_mode =
+                        ComposerMode::Reply { message_id, author_name: m.author_name.clone(), preview };
+                    cx.focus("composer-input");
+                }
+            }
+            Msg::StartEdit(message_id) => {
+                if let Some(m) = self.state.active_messages().iter().find(|m| m.id == message_id) {
+                    let body = m.body.clone();
+                    self.state.composer_mode = ComposerMode::Edit { message_id, original_body: body.clone() };
+                    self.state.composer = EditorContent::new(&body);
+                    cx.focus("composer-input");
+                }
+            }
+            Msg::CancelComposerMode => {
+                let was_edit = matches!(self.state.composer_mode, ComposerMode::Edit { .. });
+                self.state.composer_mode = ComposerMode::Normal;
+                if was_edit {
+                    self.state.composer = EditorContent::new("");
+                }
+            }
+            Msg::ToggleEmojiPopover => self.state.emoji_popover_open = !self.state.emoji_popover_open,
+            Msg::InsertEmoji(emoji) => {
+                self.state.composer.perform(EditorAction::Insert(emoji));
+                self.state.emoji_popover_open = false;
+                cx.focus("composer-input");
+            }
+            Msg::PickAttachments => {
+                if let Some(win) = self.state.main_window {
+                    cx.open_panel(win, FileDialog::new().title("Attach Files").multiple(), |paths| {
+                        Msg::AttachmentsPicked(paths.unwrap_or_default())
+                    });
+                }
+            }
+            Msg::AttachmentsPicked(paths) | Msg::DropFiles(paths) => self.stage_files(paths, false),
+            Msg::RemoveStagedAttachment(idx) => {
+                if idx < self.state.staged_attachments.len() {
+                    let removed = self.state.staged_attachments.remove(idx);
+                    if removed.is_temp {
+                        let _ = fs::remove_file(removed.path);
+                    }
+                }
+            }
+            Msg::CopyMessageText(t) => {
+                cx.set_clipboard_text(&t);
+                self.state.status_banner = Some(("Copied message text to clipboard.".into(), false));
+            }
+            Msg::OpenReactionPicker(message_id) => {
+                self.state.overlay = Overlay::ReactionPicker { message_id };
+            }
+            Msg::ToggleReaction { message_id, emoji, remove } => {
+                if matches!(self.state.overlay, Overlay::ReactionPicker { .. }) {
+                    self.state.overlay = Overlay::None;
+                }
+                if self.state.options.demo {
+                    if let Some(cid) = self.state.active_conversation_id.clone()
+                        && let Some(list) = self.state.messages.get_mut(&cid)
+                        && let Some(m) = list.iter_mut().find(|m| m.id == message_id)
+                    {
+                        if remove {
+                            m.reactions.retain(|r| !(r.is_me && r.emoji == emoji));
+                        } else {
+                            m.reactions.retain(|r| !r.is_me);
+                            m.reactions.push(WireReaction {
+                                emoji,
+                                from_id: "demo-self".into(),
+                                from_name: "You".into(),
+                                timestamp: chrono::Utc::now().timestamp_millis().max(0) as u64,
+                                is_me: true,
+                            });
+                        }
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ActionCompleted(core.send_reaction(&message_id, &emoji, remove).map_err(|e| e.to_string()))
+                    });
+                }
+            }
+            Msg::RequestDeleteMessage { message_id, can_delete_for_everyone } => {
+                self.state.overlay = Overlay::ConfirmDelete { message_id, can_delete_for_everyone };
+            }
+            Msg::ConfirmDeleteMessage { message_id, for_everyone } => {
+                self.state.overlay = Overlay::None;
+                if self.state.options.demo {
+                    if let Some(cid) = self.state.active_conversation_id.clone()
+                        && let Some(list) = self.state.messages.get_mut(&cid)
+                    {
+                        if for_everyone {
+                            if let Some(m) = list.iter_mut().find(|m| m.id == message_id) {
+                                m.is_deleted = true;
+                                m.body.clear();
+                            }
+                        } else {
+                            list.retain(|m| m.id != message_id);
+                        }
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ActionCompleted(core.delete_message(&message_id, for_everyone).map_err(|e| e.to_string()))
+                    });
+                }
+            }
+            Msg::RetryMessage(message_id) => {
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || Msg::ActionCompleted(core.retry_message(&message_id).map_err(|e| e.to_string())));
+                }
+            }
+            Msg::ActionCompleted(Ok(())) => {}
+            Msg::ActionCompleted(Err(e)) => {
+                self.state.status_banner = Some((format!("Action failed: {e}"), true));
+            }
+
+            // Inspector & Conversation state mutations
+            Msg::ToggleInspector => {
+                self.state.inspector_open = !self.state.inspector_open;
+                if self.state.inspector_open
+                    && let Some(cid) = self.state.active_conversation_id.clone()
+                    && self.state.inspector_tab != InspectorTab::Info
+                {
+                    self.load_gallery(cid, self.state.inspector_tab, cx);
+                }
+            }
+            Msg::SetInspectorTab(tab) => {
+                self.state.inspector_tab = tab;
+                if let Some(cid) = self.state.active_conversation_id.clone() {
+                    self.load_gallery(cid, tab, cx);
+                }
+            }
+            Msg::TogglePin(id) => {
+                let next = !self.state.conversations.iter().find(|c| c.id == id).is_some_and(|c| c.is_pinned);
+                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == id) {
+                    c.is_pinned = next;
+                }
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.set_conversation_state(&id, json!({ "pinned": next })).map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::ToggleArchive(id) => {
+                let next = !self.state.conversations.iter().find(|c| c.id == id).is_some_and(|c| c.is_archived);
+                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == id) {
+                    c.is_archived = next;
+                }
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.set_conversation_state(&id, json!({ "archived": next })).map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::ToggleMarkUnread(id) => {
+                let next = !self.state.conversations.iter().find(|c| c.id == id).is_some_and(|c| c.has_unread());
+                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == id) {
+                    c.marked_unread = next;
+                    if !next {
+                        c.unread_count = 0;
+                    }
+                }
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.set_conversation_state(&id, json!({ "markedUnread": next }))
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::SetMute { conversation_id, mute_until } => {
+                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
+                    c.is_muted = mute_until > 0;
+                    c.mute_expires_at = (mute_until > 0).then_some(mute_until);
+                }
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.set_conversation_state(&conversation_id, json!({ "mutedUntil": mute_until }))
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::SetExpireTimer { conversation_id, secs } => {
+                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
+                    c.expire_timer = secs;
+                }
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.set_conversation_state(&conversation_id, json!({ "expireTimer": secs }))
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::LoadSafetyNumber(cid) => {
+                if self.state.options.demo {
+                    self.state.safety_number = Some(WireSafetyNumber {
+                        conversation_id: cid,
+                        number: "418297304519820471638291047561928374650192837465102938475610".into(),
+                        verified: true,
+                    });
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || Msg::SafetyNumberLoaded(core.get_safety_number(&cid).map_err(|e| e.to_string())));
+                }
+            }
+            Msg::SafetyNumberLoaded(Ok(sn)) => self.state.safety_number = Some(sn),
+            Msg::SafetyNumberLoaded(Err(e)) => {
+                self.state.status_banner = Some((format!("Could not compute safety number: {e}"), true));
+            }
+            Msg::ToggleVerified(cid) => {
+                if self.state.options.demo {
+                    if let Some(sn) = &mut self.state.safety_number {
+                        sn.verified = !sn.verified;
+                    }
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
+                        c.is_verified = !c.is_verified;
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || Msg::VerifiedToggled {
+                        conversation_id: cid.clone(),
+                        result: core.set_verified(&cid).map_err(|e| e.to_string()),
+                    });
+                }
+            }
+            Msg::VerifiedToggled { conversation_id, result } => match result {
+                Ok(v) => {
+                    if let Some(sn) = &mut self.state.safety_number
+                        && sn.conversation_id == conversation_id
+                    {
+                        sn.verified = v;
+                    }
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
+                        c.is_verified = v;
+                    }
+                }
+                Err(e) => self.state.status_banner = Some((format!("Verification update failed: {e}"), true)),
+            },
+            Msg::GalleryLoaded { result: Ok(items), .. } => self.state.gallery_items = items,
+            Msg::GalleryLoaded { result: Err(_), .. } => {}
+
+            // Media & Lightbox
+            Msg::MediaDecoded { key, result } => match result {
+                Ok(img) => self.state.media_cache.insert(key, img),
+                Err(_) => self.state.media_cache.mark_failed(&key),
+            },
+            Msg::OpenAttachment { message_id, attachment_index } => {
+                let found = self.state.active_messages().iter().find(|m| m.id == message_id).and_then(|m| {
+                    let a = m.attachments.get(attachment_index)?;
+                    Some((
+                        a.file_name.clone().unwrap_or_else(|| a.content_type.clone()),
+                        format!("{} · {}", m.author_name, format_bytes(a.size)),
+                        a.is_image(),
+                    ))
+                });
+                let Some((title, subtitle, is_image)) = found else {
+                    return;
+                };
+                let key = format!("att:{message_id}:{attachment_index}");
+                if self.state.options.demo && is_image {
+                    self.state.overlay = Overlay::Lightbox { title, subtitle, image_key: key, file_path: None };
+                    return;
+                }
+                if let Some(core) = self.state.core.clone() {
+                    if is_image {
+                        self.state.overlay = Overlay::Lightbox {
+                            title: title.clone(),
+                            subtitle: subtitle.clone(),
+                            image_key: key.clone(),
+                            file_path: None,
+                        };
+                    }
+                    cx.spawn(move || {
+                        let res = core
+                            .resolve_attachment(&message_id, attachment_index, false)
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| {
+                                r.path.map(PathBuf::from).ok_or_else(|| "Attachment still downloading…".into())
+                            });
+                        Msg::AttachmentResolvedForOpen { title, subtitle, is_image, result: res }
+                    });
+                }
+            }
+            Msg::AttachmentResolvedForOpen { title, subtitle, is_image, result } => match result {
+                Ok(path) => {
+                    if is_image {
+                        let full_key = format!("full:{}", path.display());
+                        self.state.overlay = Overlay::Lightbox {
+                            title,
+                            subtitle,
+                            image_key: full_key.clone(),
+                            file_path: Some(path.clone()),
+                        };
+                        cx.spawn(move || Msg::MediaDecoded { key: full_key, result: decode_image_file(&path, 2048) });
+                    } else {
+                        cx.open_url(&format!("file://{}", path.display()));
+                    }
+                }
+                Err(e) => {
+                    self.state.status_banner = Some((e, true));
+                }
+            },
+            Msg::SaveAttachment { message_id, attachment_index, suggested_name } => {
+                if let Some(win) = self.state.main_window {
+                    cx.save_panel(
+                        win,
+                        FileDialog::new().title("Save Attachment").file_name(&suggested_name),
+                        move |dest| Msg::SaveAttachmentPathPicked {
+                            message_id: message_id.clone(),
+                            attachment_index,
+                            dest,
+                        },
+                    );
+                }
+            }
+            Msg::SaveAttachmentPathPicked { message_id, attachment_index, dest } => {
+                let Some(dest) = dest else {
+                    return;
+                };
+                if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        let res = core
+                            .resolve_attachment(&message_id, attachment_index, false)
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| {
+                                let src = r.path.ok_or_else(|| "Attachment not downloaded yet".to_owned())?;
+                                fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+                                Ok(())
+                            });
+                        Msg::ActionCompleted(res)
+                    });
+                }
+            }
+            Msg::OpenExternalUrl(url) => cx.open_url(&url),
+
+            // Overlays & Global Actions
+            Msg::OpenQuickSwitcher => {
+                self.state.overlay = Overlay::QuickSwitcher { query: String::new(), selected: 0 };
+                cx.focus("quick-switcher-input");
+            }
+            Msg::QuickSwitcherQuery(q) => {
+                if let Overlay::QuickSwitcher { query, selected } = &mut self.state.overlay {
+                    *query = q;
+                    *selected = 0;
+                }
+            }
+            Msg::QuickSwitcherMove(delta) => {
+                if let Overlay::QuickSwitcher { query, selected } = &self.state.overlay {
+                    let count = self.state.quick_switcher_matches(query).len();
+                    if count > 0 {
+                        let next = (*selected as i32 + delta).rem_euclid(count as i32) as usize;
+                        if let Overlay::QuickSwitcher { selected: s, .. } = &mut self.state.overlay {
+                            *s = next;
+                        }
+                    }
+                }
+            }
+            Msg::QuickSwitcherConfirm => {
+                let picked = if let Overlay::QuickSwitcher { query, selected } = &self.state.overlay {
+                    let matches = self.state.quick_switcher_matches(query);
+                    matches.get((*selected).min(matches.len().saturating_sub(1))).map(|c| c.id.clone())
+                } else {
+                    None
+                };
+                if let Some(id) = picked {
+                    self.state.overlay = Overlay::None;
+                    self.select_conversation(id, cx);
+                }
+            }
+            Msg::OpenGlobalSearch => {
+                self.state.overlay =
+                    Overlay::GlobalSearch { query: String::new(), results: Vec::new(), searching: false };
+                cx.focus("global-search-input");
+            }
+            Msg::GlobalSearchQuery(q) => {
+                let trimmed = q.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.state.overlay = Overlay::GlobalSearch { query: q, results: Vec::new(), searching: false };
+                    return;
+                }
+                if self.state.options.demo {
+                    let ql = trimmed.to_ascii_lowercase();
+                    let mut results = Vec::new();
+                    for c in &self.state.conversations {
+                        if let Some(ms) = self.state.messages.get(&c.id) {
+                            for m in ms {
+                                if m.body.to_ascii_lowercase().contains(&ql) {
+                                    results.push(WireSearchResult {
+                                        message: m.clone(),
+                                        conversation_title: c.title.clone(),
+                                        snippet: m.body.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    self.state.overlay = Overlay::GlobalSearch { query: q, results, searching: false };
+                } else if let Some(core) = self.state.core.clone() {
+                    self.state.overlay =
+                        Overlay::GlobalSearch { query: q.clone(), results: Vec::new(), searching: true };
+                    cx.spawn(move || Msg::GlobalSearchLoaded {
+                        query: q.clone(),
+                        result: core.search_messages(&trimmed, None, 60).map_err(|e| e.to_string()),
+                    });
+                }
+            }
+            Msg::GlobalSearchLoaded { query, result } => {
+                if let Overlay::GlobalSearch { query: cur, results, searching } = &mut self.state.overlay
+                    && *cur == query
+                {
+                    *searching = false;
+                    if let Ok(r) = result {
+                        *results = r;
+                    }
+                }
+            }
+            Msg::OpenSettings(tab) => {
+                self.state.overlay = Overlay::Settings { tab };
+                if tab == SettingsTab::Diagnostics {
+                    cx.send(Msg::RefreshMetrics);
+                }
+            }
+            Msg::OpenKeyringChooser => {
+                self.state.overlay = Overlay::None;
+                self.state.options.choose_keyring = true;
+                self.start_discovery(cx);
+            }
+            Msg::CloseOverlay => self.state.overlay = Overlay::None,
+            Msg::ToggleTheme => {
+                let mut next = cx.appearance();
+                next.theme = match next.theme {
+                    ThemeChoice::Day => ThemeChoice::Night,
+                    _ => ThemeChoice::Day,
+                };
+                cx.set_appearance(next);
+            }
+            Msg::DismissBanner => self.state.status_banner = None,
+            Msg::ExternalActivation(_arg) => {
+                if let Some(win) = self.state.main_window {
+                    cx.activate(win);
+                }
+            }
+            Msg::QuitRequested => {
+                if let Some(core) = self.state.core.take() {
+                    core.shutdown();
+                }
+                cx.quit();
+            }
+        }
+    }
+
+    fn view(&self, _window: WindowKey) -> Element<Msg> {
+        view_root(&self.state)
+    }
+}

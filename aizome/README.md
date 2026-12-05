@@ -1,0 +1,38 @@
+# Aizu 合図 — Native Signal Client for Aizome & Sekka
+
+**Aizu** (`aizome-aizu`) is a native Wayland Signal client built for Aizome and Sekka on `aizome-kit`, backed directly by upstream Signal Desktop's protocol, SQLCipher storage engine, and official `@signalapp/libsignal-client` without Electron, Chromium, or React DOM.
+
+## Experience
+
+- **Instant startup, native feel**: Native Wayland window with Aizome's Night, Day, and High Contrast themes, global menu bar, crisp monospace metadata, and sub-millisecond layout updates.
+- **Reuses your existing Signal Desktop session**: Aizu automatically inspects `~/.config/Signal` (and Signal Beta / Flatpak / custom profiles) and checks all available desktop keyrings (GNOME Keyring / Secret Service, Qt Keychain / KWallet-bridged entries, Chromium libsecret, and active KWallet6/5) with strict D-Bus timeouts so it never wedges on startup.
+  - When exactly one profile and one cryptographically verified key match, Aizu opens straight into your chats without re-linking a new device.
+  - When multiple profiles or multiple distinct keyring sources are detected — or when a collection is locked — Aizu opens an interactive **Keyring & Profile Chooser** showing verification status and letting you unlock or decide.
+  - You can open the chooser anytime with `aizome-aizu --choose-keyring` or **Settings → Keyring**.
+- **Non-destructive safety**: Aizu never rewrites Signal Desktop's `config.json` keyring metadata and automatically saves a `0600` pre-migration snapshot of `db.sqlite` to `~/.local/state/aizome/aizu/backups/` before first opening an existing profile.
+- **Keyboard-first messaging**:
+  - `❖K` — Quick Switcher across all conversations
+  - `❖F` — Search inside the active conversation
+  - `⇧❖F` — Full-text search across all messages
+  - `❖I` — Toggle Details & Safety Number inspector
+  - `❖1`–`❖4` — Filter All / Unread / Groups / Archived chats
+  - `❖↑` / `❖↓` — Previous / Next conversation
+  - `Enter` sends, `⇧Enter` inserts a newline, `↑` in an empty composer edits your last sent message, `⎋` cancels reply/edit or closes overlays, and `❖V` pastes clipboard images directly as attachments.
+- **Built-in offline preview**: Run `aizome-aizu --demo` to explore the full interface with synthetic data without touching any profile or keyring.
+
+## Usage
+
+```bash
+aizome-aizu                  # Start normally (auto-unlocks unambiguous existing profile)
+aizome-aizu --choose-keyring # Always show the multi-source keyring & profile chooser
+aizome-aizu --profile DIR    # Open a specific Signal profile directory
+aizome-aizu --offline        # Open local encrypted database without connecting to Signal
+aizome-aizu --demo           # Launch offline UI demo with synthetic conversations
+```
+
+## Current Limits
+
+- **Voice and video calls** (RingRTC) are not yet supported in Aizu; call notifications appear in the timeline, and calls should be answered on a phone or secondary device.
+- **View-once media** shows a safe tombstone prompting you to open it on your phone.
+- **Stories** are not surfaced in the main chat workspace.
+- **First-time device linking** works via QR code (`Link New Device (QR)…`), while reusing an existing desktop session requires no re-linking.

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Aizu
+GenericName=Signal
+Comment=Native encrypted Signal messenger for Aizome
+Keywords=signal;chat;messenger;encrypted;messages;aizu;
+Exec=aizome-aizu %U
+Icon=org.aizome.Aizu
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+MimeType=x-scheme-handler/sgnl;
+StartupWMClass=org.aizome.Aizu
+DBusActivatable=false
