@@ -330,14 +330,17 @@ impl AizuApp {
         if was_new && is_active {
             if !self.state.scroll_edges.at_bottom && !msg.is_outgoing() {
                 self.state.unseen_while_scrolled_up += 1;
-            } else if self.state.window_focused
-                && let Some(core) = self.state.core.clone()
-            {
-                let cid2 = cid.clone();
-                cx.spawn(move || {
-                    let _ = core.mark_read(&cid2);
-                    Msg::ActionCompleted(Ok(()))
-                });
+            } else {
+                self.state.snap_bottom_token += 1;
+                if self.state.window_focused
+                    && let Some(core) = self.state.core.clone()
+                {
+                    let cid2 = cid.clone();
+                    cx.spawn(move || {
+                        let _ = core.mark_read(&cid2);
+                        Msg::ActionCompleted(Ok(()))
+                    });
+                }
             }
             self.queue_active_media_decodes(cx);
         }
@@ -566,6 +569,23 @@ impl Program for AizuApp {
             Msg::CoreBootFinished { profile, candidate, backup_note, result } => match result {
                 Ok((handle, init)) => {
                     let native_already = candidate.kind == KeySourceKind::AizuNativeSecretService;
+                    // Clear demo mode and any previous session state so switching profiles
+                    // (including from --demo) loads real messages, avatars, and media.
+                    self.state.options.demo = false;
+                    self.state.conversations.clear();
+                    self.state.active_conversation_id = None;
+                    self.state.messages.clear();
+                    self.state.has_more_older.clear();
+                    self.state.loading_older = false;
+                    self.state.drafts.clear();
+                    self.state.composer_mode = ComposerMode::Normal;
+                    self.state.staged_attachments.clear();
+                    self.state.gallery_items.clear();
+                    self.state.safety_number = None;
+                    self.state.media_cache = crate::media::MediaCache::new(192);
+                    self.state.resolved_files.clear();
+                    self.state.status_banner = None;
+
                     self.state.core = Some(handle.clone());
                     self.state.socket_status = init.socket_status.clone();
                     self.state.provenance = SessionProvenance {

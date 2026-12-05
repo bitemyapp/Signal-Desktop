@@ -305,6 +305,22 @@ function resolveConversationTitle(attrs: any): string {
   return attrs.aci || attrs.id || 'Unknown';
 }
 
+function toUint(v: unknown, fallback = 0): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.trunc(n);
+}
+
+function toOptionalUint(v: unknown): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return undefined;
+  return Math.trunc(v);
+}
+
+function durationSecondsToMs(v: unknown): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return undefined;
+  return Math.round(v * 1000);
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function serializeConversation(convo: any, includeMembers = false): WireConversation {
   const attrs = convo?.attributes ?? convo;
@@ -331,7 +347,7 @@ function serializeConversation(convo: any, includeMembers = false): WireConversa
       .map((m: any) => {
         const aci = m.aci || m.serviceId;
         const c = aci
-          ? getWin().ConversationController?.getByServiceId?.(aci)
+          ? getWin().ConversationController?.get?.(aci)
           : undefined;
         const ca = c?.attributes;
         return {
@@ -370,27 +386,22 @@ function serializeConversation(convo: any, includeMembers = false): WireConversa
     color: String(attrs.color || 'ultramarine'),
     avatarPath: avatar?.path || undefined,
     avatarKey: avatar?.localKey || undefined,
-    avatarSize: typeof avatar?.size === 'number' ? avatar.size : undefined,
-    avatarVersion: typeof avatar?.version === 'number' ? avatar.version : undefined,
-    unreadCount: Number(attrs.unreadCount || 0),
+    avatarSize: toOptionalUint(avatar?.size),
+    avatarVersion: toOptionalUint(avatar?.version),
+    unreadCount: toUint(attrs.unreadCount, 0),
     markedUnread: Boolean(attrs.markedUnread),
     isPinned: typeof attrs.inbox_position === 'number' && attrs.inbox_position > 0,
     isArchived: Boolean(attrs.isArchived),
     isMuted,
-    muteExpiresAt:
-      muteExpiresAt && Number.isFinite(muteExpiresAt) ? muteExpiresAt : undefined,
+    muteExpiresAt: toOptionalUint(muteExpiresAt),
     isBlocked: Boolean(attrs.isBlocked),
     isVerified: attrs.verified === 2,
     isNoteToSelf,
     isMessageRequest: Boolean(attrs.messageRequest),
-    expireTimer: Number(attrs.expireTimer || 0),
+    expireTimer: toUint(attrs.expireTimer, 0),
     lastMessage: typeof attrs.lastMessage === 'string' ? attrs.lastMessage : undefined,
     lastMessageTimestamp:
-      typeof attrs.timestamp === 'number'
-        ? attrs.timestamp
-        : typeof attrs.active_at === 'number'
-          ? attrs.active_at
-          : undefined,
+      toOptionalUint(attrs.timestamp) ?? toOptionalUint(attrs.active_at),
     lastMessageStatus:
       typeof attrs.lastMessageStatus === 'string'
         ? attrs.lastMessageStatus
@@ -400,9 +411,8 @@ function serializeConversation(convo: any, includeMembers = false): WireConversa
         ? attrs.lastMessageAuthor
         : undefined,
     draft: typeof attrs.draft === 'string' ? attrs.draft : undefined,
-    draftTimestamp:
-      typeof attrs.draftTimestamp === 'number' ? attrs.draftTimestamp : undefined,
-    activeAt: typeof attrs.active_at === 'number' ? attrs.active_at : undefined,
+    draftTimestamp: toOptionalUint(attrs.draftTimestamp),
+    activeAt: toOptionalUint(attrs.active_at),
     memberCount: attrs.type === 'group' ? memberIds.length : 2,
     about: typeof attrs.about === 'string' ? attrs.about : undefined,
     aboutEmoji: typeof attrs.aboutEmoji === 'string' ? attrs.aboutEmoji : undefined,
@@ -424,16 +434,23 @@ function lookupAuthorInfo(
       color: ourConvo?.attributes?.color ?? 'ultramarine',
     };
   }
-  const serviceId = msg.sourceServiceId || msg.sourceUuid;
-  const convo =
-    (serviceId && cc?.getByServiceId?.(serviceId)) ||
-    (msg.source && cc?.get?.(msg.source)) ||
-    (msg.conversationId && cc?.get?.(msg.conversationId));
-  if (convo?.attributes) {
+  const serviceId = msg.sourceServiceId || msg.sourceUuid || msg.sourceAci;
+  const directConvo =
+    (serviceId && cc?.get?.(serviceId)) ||
+    (msg.source && cc?.get?.(msg.source));
+  if (directConvo?.attributes) {
     return {
-      id: String(convo.attributes.id),
-      name: resolveConversationTitle(convo.attributes),
-      color: String(convo.attributes.color || 'ultramarine'),
+      id: String(directConvo.attributes.id),
+      name: resolveConversationTitle(directConvo.attributes),
+      color: String(directConvo.attributes.color || 'ultramarine'),
+    };
+  }
+  const fallbackConvo = msg.conversationId && cc?.get?.(msg.conversationId);
+  if (fallbackConvo?.attributes && fallbackConvo.attributes.type !== 'group') {
+    return {
+      id: String(fallbackConvo.attributes.id),
+      name: resolveConversationTitle(fallbackConvo.attributes),
+      color: String(fallbackConvo.attributes.color || 'ultramarine'),
     };
   }
   return {
@@ -526,16 +543,16 @@ function serializeMessage(raw: any): WireMessage {
         index,
         contentType: String(att.contentType || 'application/octet-stream'),
         fileName: att.fileName || undefined,
-        size: Number(att.size || 0),
-        width: typeof att.width === 'number' ? att.width : undefined,
-        height: typeof att.height === 'number' ? att.height : undefined,
+        size: toUint(att.size, 0),
+        width: toOptionalUint(att.width),
+        height: toOptionalUint(att.height),
         caption: typeof att.caption === 'string' ? att.caption : undefined,
         isVoiceNote: Boolean(att.flags && (att.flags & 1) !== 0),
-        durationMs: typeof att.duration === 'number' ? att.duration : undefined,
+        durationMs: durationSecondsToMs(att.duration),
         path: att.path || undefined,
         thumbnailPath: att.thumbnail?.path || undefined,
         localKey: att.localKey || undefined,
-        version: typeof att.version === 'number' ? att.version : undefined,
+        version: toOptionalUint(att.version),
         pending: Boolean(att.pending),
         blurHash: typeof att.blurHash === 'string' ? att.blurHash : undefined,
       }))
@@ -546,7 +563,7 @@ function serializeMessage(raw: any): WireMessage {
       msg.reactions.map((r: any) => {
         const fromId = String(r.fromId || '');
         const cc = getWin().ConversationController;
-        const c = cc?.get?.(fromId) || cc?.getByServiceId?.(fromId);
+        const c = cc?.get?.(fromId);
         const isMe = Boolean(
           (ourId && fromId === ourId) || (ourAci && fromId === ourAci)
         );
@@ -558,7 +575,7 @@ function serializeMessage(raw: any): WireMessage {
             : c?.attributes
               ? resolveConversationTitle(c.attributes)
               : fromId,
-          timestamp: Number(r.timestamp || 0),
+          timestamp: toUint(r.timestamp, 0),
           isMe,
         };
       })
@@ -568,12 +585,12 @@ function serializeMessage(raw: any): WireMessage {
   if (msg.quote) {
     const cc = getWin().ConversationController;
     const qaId = msg.quote.authorAci || msg.quote.author || '';
-    const qc = cc?.getByServiceId?.(qaId) || cc?.get?.(qaId);
+    const qc = cc?.get?.(qaId);
     const isMe = Boolean(
       (ourId && qc?.id === ourId) || (ourAci && qaId === ourAci)
     );
     quote = {
-      id: Number(msg.quote.id || 0),
+      id: toUint(msg.quote.id, 0),
       authorId: String(qc?.id || qaId),
       authorName: isMe
         ? 'You'
@@ -605,10 +622,9 @@ function serializeMessage(raw: any): WireMessage {
   return {
     id: String(msg.id),
     conversationId: String(msg.conversationId),
-    timestamp: Number(msg.sent_at || msg.timestamp || msg.received_at || 0),
-    receivedAt: Number(msg.received_at || msg.sent_at || 0),
-    serverTimestamp:
-      typeof msg.serverTimestamp === 'number' ? msg.serverTimestamp : undefined,
+    timestamp: toUint(msg.sent_at || msg.timestamp || msg.received_at, 0),
+    receivedAt: toUint(msg.received_at || msg.sent_at, 0),
+    serverTimestamp: toOptionalUint(msg.serverTimestamp),
     kind,
     authorId: author.id,
     authorName: author.name,
@@ -617,11 +633,8 @@ function serializeMessage(raw: any): WireMessage {
     isEdited: Boolean(msg.editHistory && msg.editHistory.length > 0),
     isDeleted,
     isViewOnce: Boolean(msg.isViewOnce),
-    expireTimer: Number(msg.expireTimer || 0),
-    expirationStartTimestamp:
-      typeof msg.expirationStartTimestamp === 'number'
-        ? msg.expirationStartTimestamp
-        : undefined,
+    expireTimer: toUint(msg.expireTimer, 0),
+    expirationStartTimestamp: toOptionalUint(msg.expirationStartTimestamp),
     status: computeMessageStatus(msg),
     errorText:
       Array.isArray(msg.errors) && msg.errors.length > 0
@@ -754,6 +767,96 @@ function attachLiveObservers(): void {
     }
   });
 
+  // Signal-Desktop's Redux reducer drops MESSAGES_ADDED / MESSAGE_CHANGED when
+  // no conversation is opened in Signal's React UI (state.messagesByConversation
+  // stays empty). Hook the live action creators and MessageCache.saveMessage
+  // directly so incoming messages, sent/delivery/read receipt updates, edits,
+  // reactions, and deletions always stream to Aizu in real time.
+  const seenLiveMessageIds = new Set<string>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const emitLiveMessage = (raw: any, forceKind?: 'messageAdded' | 'messageUpdated') => {
+    try {
+      const attrs = raw?.attributes ?? raw;
+      if (!attrs || !attrs.id || !attrs.conversationId || attrs.type === 'story') {
+        return;
+      }
+      const id = String(attrs.id);
+      const wire = serializeMessage(attrs);
+      const event =
+        forceKind ?? (seenLiveMessageIds.has(id) ? 'messageUpdated' : 'messageAdded');
+      seenLiveMessageIds.add(id);
+      if (seenLiveMessageIds.size > 4000) {
+        const first = seenLiveMessageIds.values().next().value;
+        if (first !== undefined) seenLiveMessageIds.delete(first);
+      }
+      emitEvent(event, { message: wire });
+      scheduleConversationFlush(wire.conversationId);
+    } catch (err) {
+      log.error('Live message emit error', err);
+    }
+  };
+
+  const convActions = win.reduxActions?.conversations;
+  if (convActions && !convActions.__aizuHooked) {
+    convActions.__aizuHooked = true;
+
+    if (typeof convActions.messagesAdded === 'function') {
+      const origMessagesAdded = convActions.messagesAdded;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      convActions.messagesAdded = (payload: any) => {
+        if (Array.isArray(payload?.messages)) {
+          for (const m of payload.messages) {
+            emitLiveMessage(m, 'messageAdded');
+          }
+        }
+        return origMessagesAdded(payload);
+      };
+    }
+
+    if (typeof convActions.messageChanged === 'function') {
+      const origMessageChanged = convActions.messageChanged;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      convActions.messageChanged = (id: string, conversationId: string, data: any) => {
+        const target = data ?? win.MessageCache?.getById?.(id);
+        if (target) {
+          emitLiveMessage(target, 'messageUpdated');
+        }
+        return origMessageChanged(id, conversationId, data);
+      };
+    }
+
+    if (typeof convActions.messageDeleted === 'function') {
+      const origMessageDeleted = convActions.messageDeleted;
+      convActions.messageDeleted = (id: string, conversationId: string) => {
+        try {
+          seenLiveMessageIds.delete(String(id));
+          emitEvent('messageRemoved', {
+            id: String(id),
+            conversationId: String(conversationId ?? ''),
+          });
+          if (conversationId) {
+            scheduleConversationFlush(String(conversationId));
+          }
+        } catch (err) {
+          log.error('Live messageDeleted emit error', err);
+        }
+        return origMessageDeleted(id, conversationId);
+      };
+    }
+  }
+
+  const msgCache = win.MessageCache;
+  if (msgCache && typeof msgCache.saveMessage === 'function' && !msgCache.__aizuHooked) {
+    msgCache.__aizuHooked = true;
+    const origSaveMessage = msgCache.saveMessage.bind(msgCache);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    msgCache.saveMessage = async (message: any, options?: any) => {
+      const result = await origSaveMessage(message, options);
+      emitLiveMessage(message);
+      return result;
+    };
+  }
+
   // Also observe Whisper events for immediate incoming messages & typing
   const whisper = win.Whisper?.events;
   if (whisper?.on) {
@@ -852,6 +955,44 @@ function extensionForMime(mime?: string, fileName?: string): string {
       return '.pdf';
     default:
       return '.bin';
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function markConversationFullyRead(convo: any, conversationId: string): Promise<void> {
+  if (convo.get?.('markedUnread') && typeof convo.setMarkedUnread === 'function') {
+    convo.setMarkedUnread(false);
+  }
+  const lastMessage = await preloadApi.DataReader.getLastConversationMessage({
+    conversationId,
+  });
+  const now = Date.now();
+  const readTarget = lastMessage
+    ? {
+        received_at: Math.max(Number(lastMessage.received_at || 0), now),
+        sent_at: Number(lastMessage.sent_at || lastMessage.timestamp || now),
+      }
+    : { received_at: now, sent_at: now };
+
+  await convo.markRead(readTarget, { sendReadReceipts: true });
+
+  // Refresh unreadCount immediately instead of waiting on ConversationModel's
+  // 300ms throttledUpdateUnread so subsequent getConversation / sidebar flushes
+  // observe the persisted zero count instead of reverting the UI badge.
+  const unreadOpts = {
+    storyId: undefined,
+    includeStoryReplies: convo.attributes?.type !== 'group',
+  };
+  const [unreadCount, unreadMentionsCount] = await Promise.all([
+    preloadApi.DataReader.getTotalUnreadForConversation(conversationId, unreadOpts),
+    preloadApi.DataReader.getTotalUnreadMentionsOfMeForConversation(conversationId, unreadOpts),
+  ]);
+  if (
+    convo.get?.('unreadCount') !== unreadCount ||
+    convo.get?.('unreadMentionsCount') !== unreadMentionsCount
+  ) {
+    convo.set?.({ unreadCount, unreadMentionsCount });
+    await preloadApi.DataWriter.updateConversation(convo.attributes);
   }
 }
 
@@ -1134,7 +1275,7 @@ async function handleRpc(req: RpcRequest): Promise<unknown> {
       const conversationId = String(p.conversationId ?? '');
       const convo = getWin().ConversationController?.get?.(conversationId);
       if (!convo) throw new Error(`Conversation not found: ${conversationId}`);
-      await convo.markRead(Date.now());
+      await markConversationFullyRead(convo, conversationId);
       return { ok: true };
     }
 
@@ -1173,9 +1314,13 @@ async function handleRpc(req: RpcRequest): Promise<unknown> {
       }
       if (typeof p.markedUnread === 'boolean') {
         if (p.markedUnread) {
-          win.reduxStore.dispatch(win.reduxActions.conversations.onMarkUnread(id));
+          if (typeof convo.setMarkedUnread === 'function') {
+            convo.setMarkedUnread(true);
+          } else {
+            win.reduxActions.conversations.onMarkUnread(id);
+          }
         } else {
-          await convo.markRead(Date.now());
+          await markConversationFullyRead(convo, id);
         }
       }
       if (typeof p.expireTimer === 'number') {
