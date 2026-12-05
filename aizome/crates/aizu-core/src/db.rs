@@ -1,0 +1,2327 @@
+//! Pure-Rust SQLCipher persistence layer (`rusqlite` + `bundled-sqlcipher`)
+//! compatible with Signal-Desktop's `sql/db.sqlite` schema (and bootstrapping a
+//! fresh compatible database when linking a new device).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aizu_keyring::os_crypt::SecretHexKey;
+use aizu_protocol::{
+    ConversationKind, CoreError, MediaGalleryItem, MessageKind, MessageStatus, WireAttachment,
+    WireConversation, WireGroupMember, WireLinkPreview, WireMessage, WireQuote, WireReaction,
+    WireSearchResult,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
+
+use crate::fts::register_signal_tokenizer;
+
+pub(crate) fn core_err(message: String) -> CoreError {
+    CoreError::Rpc {
+        code: "CORE".into(),
+        message,
+    }
+}
+
+/// Account credentials & cryptographic identity loaded from Signal-Desktop's `items` table.
+#[derive(Clone, Debug)]
+pub struct AccountCredentials {
+    pub aci: String,
+    pub device_id: u32,
+    pub pni: Option<String>,
+    pub e164: Option<String>,
+    pub password: String,
+    pub profile_key: Option<Vec<u8>>,
+    pub aci_identity_pub: Vec<u8>,
+    pub aci_identity_priv: Vec<u8>,
+    pub aci_registration_id: u32,
+    pub pni_identity_pub: Option<Vec<u8>>,
+    pub pni_identity_priv: Option<Vec<u8>>,
+    pub pni_registration_id: Option<u32>,
+    pub sender_certificate: Option<Vec<u8>>,
+}
+
+/// Raw attachment record used when resolving local or remote CDN attachments.
+#[derive(Clone, Debug)]
+pub struct AttachmentRecord {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub index: usize,
+    pub content_type: String,
+    pub file_name: Option<String>,
+    pub size: u64,
+    pub path: Option<String>,
+    pub local_key: Option<String>,
+    pub version: Option<u32>,
+    pub thumbnail_path: Option<String>,
+    pub thumbnail_local_key: Option<String>,
+    pub thumbnail_version: Option<u32>,
+    pub thumbnail_size: Option<u64>,
+    pub cdn_key: Option<String>,
+    pub cdn_number: Option<u32>,
+    pub key_b64: Option<String>,
+    pub digest_b64: Option<String>,
+    pub pending: bool,
+}
+
+/// Stored identity key row from `identityKeys`.
+#[derive(Clone, Debug)]
+pub struct StoredIdentityRow {
+    pub id: String,
+    pub public_key: Vec<u8>,
+    pub verified: i64,
+    pub first_use: bool,
+    pub timestamp: i64,
+    pub nonblocking_approval: bool,
+}
+
+/// Minimal conversation lookup index built on demand for resolving names & group members.
+struct ConvoIndex {
+    by_id: HashMap<String, Value>,
+    by_service_id: HashMap<String, String>,
+    by_e164: HashMap<String, String>,
+    by_group_id: HashMap<String, String>,
+    our_id: Option<String>,
+    our_aci: Option<String>,
+}
+
+impl ConvoIndex {
+    fn load(conn: &Connection, our_aci: Option<&str>) -> Result<Self, CoreError> {
+        let mut by_id = HashMap::new();
+        let mut by_service_id = HashMap::new();
+        let mut by_e164 = HashMap::new();
+        let mut by_group_id = HashMap::new();
+        let mut our_id = None;
+
+        let mut stmt = conn
+            .prepare("SELECT id, json FROM conversations")
+            .map_err(|e| core_err(format!("prepare conversations: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| core_err(format!("query conversations: {e}")))?;
+
+        for row in rows.flatten() {
+            let (id, raw_json) = row;
+            let Ok(mut val) = serde_json::from_str::<Value>(&raw_json) else {
+                continue;
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("id").or_insert_with(|| Value::String(id.clone()));
+            }
+            if let Some(sid) = val.get("serviceId").and_then(Value::as_str).or_else(|| val.get("aci").and_then(Value::as_str)) {
+                let norm = sid.to_lowercase();
+                if our_aci.is_some_and(|a| a.eq_ignore_ascii_case(&norm)) {
+                    our_id = Some(id.clone());
+                }
+                by_service_id.insert(norm, id.clone());
+            }
+            if let Some(pni) = val.get("pni").and_then(Value::as_str) {
+                by_service_id.insert(pni.to_lowercase(), id.clone());
+            }
+            if let Some(e164) = val.get("e164").and_then(Value::as_str) {
+                by_e164.insert(e164.to_owned(), id.clone());
+            }
+            if let Some(gid) = val.get("groupId").and_then(Value::as_str) {
+                by_group_id.insert(gid.to_owned(), id.clone());
+            }
+            by_id.insert(id, val);
+        }
+
+        Ok(Self {
+            by_id,
+            by_service_id,
+            by_e164,
+            by_group_id,
+            our_id,
+            our_aci: our_aci.map(|s| s.to_lowercase()),
+        })
+    }
+
+    fn lookup(&self, key: &str) -> Option<&Value> {
+        if let Some(v) = self.by_id.get(key) {
+            return Some(v);
+        }
+        let lower = key.to_lowercase();
+        if let Some(id) = self.by_service_id.get(&lower) {
+            return self.by_id.get(id);
+        }
+        if let Some(id) = self.by_e164.get(key) {
+            return self.by_id.get(id);
+        }
+        if let Some(id) = self.by_group_id.get(key) {
+            return self.by_id.get(id);
+        }
+        None
+    }
+
+    fn is_self_id(&self, id_or_sid: &str) -> bool {
+        if self.our_id.as_deref() == Some(id_or_sid) {
+            return true;
+        }
+        if let Some(aci) = &self.our_aci {
+            return aci.eq_ignore_ascii_case(id_or_sid);
+        }
+        false
+    }
+}
+
+pub struct SignalDb {
+    conn: Connection,
+    profile_dir: PathBuf,
+    has_message_attachments: bool,
+    has_messages_fts: bool,
+    message_cols: HashSet<String>,
+}
+
+impl SignalDb {
+    /// Open (or bootstrap) `<profile_dir>/sql/db.sqlite` encrypted with `hex_key`.
+    pub fn open(profile_dir: &Path, hex_key: &SecretHexKey) -> Result<Self, CoreError> {
+        let sql_dir = profile_dir.join("sql");
+        fs::create_dir_all(&sql_dir).map_err(|e| core_err(format!("mkdir sql dir: {e}")))?;
+        let db_path = sql_dir.join("db.sqlite");
+
+        let conn = Connection::open(&db_path)
+            .map_err(|e| core_err(format!("open {}: {e}", db_path.display())))?;
+
+        let key_pragma = format!("PRAGMA key = \"x'{}'\";", hex_key.as_str());
+        conn.execute_batch(&key_pragma)
+            .map_err(|e| core_err(format!("PRAGMA key failed: {e}")))?;
+
+        // Immediately verify decryption against sqlite_master so wrong keys fail fast.
+        let verify: Result<i64, _> = conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0));
+        if let Err(err) = verify {
+            let msg = err.to_string();
+            return Err(CoreError::BadDatabaseKey {
+                code: "SQLITE_NOTADB".into(),
+                message: format!("SQLCipher unlock failed: {msg}"),
+            });
+        }
+
+        // Register Signal's custom FTS5 tokenizer before any write triggers can fire.
+        if let Err(err) = register_signal_tokenizer(&conn) {
+            log::warn!("signal_tokenizer registration note: {err}");
+        }
+
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        );
+
+        let has_items = table_exists(&conn, "items");
+        if !has_items {
+            bootstrap_fresh_schema(&conn)?;
+        }
+
+        let has_message_attachments = table_exists(&conn, "message_attachments");
+        let has_messages_fts = table_exists(&conn, "messages_fts");
+        let message_cols = table_columns(&conn, "messages");
+
+        Ok(Self {
+            conn,
+            profile_dir: profile_dir.to_path_buf(),
+            has_message_attachments,
+            has_messages_fts,
+            message_cols,
+        })
+    }
+
+    pub fn profile_dir(&self) -> &Path {
+        &self.profile_dir
+    }
+
+    pub fn close_clean(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+    }
+
+    // -------------------------------------------------------------------------
+    // Items / Account Credentials
+    // -------------------------------------------------------------------------
+
+    pub fn get_item(&self, id: &str) -> Option<Value> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT json FROM items WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        parsed.get("value").cloned()
+    }
+
+    pub fn put_item(&self, id: &str, value: &Value) -> Result<(), CoreError> {
+        let payload = json!({ "id": id, "value": value });
+        let raw = serde_json::to_string(&payload).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO items (id, json) VALUES (?1, ?2)", params![id, raw])
+            .map_err(|e| core_err(format!("put_item({id}): {e}")))?;
+        Ok(())
+    }
+
+    pub fn our_aci(&self) -> Option<String> {
+        let uuid_id = self.get_item("uuid_id")?.as_str()?.to_owned();
+        let (aci, _) = split_encoded_id(&uuid_id);
+        (!aci.is_empty()).then(|| aci.to_lowercase())
+    }
+
+    pub fn account_credentials(&self) -> Option<AccountCredentials> {
+        let uuid_id = self.get_item("uuid_id")?.as_str()?.to_owned();
+        let (aci_raw, dev_opt) = split_encoded_id(&uuid_id);
+        if aci_raw.is_empty() {
+            return None;
+        }
+        let aci = aci_raw.to_lowercase();
+        let device_id = dev_opt.unwrap_or(1);
+        let password = self.get_item("password")?.as_str()?.to_owned();
+        let pni = self.get_item("pni").and_then(|v| v.as_str().map(|s| s.to_owned()));
+        let e164 = self
+            .get_item("number_id")
+            .and_then(|v| v.as_str().map(|s| split_encoded_id(s).0.to_owned()));
+        let profile_key = self.get_item("profileKey").and_then(|v| decode_bytes_value(&v));
+        let sender_certificate = self
+            .get_item("senderCertificate")
+            .and_then(|v| v.get("certificate").and_then(decode_bytes_value).or_else(|| decode_bytes_value(&v)));
+
+        let id_map = self.get_item("identityKeyMap")?;
+        let aci_kp = lookup_map_ci(&id_map, &aci)?;
+        let aci_identity_pub = aci_kp.get("pubKey").and_then(decode_bytes_value)?;
+        let aci_identity_priv = aci_kp.get("privKey").and_then(decode_bytes_value)?;
+
+        let reg_map = self.get_item("registrationIdMap")?;
+        let aci_registration_id = lookup_map_ci(&reg_map, &aci)
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)?;
+
+        let (pni_identity_pub, pni_identity_priv, pni_registration_id) = if let Some(pni_str) = &pni {
+            let pkp = lookup_map_ci(&id_map, pni_str);
+            (
+                pkp.and_then(|v| v.get("pubKey")).and_then(decode_bytes_value),
+                pkp.and_then(|v| v.get("privKey")).and_then(decode_bytes_value),
+                lookup_map_ci(&reg_map, pni_str).and_then(Value::as_u64).map(|n| n as u32),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        Some(AccountCredentials {
+            aci,
+            device_id,
+            pni,
+            e164,
+            password,
+            profile_key,
+            aci_identity_pub,
+            aci_identity_priv,
+            aci_registration_id,
+            pni_identity_pub,
+            pni_identity_priv,
+            pni_registration_id,
+            sender_certificate,
+        })
+    }
+
+    pub fn save_account_credentials(&self, creds: &AccountCredentials) -> Result<(), CoreError> {
+        self.put_item("uuid_id", &Value::String(format!("{}.{}", creds.aci, creds.device_id)))?;
+        self.put_item("password", &Value::String(creds.password.clone()))?;
+        if let Some(pni) = &creds.pni {
+            self.put_item("pni", &Value::String(pni.clone()))?;
+        }
+        if let Some(e164) = &creds.e164 {
+            self.put_item("number_id", &Value::String(format!("{}.{}", e164, creds.device_id)))?;
+        }
+        if let Some(pk) = &creds.profile_key {
+            self.put_item("profileKey", &Value::String(B64.encode(pk)))?;
+        }
+        let mut id_map = Map::new();
+        id_map.insert(
+            creds.aci.clone(),
+            json!({
+                "pubKey": B64.encode(&creds.aci_identity_pub),
+                "privKey": B64.encode(&creds.aci_identity_priv),
+            }),
+        );
+        let mut reg_map = Map::new();
+        reg_map.insert(creds.aci.clone(), json!(creds.aci_registration_id));
+        if let (Some(pni), Some(pubk), Some(privk), Some(reg)) = (
+            &creds.pni,
+            &creds.pni_identity_pub,
+            &creds.pni_identity_priv,
+            creds.pni_registration_id,
+        ) {
+            id_map.insert(
+                pni.clone(),
+                json!({
+                    "pubKey": B64.encode(pubk),
+                    "privKey": B64.encode(privk),
+                }),
+            );
+            reg_map.insert(pni.clone(), json!(reg));
+        }
+        self.put_item("identityKeyMap", &Value::Object(id_map))?;
+        self.put_item("registrationIdMap", &Value::Object(reg_map))?;
+
+        // Ensure self ("Note to Self") conversation exists.
+        if self.find_conversation_id_by_service_id(&creds.aci).is_none() {
+            let cid = uuid::Uuid::new_v4().to_string();
+            let now = now_ms();
+            let obj = json!({
+                "id": cid,
+                "type": "private",
+                "serviceId": creds.aci,
+                "e164": creds.e164,
+                "pni": creds.pni,
+                "active_at": now,
+                "timestamp": now,
+                "color": "ultramarine",
+                "unreadCount": 0,
+            });
+            self.upsert_conversation_raw(&cid, &obj)?;
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Conversations
+    // -------------------------------------------------------------------------
+
+    pub fn list_conversations(&self) -> Result<Vec<WireConversation>, CoreError> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref())?;
+        let mut out: Vec<WireConversation> = idx
+            .by_id
+            .values()
+            .filter_map(|v| serialize_conversation(v, &idx, false))
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_pinned
+                .cmp(&a.is_pinned)
+                .then_with(|| b.sort_timestamp().cmp(&a.sort_timestamp()))
+        });
+        Ok(out)
+    }
+
+    pub fn get_conversation(&self, id: &str, include_members: bool) -> Result<WireConversation, CoreError> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref())?;
+        let val = idx
+            .by_id
+            .get(id)
+            .ok_or_else(|| core_err(format!("Conversation not found: {id}")))?;
+        serialize_conversation(val, &idx, include_members)
+            .ok_or_else(|| core_err(format!("Invalid conversation row: {id}")))
+    }
+
+    pub fn get_conversation_raw(&self, id: &str) -> Option<Value> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT json FROM conversations WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn find_conversation_id_by_service_id(&self, service_id: &str) -> Option<String> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref()).ok()?;
+        idx.lookup(service_id)
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn find_conversation_id_by_group_id(&self, group_id_b64: &str) -> Option<String> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref()).ok()?;
+        idx.by_group_id.get(group_id_b64).cloned()
+    }
+
+    pub fn ensure_direct_conversation(&self, service_id: &str, e164: Option<&str>) -> Result<String, CoreError> {
+        if let Some(id) = self.find_conversation_id_by_service_id(service_id) {
+            return Ok(id);
+        }
+        let cid = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        let obj = json!({
+            "id": cid,
+            "type": "private",
+            "serviceId": service_id.to_lowercase(),
+            "e164": e164,
+            "active_at": now,
+            "timestamp": now,
+            "color": "ultramarine",
+            "unreadCount": 0,
+        });
+        self.upsert_conversation_raw(&cid, &obj)?;
+        Ok(cid)
+    }
+
+    pub fn ensure_group_conversation(&self, group_id_b64: &str, master_key_b64: Option<&str>) -> Result<String, CoreError> {
+        if let Some(id) = self.find_conversation_id_by_group_id(group_id_b64) {
+            return Ok(id);
+        }
+        let cid = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        let obj = json!({
+            "id": cid,
+            "type": "group",
+            "groupId": group_id_b64,
+            "groupVersion": 2,
+            "masterKey": master_key_b64,
+            "name": "Group",
+            "active_at": now,
+            "timestamp": now,
+            "color": "ultramarine",
+            "unreadCount": 0,
+        });
+        self.upsert_conversation_raw(&cid, &obj)?;
+        Ok(cid)
+    }
+
+    pub fn upsert_conversation_raw(&self, id: &str, val: &Value) -> Result<(), CoreError> {
+        let raw = serde_json::to_string(val).map_err(|e| core_err(e.to_string()))?;
+        let active_at = val.get("active_at").and_then(Value::as_i64);
+        let ctype = val.get("type").and_then(Value::as_str);
+        let name = val.get("name").and_then(Value::as_str);
+        let profile_name = val.get("profileName").and_then(Value::as_str);
+
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE conversations SET json = ?2, active_at = ?3, type = ?4, name = ?5, profileName = ?6 WHERE id = ?1",
+                params![id, raw, active_at, ctype, name, profile_name],
+            )
+            .map_err(|e| core_err(format!("update conversation: {e}")))?;
+        if updated == 0 {
+            self.conn
+                .execute(
+                    "INSERT INTO conversations (id, json, active_at, type, name, profileName) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, raw, active_at, ctype, name, profile_name],
+                )
+                .map_err(|e| core_err(format!("insert conversation: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_conversation_state(&self, id: &str, patch: &Value) -> Result<WireConversation, CoreError> {
+        let mut val = self
+            .get_conversation_raw(id)
+            .ok_or_else(|| core_err(format!("Conversation not found: {id}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| core_err("conversation JSON is not an object".into()))?;
+
+        if let Some(pinned) = patch.get("pinned").and_then(Value::as_bool) {
+            if pinned {
+                obj.insert("inbox_position".into(), json!(1));
+            } else {
+                obj.remove("inbox_position");
+            }
+        }
+        if let Some(archived) = patch.get("archived").and_then(Value::as_bool) {
+            obj.insert("isArchived".into(), json!(archived));
+        }
+        if let Some(muted_until) = patch.get("mutedUntil").and_then(Value::as_u64) {
+            if muted_until == 0 {
+                obj.remove("muteExpiresAt");
+            } else {
+                obj.insert("muteExpiresAt".into(), json!(muted_until));
+            }
+        }
+        if let Some(marked_unread) = patch.get("markedUnread").and_then(Value::as_bool) {
+            obj.insert("markedUnread".into(), json!(marked_unread));
+            if !marked_unread {
+                let _ = self.mark_read(id);
+                // Re-read after mark_read updated unreadCount
+                if let Some(fresh) = self.get_conversation_raw(id) {
+                    val = fresh;
+                }
+            }
+        }
+        if let Some(expire_timer) = patch.get("expireTimer").and_then(Value::as_u64) {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("expireTimer".into(), json!(expire_timer));
+            }
+        }
+        if let Some(draft) = patch.get("draft").and_then(Value::as_str) {
+            if let Some(o) = val.as_object_mut() {
+                if draft.is_empty() {
+                    o.remove("draft");
+                    o.remove("draftTimestamp");
+                } else {
+                    o.insert("draft".into(), Value::String(draft.to_owned()));
+                    o.insert("draftTimestamp".into(), json!(now_ms()));
+                }
+            }
+        }
+
+        self.upsert_conversation_raw(id, &val)?;
+        self.get_conversation(id, true)
+    }
+
+    /// Marks all messages in `conversation_id` as read in SQLite, clears `markedUnread`
+    /// and sets `unreadCount = 0`, returning `(sender_service_id, sent_at)` pairs for
+    /// sending Signal read receipts / read sync messages.
+    pub fn mark_read(&self, conversation_id: &str) -> Result<Vec<(String, u64)>, CoreError> {
+        let mut newly_read = Vec::new();
+        let has_read_status = self.message_cols.contains("readStatus");
+        let has_unread = self.message_cols.contains("unread");
+
+        if has_read_status {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT sourceServiceId, sent_at FROM messages
+                     WHERE conversationId = ?1 AND readStatus != 0 AND type = 'incoming'",
+                )
+                .map_err(|e| core_err(format!("query unread messages: {e}")))?;
+            let rows = stmt
+                .query_map([conversation_id], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?))
+                })
+                .map_err(|e| core_err(format!("iter unread: {e}")))?;
+            for row in rows.flatten() {
+                if let (Some(sid), Some(sent)) = row
+                    && sent > 0
+                {
+                    newly_read.push((sid, sent as u64));
+                }
+            }
+            self.conn
+                .execute(
+                    "UPDATE messages SET readStatus = 0 WHERE conversationId = ?1 AND readStatus != 0",
+                    [conversation_id],
+                )
+                .map_err(|e| core_err(format!("mark readStatus=0: {e}")))?;
+        }
+        if has_unread {
+            let _ = self.conn.execute(
+                "UPDATE messages SET unread = NULL WHERE conversationId = ?1 AND unread IS NOT NULL",
+                [conversation_id],
+            );
+        }
+
+        if let Some(mut convo) = self.get_conversation_raw(conversation_id)
+            && let Some(obj) = convo.as_object_mut()
+        {
+            obj.insert("unreadCount".into(), json!(0));
+            obj.insert("unreadMentionsCount".into(), json!(0));
+            obj.insert("markedUnread".into(), json!(false));
+            self.upsert_conversation_raw(conversation_id, &convo)?;
+        }
+
+        Ok(newly_read)
+    }
+
+    // -------------------------------------------------------------------------
+    // Messages & Attachments
+    // -------------------------------------------------------------------------
+
+    pub fn get_messages(
+        &self,
+        conversation_id: &str,
+        before_timestamp: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<WireMessage>, bool), CoreError> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref())?;
+        let limit = limit.clamp(1, 200);
+
+        let select_cols = self.message_select_columns();
+        let sql = if before_timestamp.is_some() {
+            format!(
+                "SELECT {select_cols} FROM messages
+                 WHERE conversationId = ?1 AND received_at < ?2 AND (storyId IS NULL OR storyId = '')
+                 ORDER BY received_at DESC LIMIT ?3"
+            )
+        } else {
+            format!(
+                "SELECT {select_cols} FROM messages
+                 WHERE conversationId = ?1 AND (storyId IS NULL OR storyId = '')
+                 ORDER BY received_at DESC LIMIT ?2"
+            )
+        };
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| core_err(format!("prepare get_messages: {e}")))?;
+
+        let raw_rows: Vec<Value> = if let Some(before) = before_timestamp {
+            stmt.query_map(params![conversation_id, before as i64, limit as i64], |r| {
+                Ok(self.hydrate_message_row(r))
+            })
+            .map_err(|e| core_err(format!("query get_messages: {e}")))?
+            .flatten()
+            .collect()
+        } else {
+            stmt.query_map(params![conversation_id, limit as i64], |r| Ok(self.hydrate_message_row(r)))
+                .map_err(|e| core_err(format!("query get_messages: {e}")))?
+                .flatten()
+                .collect()
+        };
+
+        let has_more = raw_rows.len() >= limit;
+        let ids: Vec<String> = raw_rows
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+            .collect();
+        let att_map = self.load_attachments_for_messages(&ids);
+
+        let mut messages: Vec<WireMessage> = raw_rows
+            .into_iter()
+            .map(|mut msg| {
+                if let Some(id) = msg.get("id").and_then(Value::as_str)
+                    && let Some(atts) = att_map.get(id)
+                    && !atts.is_empty()
+                    && let Some(obj) = msg.as_object_mut()
+                {
+                    obj.insert("attachments".into(), Value::Array(atts.clone()));
+                }
+                serialize_message(&msg, &idx)
+            })
+            .collect();
+
+        messages.sort_by_key(|m| (m.received_at, m.timestamp));
+        Ok((messages, has_more))
+    }
+
+    pub fn get_message_by_id(&self, message_id: &str) -> Result<Option<WireMessage>, CoreError> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref())?;
+        let Some(mut msg) = self.get_message_raw(message_id) else {
+            return Ok(None);
+        };
+        let att_map = self.load_attachments_for_messages(&[message_id.to_owned()]);
+        if let Some(atts) = att_map.get(message_id)
+            && !atts.is_empty()
+            && let Some(obj) = msg.as_object_mut()
+        {
+            obj.insert("attachments".into(), Value::Array(atts.clone()));
+        }
+        Ok(Some(serialize_message(&msg, &idx)))
+    }
+
+    pub fn get_message_raw(&self, message_id: &str) -> Option<Value> {
+        let select_cols = self.message_select_columns();
+        let sql = format!("SELECT {select_cols} FROM messages WHERE id = ?1");
+        self.conn
+            .query_row(&sql, [message_id], |r| Ok(self.hydrate_message_row(r)))
+            .optional()
+            .ok()?
+    }
+
+    pub fn find_message_id_by_sent_at(&self, conversation_id: &str, sent_at: u64) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT id FROM messages WHERE conversationId = ?1 AND sent_at = ?2 LIMIT 1",
+                params![conversation_id, sent_at as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()?
+    }
+
+    pub fn find_outgoing_message_id_by_sent_at(&self, sent_at: u64) -> Option<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT id, conversationId FROM messages WHERE sent_at = ?1 AND type = 'outgoing' LIMIT 1",
+                params![sent_at as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?
+    }
+
+    /// Insert or replace a message in Signal-Desktop's `messages` (and `message_attachments`)
+    /// and update the parent conversation's preview & `active_at`.
+    pub fn save_message(&self, msg: &Value, bump_unread: bool) -> Result<WireMessage, CoreError> {
+        let id = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("save_message: missing id".into()))?;
+        let cid = msg
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("save_message: missing conversationId".into()))?;
+        let raw_json = serde_json::to_string(msg).map_err(|e| core_err(e.to_string()))?;
+
+        let body = msg.get("body").and_then(Value::as_str);
+        let msg_type = msg.get("type").and_then(Value::as_str);
+        let sent_at = msg.get("sent_at").or_else(|| msg.get("timestamp")).and_then(Value::as_i64);
+        let received_at = msg.get("received_at").and_then(Value::as_i64).or(sent_at);
+        let timestamp = msg.get("timestamp").and_then(Value::as_i64).or(sent_at);
+        let source = msg.get("source").and_then(Value::as_str);
+        let source_sid = msg.get("sourceServiceId").and_then(Value::as_str);
+        let source_dev = msg.get("sourceDevice").and_then(Value::as_i64);
+        let expire_timer = msg.get("expireTimer").and_then(Value::as_i64);
+        let exp_start = msg.get("expirationStartTimestamp").and_then(Value::as_i64);
+        let server_ts = msg.get("serverTimestamp").and_then(Value::as_i64);
+        let server_guid = msg.get("serverGuid").and_then(Value::as_str);
+        let read_status: i64 = if bump_unread { 1 } else { 0 };
+        let atts = msg.get("attachments").and_then(Value::as_array);
+        let has_atts: i64 = if atts.is_some_and(|a| !a.is_empty()) { 1 } else { 0 };
+        let has_visual: i64 = if atts.is_some_and(|a| {
+            a.iter().any(|x| {
+                let ct = x.get("contentType").and_then(Value::as_str).unwrap_or("");
+                ct.starts_with("image/") || ct.starts_with("video/")
+            })
+        }) {
+            1
+        } else {
+            0
+        };
+        let has_file: i64 = if has_atts == 1 && has_visual == 0 { 1 } else { 0 };
+
+        // Build dynamic INSERT OR REPLACE using only columns that exist on this DB.
+        let candidates: Vec<(&str, rusqlite::types::Value)> = vec![
+            ("id", id.to_owned().into()),
+            ("json", raw_json.into()),
+            ("body", opt_str_val(body)),
+            ("conversationId", cid.to_owned().into()),
+            ("type", opt_str_val(msg_type)),
+            ("sent_at", opt_i64_val(sent_at)),
+            ("received_at", opt_i64_val(received_at)),
+            ("timestamp", opt_i64_val(timestamp)),
+            ("source", opt_str_val(source)),
+            ("sourceServiceId", opt_str_val(source_sid)),
+            ("sourceDevice", opt_i64_val(source_dev)),
+            ("expireTimer", opt_i64_val(expire_timer)),
+            ("expirationStartTimestamp", opt_i64_val(exp_start)),
+            ("serverTimestamp", opt_i64_val(server_ts)),
+            ("serverGuid", opt_str_val(server_guid)),
+            ("readStatus", read_status.into()),
+            ("unread", if bump_unread { 1i64.into() } else { rusqlite::types::Value::Null }),
+            ("hasAttachments", has_atts.into()),
+            ("hasVisualMediaAttachments", has_visual.into()),
+            ("hasFileAttachments", has_file.into()),
+            ("schemaVersion", 10i64.into()),
+        ];
+
+        let mut col_names = Vec::new();
+        let mut col_vals: Vec<rusqlite::types::Value> = Vec::new();
+        for (name, v) in candidates {
+            if self.message_cols.contains(name) {
+                col_names.push(name);
+                col_vals.push(v);
+            }
+        }
+        let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "INSERT OR REPLACE INTO messages ({}) VALUES ({})",
+            col_names.join(", "),
+            placeholders.join(", ")
+        );
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(col_vals.iter()))
+            .map_err(|e| core_err(format!("save_message: {e}")))?;
+
+        // Sync message_attachments rows if the table exists.
+        if self.has_message_attachments
+            && let Some(arr) = atts
+        {
+            let _ = self.conn.execute(
+                "DELETE FROM message_attachments WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment'",
+                [id],
+            );
+            for (idx_i, att) in arr.iter().enumerate() {
+                let _ = self.conn.execute(
+                    "INSERT OR REPLACE INTO message_attachments (
+                        messageId, editHistoryIndex, attachmentType, orderInMessage,
+                        conversationId, sentAt, size, contentType, path, plaintextHash,
+                        localKey, caption, fileName, blurHash, height, width,
+                        digest, key, version, transitCdnKey, transitCdnNumber
+                    ) VALUES (?1, -1, 'attachment', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    params![
+                        id,
+                        idx_i as i64,
+                        cid,
+                        sent_at.unwrap_or(0),
+                        att.get("size").and_then(Value::as_i64).unwrap_or(0),
+                        att.get("contentType").and_then(Value::as_str).unwrap_or("application/octet-stream"),
+                        att.get("path").and_then(Value::as_str),
+                        att.get("plaintextHash").and_then(Value::as_str),
+                        att.get("localKey").and_then(Value::as_str),
+                        att.get("caption").and_then(Value::as_str),
+                        att.get("fileName").and_then(Value::as_str),
+                        att.get("blurHash").and_then(Value::as_str),
+                        att.get("height").and_then(Value::as_i64),
+                        att.get("width").and_then(Value::as_i64),
+                        att.get("digest").and_then(Value::as_str),
+                        att.get("key").and_then(Value::as_str),
+                        att.get("version").and_then(Value::as_i64),
+                        att.get("cdnKey").and_then(Value::as_str),
+                        att.get("cdnNumber").and_then(Value::as_i64),
+                    ],
+                );
+            }
+        }
+
+        // Update parent conversation summary.
+        if let Some(mut convo) = self.get_conversation_raw(cid)
+            && let Some(obj) = convo.as_object_mut()
+        {
+            let ts = received_at.or(sent_at).unwrap_or_else(|| now_ms() as i64);
+            let prev_active = obj.get("active_at").and_then(Value::as_i64).unwrap_or(0);
+            if ts >= prev_active {
+                obj.insert("active_at".into(), json!(ts));
+                obj.insert("timestamp".into(), json!(ts));
+                let preview = if msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false) {
+                    String::new()
+                } else if let Some(b) = body
+                    && !b.is_empty()
+                {
+                    b.to_owned()
+                } else if has_atts == 1 {
+                    "Attachment".to_owned()
+                } else {
+                    String::new()
+                };
+                obj.insert("lastMessage".into(), Value::String(preview));
+                if msg_type == Some("outgoing") {
+                    obj.insert("lastMessageAuthor".into(), Value::String("You".into()));
+                    if let Some(st) = compute_message_status(msg) {
+                        obj.insert("lastMessageStatus".into(), Value::String(status_to_str(st).into()));
+                    }
+                } else {
+                    obj.remove("lastMessageStatus");
+                    if let Some(sid) = source_sid {
+                        let our_aci = self.our_aci();
+                        if let Ok(idx) = ConvoIndex::load(&self.conn, our_aci.as_deref())
+                            && let Some(sender_c) = idx.lookup(sid)
+                        {
+                            obj.insert(
+                                "lastMessageAuthor".into(),
+                                Value::String(resolve_conversation_title(sender_c)),
+                            );
+                        }
+                    }
+                }
+            }
+            if bump_unread {
+                let prev = obj.get("unreadCount").and_then(Value::as_u64).unwrap_or(0);
+                obj.insert("unreadCount".into(), json!(prev + 1));
+            }
+            let _ = self.upsert_conversation_raw(cid, &convo);
+        }
+
+        self.get_message_by_id(id)?
+            .ok_or_else(|| core_err(format!("saved message missing: {id}")))
+    }
+
+    pub fn delete_message_local(&self, message_id: &str) -> Result<Option<String>, CoreError> {
+        let cid: Option<String> = self
+            .conn
+            .query_row("SELECT conversationId FROM messages WHERE id = ?1", [message_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("DELETE FROM messages WHERE id = ?1", [message_id])
+            .map_err(|e| core_err(format!("delete_message: {e}")))?;
+        Ok(cid)
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<WireSearchResult>, CoreError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 150);
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref())?;
+
+        // Prefer FTS5 if available, otherwise fall back cleanly to LIKE.
+        fn map_search_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String)> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        }
+
+        let mut rows: Vec<(String, String, String)> = Vec::new();
+        let mut used_fts = false;
+        if self.has_messages_fts {
+            let fts_query = q
+                .split_whitespace()
+                .map(|w| format!("\"{}\"*", w.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let sql = if conversation_id.is_some() {
+                "SELECT m.id, m.conversationId, COALESCE(m.body, '')
+                 FROM messages_fts f
+                 JOIN messages m ON m.rowid = f.rowid
+                 WHERE messages_fts MATCH ?1 AND m.conversationId = ?2
+                 ORDER BY m.received_at DESC LIMIT ?3"
+            } else {
+                "SELECT m.id, m.conversationId, COALESCE(m.body, '')
+                 FROM messages_fts f
+                 JOIN messages m ON m.rowid = f.rowid
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY m.received_at DESC LIMIT ?2"
+            };
+            if let Ok(mut stmt) = self.conn.prepare(sql) {
+                let mapped = if let Some(cid) = conversation_id {
+                    stmt.query_map(params![fts_query, cid, limit as i64], map_search_row)
+                } else {
+                    stmt.query_map(params![fts_query, limit as i64], map_search_row)
+                };
+                if let Ok(iter) = mapped {
+                    rows = iter.flatten().collect();
+                    used_fts = true;
+                }
+            }
+        }
+
+        if !used_fts {
+            let like = format!("%{q}%");
+            let sql = if conversation_id.is_some() {
+                "SELECT id, conversationId, COALESCE(body, '')
+                 FROM messages WHERE body LIKE ?1 AND conversationId = ?2
+                 ORDER BY received_at DESC LIMIT ?3"
+            } else {
+                "SELECT id, conversationId, COALESCE(body, '')
+                 FROM messages WHERE body LIKE ?1
+                 ORDER BY received_at DESC LIMIT ?2"
+            };
+            let mut stmt = self
+                .conn
+                .prepare(sql)
+                .map_err(|e| core_err(format!("prepare search LIKE: {e}")))?;
+            let iter = if let Some(cid) = conversation_id {
+                stmt.query_map(params![like, cid, limit as i64], map_search_row)
+            } else {
+                stmt.query_map(params![like, limit as i64], map_search_row)
+            }
+            .map_err(|e| core_err(format!("exec search LIKE: {e}")))?;
+            rows = iter.flatten().collect();
+        }
+
+        let mut results = Vec::with_capacity(rows.len());
+        for (message_id, cid, snippet) in rows {
+            let Ok(Some(message)) = self.get_message_by_id(&message_id) else {
+                continue;
+            };
+            let title = idx
+                .by_id
+                .get(&cid)
+                .map(resolve_conversation_title)
+                .unwrap_or_else(|| "Conversation".into());
+            results.push(WireSearchResult {
+                message,
+                conversation_title: title,
+                snippet,
+            });
+        }
+        Ok(results)
+    }
+
+    pub fn get_conversation_media(
+        &self,
+        conversation_id: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<MediaGalleryItem>, CoreError> {
+        let (msgs, _) = self.get_messages(conversation_id, None, 200)?;
+        let mut items = Vec::new();
+        for msg in msgs.into_iter().rev() {
+            if kind == "links" {
+                for lp in msg.link_previews {
+                    items.push(MediaGalleryItem {
+                        message_id: msg.id.clone(),
+                        timestamp: msg.timestamp,
+                        author_name: msg.author_name.clone(),
+                        attachment: None,
+                        link: Some(lp),
+                    });
+                }
+            } else {
+                for att in msg.attachments {
+                    let is_media = att.content_type.starts_with("image/") || att.content_type.starts_with("video/");
+                    if (kind == "media" && is_media) || (kind == "documents" && !is_media) {
+                        items.push(MediaGalleryItem {
+                            message_id: msg.id.clone(),
+                            timestamp: msg.timestamp,
+                            author_name: msg.author_name.clone(),
+                            attachment: Some(att),
+                            link: None,
+                        });
+                    }
+                }
+            }
+            if items.len() >= limit {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn get_attachment_record(&self, message_id: &str, index: usize) -> Option<AttachmentRecord> {
+        let msg = self.get_message_raw(message_id)?;
+        let cid = msg.get("conversationId")?.as_str()?.to_owned();
+        let att_map = self.load_attachments_for_messages(&[message_id.to_owned()]);
+        let att_val = att_map
+            .get(message_id)
+            .and_then(|v| v.get(index))
+            .or_else(|| msg.get("attachments").and_then(Value::as_array).and_then(|a| a.get(index)))?;
+
+        Some(AttachmentRecord {
+            message_id: message_id.to_owned(),
+            conversation_id: cid,
+            index,
+            content_type: att_val
+                .get("contentType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_owned(),
+            file_name: att_val.get("fileName").and_then(Value::as_str).map(ToOwned::to_owned),
+            size: to_u64(att_val.get("size")).unwrap_or(0),
+            path: att_val.get("path").and_then(Value::as_str).map(ToOwned::to_owned),
+            local_key: att_val.get("localKey").and_then(Value::as_str).map(ToOwned::to_owned),
+            version: to_u32(att_val.get("version")),
+            thumbnail_path: att_val
+                .get("thumbnail")
+                .and_then(|t| t.get("path"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            thumbnail_local_key: att_val
+                .get("thumbnail")
+                .and_then(|t| t.get("localKey"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            thumbnail_version: att_val.get("thumbnail").and_then(|t| to_u32(t.get("version"))),
+            thumbnail_size: att_val.get("thumbnail").and_then(|t| to_u64(t.get("size"))),
+            cdn_key: att_val
+                .get("cdnKey")
+                .or_else(|| att_val.get("transitCdnKey"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            cdn_number: to_u32(att_val.get("cdnNumber").or_else(|| att_val.get("transitCdnNumber"))),
+            key_b64: att_val.get("key").and_then(Value::as_str).map(ToOwned::to_owned),
+            digest_b64: att_val.get("digest").and_then(Value::as_str).map(ToOwned::to_owned),
+            pending: att_val.get("pending").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    pub fn update_attachment_local(
+        &self,
+        message_id: &str,
+        index: usize,
+        rel_path: &str,
+        local_key_b64: &str,
+        plaintext_hash_b64: &str,
+        size: u64,
+    ) -> Result<(), CoreError> {
+        if self.has_message_attachments {
+            let _ = self.conn.execute(
+                "UPDATE message_attachments
+                 SET path = ?3, localKey = ?4, plaintextHash = ?5, version = 2, size = ?6
+                 WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment' AND orderInMessage = ?2",
+                params![message_id, index as i64, rel_path, local_key_b64, plaintext_hash_b64, size as i64],
+            );
+        }
+        if let Some(mut msg) = self.get_message_raw(message_id)
+            && let Some(arr) = msg.get_mut("attachments").and_then(Value::as_array_mut)
+            && let Some(att) = arr.get_mut(index).and_then(Value::as_object_mut)
+        {
+            att.insert("path".into(), Value::String(rel_path.to_owned()));
+            att.insert("localKey".into(), Value::String(local_key_b64.to_owned()));
+            att.insert("plaintextHash".into(), Value::String(plaintext_hash_b64.to_owned()));
+            att.insert("version".into(), json!(2));
+            att.insert("pending".into(), json!(false));
+            att.insert("size".into(), json!(size));
+            let _ = self.save_message(&msg, false);
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Signal Protocol Crypto Tables (compatible with Signal-Desktop 8.37)
+    // -------------------------------------------------------------------------
+
+    pub fn load_session(&self, our_sid: &str, remote_sid: &str, device_id: u32) -> Option<Vec<u8>> {
+        let qid = format!("{}.{}.{}", our_sid.to_lowercase(), remote_sid.to_lowercase(), device_id);
+        let alt = format!("{}.{}", remote_sid.to_lowercase(), device_id);
+        // Modern Signal-Desktop stores `record BLOB`; older stored JSON.
+        if let Ok(Some(blob)) = self
+            .conn
+            .query_row(
+                "SELECT record FROM sessions WHERE id = ?1 OR id = ?2 OR (lower(ourServiceId) = lower(?3) AND lower(serviceId) = lower(?4) AND deviceId = ?5) LIMIT 1",
+                params![qid, alt, our_sid, remote_sid, device_id as i64],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+        {
+            return Some(blob);
+        }
+        None
+    }
+
+    pub fn store_session(
+        &self,
+        our_sid: &str,
+        remote_sid: &str,
+        device_id: u32,
+        record: &[u8],
+    ) -> Result<(), CoreError> {
+        let our_lower = our_sid.to_lowercase();
+        let rem_lower = remote_sid.to_lowercase();
+        let qid = format!("{our_lower}.{rem_lower}.{device_id}");
+        let cid = self
+            .find_conversation_id_by_service_id(&rem_lower)
+            .unwrap_or_else(|| rem_lower.clone());
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![qid, our_lower, rem_lower, cid, device_id as i64, record],
+            )
+            .map_err(|e| core_err(format!("store_session: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, our_sid: &str, remote_sid: &str, device_id: u32) -> Result<(), CoreError> {
+        let _ = self.conn.execute(
+            "DELETE FROM sessions WHERE lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3",
+            params![our_sid, remote_sid, device_id as i64],
+        );
+        Ok(())
+    }
+
+    pub fn device_ids_for_service_id(&self, our_sid: &str, remote_sid: &str) -> Vec<u32> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT DISTINCT deviceId FROM sessions WHERE lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2)",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![our_sid, remote_sid], |r| r.get::<_, i64>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten().filter(|&d| d > 0).map(|d| d as u32).collect()
+    }
+
+    pub fn load_identity_key(&self, service_id: &str) -> Option<StoredIdentityRow> {
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT json FROM identityKeys WHERE lower(id) = lower(?1) LIMIT 1",
+                [service_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let pub_key = val.get("publicKey").and_then(decode_bytes_value)?;
+        Some(StoredIdentityRow {
+            id: val.get("id").and_then(Value::as_str).unwrap_or(service_id).to_owned(),
+            public_key: pub_key,
+            verified: val.get("verified").and_then(Value::as_i64).unwrap_or(0),
+            first_use: val.get("firstUse").and_then(Value::as_bool).unwrap_or(true),
+            timestamp: val.get("timestamp").and_then(Value::as_i64).unwrap_or(1),
+            nonblocking_approval: val.get("nonblockingApproval").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    pub fn save_identity_key(&self, service_id: &str, public_key: &[u8]) -> Result<bool, CoreError> {
+        let sid = service_id.to_lowercase();
+        let existing = self.load_identity_key(&sid);
+        let replaced = existing.as_ref().is_some_and(|e| e.public_key != public_key);
+        let now = now_ms() as i64;
+        let row = json!({
+            "id": sid,
+            "publicKey": B64.encode(public_key),
+            "firstUse": existing.is_none(),
+            "timestamp": now,
+            "verified": if replaced { 2 } else { existing.as_ref().map(|e| e.verified).unwrap_or(0) },
+            "nonblockingApproval": false,
+        });
+        let raw = serde_json::to_string(&row).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO identityKeys (id, json) VALUES (?1, ?2)", params![sid, raw])
+            .map_err(|e| core_err(format!("save_identity_key: {e}")))?;
+        Ok(replaced)
+    }
+
+    pub fn toggle_verified(&self, service_id: &str) -> Result<bool, CoreError> {
+        let sid = service_id.to_lowercase();
+        let mut row = self
+            .load_identity_key(&sid)
+            .ok_or_else(|| core_err(format!("No identity key stored for {sid}")))?;
+        let now_verified = row.verified != 1;
+        row.verified = if now_verified { 1 } else { 0 };
+        let val = json!({
+            "id": sid,
+            "publicKey": B64.encode(&row.public_key),
+            "firstUse": row.first_use,
+            "timestamp": row.timestamp.max(1),
+            "verified": row.verified,
+            "nonblockingApproval": row.nonblocking_approval,
+        });
+        let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO identityKeys (id, json) VALUES (?1, ?2)", params![sid, raw])
+            .map_err(|e| core_err(format!("toggle_verified: {e}")))?;
+        if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
+            && let Some(mut c) = self.get_conversation_raw(&cid)
+            && let Some(obj) = c.as_object_mut()
+        {
+            obj.insert("verified".into(), json!(if now_verified { 2 } else { 0 }));
+            let _ = self.upsert_conversation_raw(&cid, &c);
+        }
+        Ok(now_verified)
+    }
+
+    pub fn load_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT json FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2 LIMIT 1",
+                params![id, key_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let pubk = v.get("publicKey").and_then(decode_bytes_value)?;
+        let privk = v.get("privateKey").and_then(decode_bytes_value)?;
+        Some((pubk, privk))
+    }
+
+    pub fn save_pre_key(&self, our_sid: &str, key_id: u32, pubk: &[u8], privk: &[u8]) -> Result<(), CoreError> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let val = json!({
+            "id": id,
+            "keyId": key_id,
+            "ourUuid": our_sid.to_lowercase(),
+            "publicKey": B64.encode(pubk),
+            "privateKey": B64.encode(privk),
+            "createdAt": now_ms(),
+        });
+        let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO preKeys (id, json) VALUES (?1, ?2)", params![id, raw])
+            .map_err(|e| core_err(format!("save_pre_key: {e}")))?;
+        Ok(())
+    }
+
+    pub fn remove_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let _ = self
+            .conn
+            .execute("DELETE FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2", params![id, key_id.to_string()]);
+        Ok(())
+    }
+
+    pub fn load_signed_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(u64, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) OR id = ?2 LIMIT 1",
+                params![id, key_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let created_at = to_u64(v.get("created_at").or_else(|| v.get("createdAt"))).unwrap_or(0);
+        let pubk = v.get("publicKey").and_then(decode_bytes_value)?;
+        let privk = v.get("privateKey").and_then(decode_bytes_value)?;
+        let sig = v.get("signature").and_then(decode_bytes_value).unwrap_or_default();
+        Some((created_at, pubk, privk, sig))
+    }
+
+    pub fn save_signed_pre_key(
+        &self,
+        our_sid: &str,
+        key_id: u32,
+        created_at: u64,
+        pubk: &[u8],
+        privk: &[u8],
+        sig: &[u8],
+    ) -> Result<(), CoreError> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let val = json!({
+            "id": id,
+            "keyId": key_id,
+            "ourUuid": our_sid.to_lowercase(),
+            "created_at": created_at,
+            "publicKey": B64.encode(pubk),
+            "privateKey": B64.encode(privk),
+            "signature": B64.encode(sig),
+        });
+        let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO signedPreKeys (id, json) VALUES (?1, ?2)", params![id, raw])
+            .map_err(|e| core_err(format!("save_signed_pre_key: {e}")))?;
+        Ok(())
+    }
+
+    pub fn load_kyber_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, bool)> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT json FROM kyberPreKeys WHERE lower(id) = lower(?1) LIMIT 1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let serialized = v.get("serialized").or_else(|| v.get("record")).and_then(decode_bytes_value)?;
+        let is_last_resort = v.get("isLastResort").and_then(Value::as_bool).unwrap_or(false);
+        Some((serialized, is_last_resort))
+    }
+
+    pub fn save_kyber_pre_key(
+        &self,
+        our_sid: &str,
+        key_id: u32,
+        serialized: &[u8],
+        is_last_resort: bool,
+    ) -> Result<(), CoreError> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let val = json!({
+            "id": id,
+            "keyId": key_id,
+            "ourUuid": our_sid.to_lowercase(),
+            "serialized": B64.encode(serialized),
+            "isLastResort": is_last_resort,
+            "isConfirmed": true,
+            "createdAt": now_ms(),
+        });
+        let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO kyberPreKeys (id, json) VALUES (?1, ?2)", params![id, raw])
+            .map_err(|e| core_err(format!("save_kyber_pre_key: {e}")))?;
+        Ok(())
+    }
+
+    pub fn mark_kyber_pre_key_used(
+        &self,
+        our_sid: &str,
+        key_id: u32,
+        ec_prekey_id: u32,
+        base_key: &[u8],
+    ) -> Result<(), CoreError> {
+        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        if let Some((_, is_last_resort)) = self.load_kyber_pre_key(our_sid, key_id) {
+            if is_last_resort {
+                if table_exists(&self.conn, "kyberPreKey_triples") {
+                    self.conn
+                        .execute(
+                            "INSERT INTO kyberPreKey_triples (id, signedPreKeyId, baseKey) VALUES (?1, ?2, ?3)",
+                            params![id, ec_prekey_id as i64, base_key],
+                        )
+                        .map_err(|e| core_err(format!("kyber replay detected: {e}")))?;
+                }
+            } else {
+                let _ = self.conn.execute("DELETE FROM kyberPreKeys WHERE lower(id) = lower(?1)", [&id]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_sender_key(&self, sender_id: &str, distribution_id: &str) -> Option<Vec<u8>> {
+        let id = format!("{sender_id}--{distribution_id}");
+        self.conn
+            .query_row(
+                "SELECT data FROM senderKeys WHERE id = ?1 OR (lower(senderId) = lower(?2) AND lower(distributionId) = lower(?3)) LIMIT 1",
+                params![id, sender_id, distribution_id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .ok()?
+    }
+
+    pub fn store_sender_key(&self, sender_id: &str, distribution_id: &str, data: &[u8]) -> Result<(), CoreError> {
+        let id = format!("{sender_id}--{distribution_id}");
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO senderKeys (id, senderId, distributionId, data, lastUpdatedDate)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, sender_id, distribution_id, data, now_ms() as i64],
+            )
+            .map_err(|e| core_err(format!("store_sender_key: {e}")))?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal row hydration helpers
+    // -------------------------------------------------------------------------
+
+    fn message_select_columns(&self) -> String {
+        let wanted = [
+            "id",
+            "json",
+            "body",
+            "conversationId",
+            "type",
+            "sent_at",
+            "received_at",
+            "timestamp",
+            "serverTimestamp",
+            "source",
+            "sourceServiceId",
+            "sourceDevice",
+            "expireTimer",
+            "expirationStartTimestamp",
+            "isViewOnce",
+            "isErased",
+            "readStatus",
+            "storyId",
+        ];
+        wanted
+            .iter()
+            .map(|c| {
+                if self.message_cols.contains(*c) {
+                    (*c).to_owned()
+                } else {
+                    format!("NULL AS {c}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn hydrate_message_row(&self, row: &rusqlite::Row<'_>) -> Value {
+        let id: String = row.get(0).unwrap_or_default();
+        let raw_json: String = row.get(1).unwrap_or_else(|_| "{}".into());
+        let mut val: Value = serde_json::from_str(&raw_json).unwrap_or_else(|_| json!({}));
+        let Some(obj) = val.as_object_mut() else {
+            return json!({ "id": id });
+        };
+        obj.insert("id".into(), Value::String(id));
+
+        if let Ok(Some(s)) = row.get::<_, Option<String>>(2) {
+            obj.insert("body".into(), Value::String(s));
+        }
+        if let Ok(Some(s)) = row.get::<_, Option<String>>(3) {
+            obj.insert("conversationId".into(), Value::String(s));
+        }
+        if let Ok(Some(s)) = row.get::<_, Option<String>>(4) {
+            obj.insert("type".into(), Value::String(s));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(5) {
+            obj.insert("sent_at".into(), json!(n));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(6) {
+            obj.insert("received_at".into(), json!(n));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(7) {
+            obj.insert("timestamp".into(), json!(n));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(8) {
+            obj.insert("serverTimestamp".into(), json!(n));
+        }
+        if let Ok(Some(s)) = row.get::<_, Option<String>>(9) {
+            obj.insert("source".into(), Value::String(s));
+        }
+        if let Ok(Some(s)) = row.get::<_, Option<String>>(10) {
+            obj.insert("sourceServiceId".into(), Value::String(s));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(11) {
+            obj.insert("sourceDevice".into(), json!(n));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(12) {
+            obj.insert("expireTimer".into(), json!(n));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(13) {
+            obj.insert("expirationStartTimestamp".into(), json!(n));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(14) {
+            obj.insert("isViewOnce".into(), json!(n == 1));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(15) {
+            obj.insert("isErased".into(), json!(n == 1));
+        }
+        if let Ok(Some(n)) = row.get::<_, Option<i64>>(16) {
+            obj.insert("readStatus".into(), json!(n));
+        }
+        if let Ok(Some(s)) = row.get::<_, Option<String>>(17) {
+            obj.insert("storyId".into(), Value::String(s));
+        }
+        val
+    }
+
+    fn load_attachments_for_messages(&self, message_ids: &[String]) -> HashMap<String, Vec<Value>> {
+        let mut map: HashMap<String, Vec<Value>> = HashMap::new();
+        if !self.has_message_attachments || message_ids.is_empty() {
+            return map;
+        }
+        for chunk in message_ids.chunks(80) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT messageId, orderInMessage, size, contentType, path, localKey, caption,
+                        fileName, blurHash, height, width, version, digest, key,
+                        transitCdnKey, transitCdnNumber,
+                        thumbnailPath, thumbnailLocalKey, thumbnailVersion, thumbnailSize
+                 FROM message_attachments
+                 WHERE messageId IN ({}) AND editHistoryIndex = -1 AND attachmentType = 'attachment'
+                 ORDER BY orderInMessage ASC",
+                placeholders.join(", ")
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                let mid: String = r.get(0)?;
+                let size: i64 = r.get(2).unwrap_or(0);
+                let ct: String = r.get(3).unwrap_or_else(|_| "application/octet-stream".into());
+                let path: Option<String> = r.get(4).ok().flatten();
+                let local_key: Option<String> = r.get(5).ok().flatten();
+                let caption: Option<String> = r.get(6).ok().flatten();
+                let file_name: Option<String> = r.get(7).ok().flatten();
+                let blur_hash: Option<String> = r.get(8).ok().flatten();
+                let height: Option<i64> = r.get(9).ok().flatten();
+                let width: Option<i64> = r.get(10).ok().flatten();
+                let version: Option<i64> = r.get(11).ok().flatten();
+                let digest: Option<String> = r.get(12).ok().flatten();
+                let key: Option<String> = r.get(13).ok().flatten();
+                let cdn_key: Option<String> = r.get(14).ok().flatten();
+                let cdn_num: Option<i64> = r.get(15).ok().flatten();
+                let thumb_path: Option<String> = r.get(16).ok().flatten();
+                let thumb_key: Option<String> = r.get(17).ok().flatten();
+                let thumb_ver: Option<i64> = r.get(18).ok().flatten();
+                let thumb_sz: Option<i64> = r.get(19).ok().flatten();
+
+                let pending = path.is_none() && cdn_key.is_some();
+                let mut att = json!({
+                    "size": size.max(0),
+                    "contentType": ct,
+                    "path": path,
+                    "localKey": local_key,
+                    "caption": caption,
+                    "fileName": file_name,
+                    "blurHash": blur_hash,
+                    "height": height,
+                    "width": width,
+                    "version": version,
+                    "digest": digest,
+                    "key": key,
+                    "cdnKey": cdn_key,
+                    "cdnNumber": cdn_num,
+                    "pending": pending,
+                });
+                if let Some(tp) = thumb_path {
+                    att["thumbnail"] = json!({
+                        "path": tp,
+                        "localKey": thumb_key,
+                        "version": thumb_ver,
+                        "size": thumb_sz,
+                    });
+                }
+                Ok((mid, att))
+            }) else {
+                continue;
+            };
+            for item in rows.flatten() {
+                map.entry(item.0).or_default().push(item.1);
+            }
+        }
+        map
+    }
+}
+
+// =============================================================================
+// Schema bootstrap for fresh databases (QR linking & unit tests)
+// =============================================================================
+
+fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS items (
+            id STRING PRIMARY KEY ASC,
+            json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS conversations (
+            id STRING PRIMARY KEY ASC,
+            json TEXT,
+            active_at INTEGER,
+            type STRING,
+            members TEXT,
+            name TEXT,
+            profileName TEXT
+        );
+        CREATE INDEX IF NOT EXISTS conversations_active ON conversations (active_at) WHERE active_at IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS messages (
+            id STRING PRIMARY KEY ASC,
+            json TEXT,
+            body TEXT,
+            conversationId STRING,
+            type STRING,
+            sent_at INTEGER,
+            received_at INTEGER,
+            timestamp INTEGER,
+            serverTimestamp INTEGER,
+            serverGuid STRING,
+            source STRING,
+            sourceServiceId STRING,
+            sourceDevice INTEGER,
+            expireTimer INTEGER,
+            expirationStartTimestamp INTEGER,
+            isViewOnce INTEGER,
+            isErased INTEGER,
+            readStatus INTEGER DEFAULT 0,
+            unread INTEGER,
+            storyId STRING,
+            hasAttachments INTEGER DEFAULT 0,
+            hasFileAttachments INTEGER DEFAULT 0,
+            hasVisualMediaAttachments INTEGER DEFAULT 0,
+            schemaVersion INTEGER DEFAULT 10
+        );
+        CREATE INDEX IF NOT EXISTS messages_conversation ON messages (conversationId, received_at);
+        CREATE INDEX IF NOT EXISTS messages_sent_at ON messages (sent_at);
+        CREATE TABLE IF NOT EXISTS message_attachments (
+            messageId TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            editHistoryIndex INTEGER NOT NULL,
+            attachmentType TEXT NOT NULL,
+            orderInMessage INTEGER NOT NULL,
+            conversationId TEXT NOT NULL,
+            sentAt INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            contentType TEXT NOT NULL,
+            path TEXT,
+            plaintextHash TEXT,
+            localKey TEXT,
+            caption TEXT,
+            fileName TEXT,
+            blurHash TEXT,
+            height INTEGER,
+            width INTEGER,
+            digest TEXT,
+            key TEXT,
+            version INTEGER,
+            transitCdnKey TEXT,
+            transitCdnNumber INTEGER,
+            thumbnailPath TEXT,
+            thumbnailLocalKey TEXT,
+            thumbnailVersion INTEGER,
+            thumbnailSize INTEGER,
+            PRIMARY KEY (messageId, editHistoryIndex, attachmentType, orderInMessage)
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT NOT NULL PRIMARY KEY,
+            ourServiceId TEXT NOT NULL,
+            serviceId TEXT NOT NULL,
+            conversationId TEXT NOT NULL,
+            deviceId INTEGER NOT NULL,
+            record BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS identityKeys (
+            id STRING PRIMARY KEY ASC,
+            json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS preKeys (
+            id STRING PRIMARY KEY ASC,
+            json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS signedPreKeys (
+            id STRING PRIMARY KEY ASC,
+            json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS kyberPreKeys (
+            id STRING PRIMARY KEY NOT NULL,
+            json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS kyberPreKey_triples (
+            id TEXT NOT NULL REFERENCES kyberPreKeys(id) ON DELETE CASCADE,
+            signedPreKeyId INTEGER NOT NULL,
+            baseKey BLOB NOT NULL,
+            UNIQUE(id, signedPreKeyId, baseKey) ON CONFLICT FAIL
+        );
+        CREATE TABLE IF NOT EXISTS senderKeys (
+            id TEXT PRIMARY KEY NOT NULL,
+            senderId TEXT NOT NULL,
+            distributionId TEXT NOT NULL,
+            data BLOB NOT NULL,
+            lastUpdatedDate INTEGER NOT NULL
+        );",
+    )
+    .map_err(|e| core_err(format!("bootstrap fresh schema: {e}")))?;
+    Ok(())
+}
+
+// =============================================================================
+// Wire serialization helpers (matching bridge.ts semantics with safe integers)
+// =============================================================================
+
+fn resolve_conversation_title(attrs: &Value) -> String {
+    if attrs.get("type").and_then(Value::as_str) == Some("group") {
+        if let Some(name) = attrs.get("name").and_then(Value::as_str)
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
+        }
+        return "Unnamed Group".into();
+    }
+    if let Some(name) = attrs.get("name").and_then(Value::as_str)
+        && !name.trim().is_empty()
+    {
+        return name.trim().to_owned();
+    }
+    if let Some(full) = attrs.get("profileFullName").and_then(Value::as_str)
+        && !full.trim().is_empty()
+    {
+        return full.trim().to_owned();
+    }
+    let first = attrs.get("profileName").and_then(Value::as_str).unwrap_or("").trim();
+    let family = attrs.get("profileFamilyName").and_then(Value::as_str).unwrap_or("").trim();
+    if !first.is_empty() && !family.is_empty() {
+        return format!("{first} {family}");
+    }
+    if !first.is_empty() {
+        return first.to_owned();
+    }
+    if let Some(u) = attrs.get("username").and_then(Value::as_str)
+        && !u.trim().is_empty()
+    {
+        return u.trim().to_owned();
+    }
+    if let Some(e164) = attrs.get("e164").and_then(Value::as_str)
+        && !e164.trim().is_empty()
+    {
+        return e164.trim().to_owned();
+    }
+    if let Some(sid) = attrs
+        .get("serviceId")
+        .or_else(|| attrs.get("aci"))
+        .or_else(|| attrs.get("id"))
+        .and_then(Value::as_str)
+    {
+        return sid.to_owned();
+    }
+    "Unknown".into()
+}
+
+fn serialize_conversation(attrs: &Value, idx: &ConvoIndex, include_members: bool) -> Option<WireConversation> {
+    let id = attrs.get("id")?.as_str()?.to_owned();
+    let is_group = attrs.get("type").and_then(Value::as_str) == Some("group");
+    let aci = attrs
+        .get("serviceId")
+        .or_else(|| attrs.get("aci"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let is_note_to_self = !is_group
+        && (idx.our_id.as_deref() == Some(id.as_str())
+            || aci.as_deref().is_some_and(|a| idx.is_self_id(a)));
+
+    let now = now_ms();
+    let mute_expires_at = to_u64(attrs.get("muteExpiresAt"));
+    let is_muted = attrs.get("muteExpiresAt").is_some_and(|v| {
+        v.as_f64().is_some_and(|f| f.is_infinite() || (f as u64) > now)
+    });
+
+    let avatar = attrs.get("profileAvatar").or_else(|| attrs.get("avatar"));
+    let members_v2 = attrs.get("membersV2").and_then(Value::as_array);
+    let member_count = if is_group {
+        members_v2
+            .map(|a| a.len() as u32)
+            .or_else(|| attrs.get("members").and_then(Value::as_array).map(|a| a.len() as u32))
+            .unwrap_or(0)
+    } else {
+        2
+    };
+
+    let members = if include_members && is_group {
+        let list: Vec<WireGroupMember> = members_v2
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let m_aci = m
+                    .get("aci")
+                    .or_else(|| m.get("serviceId"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let c = m_aci.as_deref().and_then(|a| idx.lookup(a));
+                let mid = c
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| m_aci.clone())?;
+                let role = match m.get("role") {
+                    Some(v) if v.as_i64() == Some(2) || v.as_str() == Some("ADMINISTRATOR") => "admin",
+                    _ => "member",
+                };
+                Some(WireGroupMember {
+                    id: mid,
+                    name: c
+                        .map(resolve_conversation_title)
+                        .or_else(|| m_aci.clone())
+                        .unwrap_or_else(|| "Member".into()),
+                    role: role.into(),
+                    aci: m_aci,
+                    e164: c.and_then(|v| v.get("e164")).and_then(Value::as_str).map(ToOwned::to_owned),
+                    color: c
+                        .and_then(|v| v.get("color"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("ultramarine")
+                        .to_owned(),
+                    avatar_path: c
+                        .and_then(|v| v.get("profileAvatar").or_else(|| v.get("avatar")))
+                        .and_then(|a| a.get("path"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                })
+            })
+            .collect();
+        Some(list)
+    } else {
+        None
+    };
+
+    let title = if is_note_to_self {
+        "Note to Self".into()
+    } else {
+        resolve_conversation_title(attrs)
+    };
+
+    Some(WireConversation {
+        id,
+        kind: if is_group { ConversationKind::Group } else { ConversationKind::Private },
+        title,
+        profile_name: attrs
+            .get("profileFullName")
+            .or_else(|| attrs.get("profileName"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        username: attrs.get("username").and_then(Value::as_str).map(ToOwned::to_owned),
+        e164: attrs.get("e164").and_then(Value::as_str).map(ToOwned::to_owned),
+        aci,
+        color: attrs.get("color").and_then(Value::as_str).unwrap_or("ultramarine").to_owned(),
+        avatar_path: avatar.and_then(|a| a.get("path")).and_then(Value::as_str).map(ToOwned::to_owned),
+        avatar_key: avatar.and_then(|a| a.get("localKey")).and_then(Value::as_str).map(ToOwned::to_owned),
+        avatar_size: avatar.and_then(|a| to_u64(a.get("size"))),
+        avatar_version: avatar.and_then(|a| to_u32(a.get("version"))),
+        unread_count: to_u32(attrs.get("unreadCount")).unwrap_or(0),
+        marked_unread: attrs.get("markedUnread").and_then(Value::as_bool).unwrap_or(false),
+        is_pinned: attrs.get("inbox_position").and_then(Value::as_i64).is_some_and(|p| p > 0),
+        is_archived: attrs.get("isArchived").and_then(Value::as_bool).unwrap_or(false),
+        is_muted,
+        mute_expires_at,
+        is_blocked: attrs.get("isBlocked").and_then(Value::as_bool).unwrap_or(false),
+        is_verified: attrs.get("verified").and_then(Value::as_i64) == Some(2),
+        is_note_to_self,
+        is_message_request: attrs.get("messageRequest").and_then(Value::as_bool).unwrap_or(false),
+        expire_timer: to_u64(attrs.get("expireTimer")).unwrap_or(0),
+        last_message: attrs.get("lastMessage").and_then(Value::as_str).map(ToOwned::to_owned),
+        last_message_timestamp: to_u64(attrs.get("timestamp")).or_else(|| to_u64(attrs.get("active_at"))),
+        last_message_status: attrs.get("lastMessageStatus").and_then(Value::as_str).map(ToOwned::to_owned),
+        last_message_author: attrs.get("lastMessageAuthor").and_then(Value::as_str).map(ToOwned::to_owned),
+        draft: attrs.get("draft").and_then(Value::as_str).map(ToOwned::to_owned),
+        draft_timestamp: to_u64(attrs.get("draftTimestamp")),
+        active_at: to_u64(attrs.get("active_at")),
+        member_count,
+        about: attrs.get("about").and_then(Value::as_str).map(ToOwned::to_owned),
+        about_emoji: attrs.get("aboutEmoji").and_then(Value::as_str).map(ToOwned::to_owned),
+        members,
+        typing_users: Vec::new(),
+    })
+}
+
+fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
+    let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+    let cid = msg.get("conversationId").and_then(Value::as_str).unwrap_or("").to_owned();
+    let mtype = msg.get("type").and_then(Value::as_str).unwrap_or("system");
+
+    let kind = match mtype {
+        "incoming" => MessageKind::Incoming,
+        "outgoing" => MessageKind::Outgoing,
+        "group-v2-change" => MessageKind::GroupV2Change,
+        "call-history" => MessageKind::CallHistory,
+        "profile-change" => MessageKind::ProfileChange,
+        "keychange" => MessageKind::Keychange,
+        "verified-change" => MessageKind::VerifiedChange,
+        "timer-notification" => MessageKind::TimerNotification,
+        _ => MessageKind::System,
+    };
+
+    let (author_id, author_name, author_color) = if mtype == "outgoing" {
+        (
+            idx.our_id.clone().unwrap_or_else(|| "me".into()),
+            "You".into(),
+            "ultramarine".into(),
+        )
+    } else {
+        let sid = msg
+            .get("sourceServiceId")
+            .or_else(|| msg.get("sourceUuid"))
+            .or_else(|| msg.get("sourceAci"))
+            .and_then(Value::as_str);
+        let src = msg.get("source").and_then(Value::as_str);
+        let direct = sid.and_then(|s| idx.lookup(s)).or_else(|| src.and_then(|s| idx.lookup(s)));
+        if let Some(c) = direct {
+            (
+                c.get("id").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
+                resolve_conversation_title(c),
+                c.get("color").and_then(Value::as_str).unwrap_or("ultramarine").to_owned(),
+            )
+        } else if let Some(c) = idx.by_id.get(&cid)
+            && c.get("type").and_then(Value::as_str) != Some("group")
+        {
+            (
+                c.get("id").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
+                resolve_conversation_title(c),
+                c.get("color").and_then(Value::as_str).unwrap_or("ultramarine").to_owned(),
+            )
+        } else {
+            (
+                sid.or(src).unwrap_or("unknown").to_owned(),
+                src.unwrap_or("Unknown").to_owned(),
+                "ultramarine".into(),
+            )
+        }
+    };
+
+    let is_deleted = msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
+        || mtype == "deleted";
+    let mut body = if is_deleted {
+        String::new()
+    } else {
+        msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned()
+    };
+    if body.is_empty() && !is_deleted {
+        match kind {
+            MessageKind::GroupV2Change => body = "Group updated".into(),
+            MessageKind::CallHistory => {
+                let incoming = msg
+                    .get("callHistoryDetails")
+                    .and_then(|d| d.get("wasIncoming"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                body = if incoming { "Incoming call" } else { "Outgoing call" }.into();
+            }
+            MessageKind::Keychange => body = "Safety number changed".into(),
+            MessageKind::TimerNotification => {
+                let secs = msg
+                    .get("expirationTimerUpdate")
+                    .and_then(|u| to_u64(u.get("expireTimer")))
+                    .unwrap_or(0);
+                body = if secs > 0 {
+                    format!("Disappearing messages set to {}s", secs)
+                } else {
+                    "Disappearing messages turned off".into()
+                };
+            }
+            MessageKind::VerifiedChange => {
+                let v = msg.get("verified").and_then(Value::as_bool).unwrap_or(false);
+                body = if v { "Marked as verified" } else { "Marked as unverified" }.into();
+            }
+            _ => {}
+        }
+    }
+
+    let attachments: Vec<WireAttachment> = msg
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, att)| {
+            let flags = att.get("flags").and_then(Value::as_u64).unwrap_or(0);
+            let dur_ms = att
+                .get("duration")
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .map(|secs| (secs * 1000.0).round() as u64);
+            WireAttachment {
+                index: i,
+                content_type: att
+                    .get("contentType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned(),
+                file_name: att.get("fileName").and_then(Value::as_str).map(ToOwned::to_owned),
+                size: to_u64(att.get("size")).unwrap_or(0),
+                width: to_u32(att.get("width")),
+                height: to_u32(att.get("height")),
+                caption: att.get("caption").and_then(Value::as_str).map(ToOwned::to_owned),
+                is_voice_note: (flags & 1) != 0,
+                duration_ms: dur_ms,
+                path: att.get("path").and_then(Value::as_str).map(ToOwned::to_owned),
+                thumbnail_path: att
+                    .get("thumbnail")
+                    .and_then(|t| t.get("path"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                local_key: att.get("localKey").and_then(Value::as_str).map(ToOwned::to_owned),
+                version: to_u32(att.get("version")),
+                pending: att.get("pending").and_then(Value::as_bool).unwrap_or(false),
+                blur_hash: att.get("blurHash").and_then(Value::as_str).map(ToOwned::to_owned),
+            }
+        })
+        .collect();
+
+    let reactions: Vec<WireReaction> = msg
+        .get("reactions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let from_id = r.get("fromId").and_then(Value::as_str).unwrap_or("").to_owned();
+            let is_me = idx.is_self_id(&from_id);
+            let from_name = if is_me {
+                "You".into()
+            } else {
+                idx.lookup(&from_id).map(resolve_conversation_title).unwrap_or_else(|| from_id.clone())
+            };
+            WireReaction {
+                emoji: r.get("emoji").and_then(Value::as_str).unwrap_or("").to_owned(),
+                from_id,
+                from_name,
+                timestamp: to_u64(r.get("timestamp")).unwrap_or(0),
+                is_me,
+            }
+        })
+        .collect();
+
+    let quote = msg.get("quote").and_then(|q| {
+        if q.is_null() {
+            return None;
+        }
+        let qa = q
+            .get("authorAci")
+            .or_else(|| q.get("author"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let qc = idx.lookup(qa);
+        let qname = if idx.is_self_id(qa) {
+            "You".into()
+        } else {
+            qc.map(resolve_conversation_title)
+                .unwrap_or_else(|| if qa.is_empty() { "Unknown".into() } else { qa.to_owned() })
+        };
+        Some(WireQuote {
+            id: to_u64(q.get("id")).unwrap_or(0),
+            author_id: qc
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or(qa)
+                .to_owned(),
+            author_name: qname,
+            text: q.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+            has_attachment: q.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
+            referenced_message_not_found: q
+                .get("referencedMessageNotFound")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    });
+
+    let link_previews: Vec<WireLinkPreview> = msg
+        .get("preview")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|p| WireLinkPreview {
+            url: p.get("url").and_then(Value::as_str).unwrap_or("").to_owned(),
+            title: p.get("title").and_then(Value::as_str).map(ToOwned::to_owned),
+            description: p.get("description").and_then(Value::as_str).map(ToOwned::to_owned),
+            has_image: p.get("image").and_then(|i| i.get("path")).and_then(Value::as_str).is_some(),
+        })
+        .collect();
+
+    let timestamp = to_u64(msg.get("sent_at"))
+        .or_else(|| to_u64(msg.get("timestamp")))
+        .or_else(|| to_u64(msg.get("received_at")))
+        .unwrap_or(0);
+    let received_at = to_u64(msg.get("received_at")).unwrap_or(timestamp);
+
+    WireMessage {
+        id,
+        conversation_id: cid,
+        timestamp,
+        received_at,
+        server_timestamp: to_u64(msg.get("serverTimestamp")),
+        kind,
+        author_id,
+        author_name,
+        author_color,
+        body,
+        is_edited: msg.get("editHistory").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
+        is_deleted,
+        is_view_once: msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false),
+        expire_timer: to_u64(msg.get("expireTimer")).unwrap_or(0),
+        expiration_start_timestamp: to_u64(msg.get("expirationStartTimestamp")),
+        status: compute_message_status(msg),
+        error_text: msg
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|e| e.first())
+            .and_then(|e| e.get("message").or_else(|| e.get("name")))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        quote,
+        reactions,
+        attachments,
+        link_previews,
+        sticker_emoji: msg
+            .get("sticker")
+            .and_then(|s| s.get("data"))
+            .and_then(|d| d.get("emoji"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        is_sticker: msg.get("sticker").is_some_and(|s| !s.is_null()),
+        has_story_reply: msg.get("storyId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+    }
+}
+
+fn compute_message_status(msg: &Value) -> Option<MessageStatus> {
+    if msg.get("type").and_then(Value::as_str) != Some("outgoing") {
+        return None;
+    }
+    if msg.get("errors").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return Some(MessageStatus::Error);
+    }
+    if let Some(map) = msg.get("sendStateByConversationId").and_then(Value::as_object) {
+        let vals: Vec<&str> = map
+            .values()
+            .filter_map(|v| v.get("status").and_then(Value::as_str))
+            .collect();
+        if vals.contains(&"Failed") {
+            return Some(MessageStatus::Error);
+        }
+        if vals.contains(&"Viewed") {
+            return Some(MessageStatus::Viewed);
+        }
+        if vals.contains(&"Read") {
+            return Some(MessageStatus::Read);
+        }
+        if vals.contains(&"Delivered") {
+            return Some(MessageStatus::Delivered);
+        }
+        if vals.contains(&"Sent") {
+            return Some(MessageStatus::Sent);
+        }
+        if vals.contains(&"Pending") {
+            return Some(MessageStatus::Sending);
+        }
+    }
+    if msg.get("read_by").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return Some(MessageStatus::Read);
+    }
+    if msg.get("delivered_to").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || msg.get("delivered").and_then(Value::as_u64).unwrap_or(0) > 0
+    {
+        return Some(MessageStatus::Delivered);
+    }
+    if msg.get("sent_to").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        || msg.get("sent").and_then(Value::as_bool).unwrap_or(false)
+    {
+        return Some(MessageStatus::Sent);
+    }
+    Some(MessageStatus::Sending)
+}
+
+fn status_to_str(s: MessageStatus) -> &'static str {
+    match s {
+        MessageStatus::Sending => "sending",
+        MessageStatus::Sent => "sent",
+        MessageStatus::Delivered => "delivered",
+        MessageStatus::Read => "read",
+        MessageStatus::Viewed => "viewed",
+        MessageStatus::Error => "error",
+    }
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE name = ?1 LIMIT 1", [name], |r| r.get::<_, i64>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return cols;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return cols;
+    };
+    for c in rows.flatten() {
+        cols.insert(c);
+    }
+    cols
+}
+
+fn split_encoded_id(encoded: &str) -> (&str, Option<u32>) {
+    if let Some((head, tail)) = encoded.rsplit_once('.')
+        && let Ok(dev) = tail.parse::<u32>()
+    {
+        return (head, Some(dev));
+    }
+    (encoded, None)
+}
+
+fn lookup_map_ci<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
+    let obj = map.as_object()?;
+    if let Some(v) = obj.get(key) {
+        return Some(v);
+    }
+    obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
+}
+
+pub fn decode_bytes_value(v: &Value) -> Option<Vec<u8>> {
+    if let Some(s) = v.as_str() {
+        return B64.decode(s.trim()).ok();
+    }
+    if let Some(arr) = v.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(item.as_u64()? as u8);
+        }
+        return Some(out);
+    }
+    if let Some(obj) = v.as_object()
+        && let Some(data) = obj.get("data").and_then(Value::as_array)
+    {
+        let mut out = Vec::with_capacity(data.len());
+        for item in data {
+            out.push(item.as_u64()? as u8);
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn to_u64(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        return Some(f.trunc() as u64);
+    }
+    None
+}
+
+fn to_u32(v: Option<&Value>) -> Option<u32> {
+    to_u64(v).and_then(|n| u32::try_from(n).ok())
+}
+
+fn opt_str_val(s: Option<&str>) -> rusqlite::types::Value {
+    match s {
+        Some(v) => v.to_owned().into(),
+        None => rusqlite::types::Value::Null,
+    }
+}
+
+fn opt_i64_val(n: Option<i64>) -> rusqlite::types::Value {
+    match n {
+        Some(v) => v.into(),
+        None => rusqlite::types::Value::Null,
+    }
+}
+
+pub fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}

@@ -1,13 +1,13 @@
 //! Entrypoint for `aizome-aizu` (Aizu 合図 — Native Signal client for Aizome).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aizu_app::instance::try_handoff_existing;
 use aizu_app::{AizuApp, LaunchOptions};
+use aizu_core::NativeCore;
 use aizu_keyring::backup::ensure_safety_backup;
 use aizu_keyring::{CandidateStatus, discover_all};
-use aizu_protocol::{CoreConfig, CoreHandle, CoreLaunchPaths};
 
 enum Command {
     Run(LaunchOptions),
@@ -37,22 +37,20 @@ fn parse_args() -> Command {
                 }
             }
             "--core-dir" => {
-                if let Some(p) = args.next() {
-                    opts.core_dir = Some(PathBuf::from(p));
-                }
+                // Legacy flag accepted as a no-op (Signal core is now pure Rust in-process).
+                let _ = args.next();
             }
             "--help" | "-h" => {
                 println!(
-                    "aizome-aizu — Aizu (Native Signal client for Aizome)\n\n\
+                    "aizome-aizu — Aizu (Native pure-Rust Signal client for Aizome)\n\n\
                      OPTIONS:\n\
                      \x20 --demo              Run offline with fictional conversations (no keyring/network)\n\
                      \x20 --profile <DIR>     Open a specific Signal profile directory\n\
                      \x20 --choose-keyring    Always open the multi-source keyring & profile chooser\n\
-                     \x20 --core-dir <DIR>    Override path to aizome/core/dist\n\
                      \x20 --offline           Start Signal core offline (testing)\n\
                      \x20 --isolated          Skip single-instance handoff\n\
                      \x20 --check-keyring     Print non-sensitive profile & keyring discovery summary and exit\n\
-                     \x20 --verify-core       Verify headless Signal core startup/unlock (no personal data printed)\n"
+                     \x20 --verify-core       Verify native Signal core startup/unlock (no personal data printed)\n"
                 );
                 std::process::exit(0);
             }
@@ -118,13 +116,6 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         eprintln!("verify-core: verified candidate missing key");
         return 2;
     };
-    let paths = match CoreLaunchPaths::discover(opts.core_dir.as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("verify-core: {e}");
-            return 3;
-        }
-    };
     if profile.has_db {
         let state_dir = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -142,12 +133,18 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         }
     }
     println!(
-        "Starting Signal headless core (offline={}) using {} ({})…",
+        "Starting native Rust Signal core (offline={}) using {} ({})…",
         opts.offline_only,
         profile.path.display(),
         cand.label
     );
-    let core = match CoreHandle::spawn(CoreConfig { paths, offline_only: opts.offline_only }, |_| {}) {
+    let t0 = Instant::now();
+    let (sock_tx, sock_rx) = std::sync::mpsc::channel::<aizu_protocol::SocketStatusSnapshot>();
+    let core = match NativeCore::spawn(move |ev| {
+        if let aizu_protocol::CoreEvent::SocketStatus(s) = ev {
+            let _ = sock_tx.send(s);
+        }
+    }) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("verify-core: spawn failed: {e}");
@@ -190,17 +187,40 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
             return 9;
         }
     };
+    let mut socket_label = init.socket_status.display_label();
+    if !opts.offline_only && init.status == "linked" {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match sock_rx.recv_timeout(rem) {
+                Ok(snap) => {
+                    socket_label = snap.display_label();
+                    if snap.is_connected() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
     let metrics = core.get_metrics().ok();
+    let boot_ms = t0.elapsed().as_millis();
+    let t_shut = Instant::now();
+    core.shutdown();
+    let shutdown_ms = t_shut.elapsed().as_millis();
     println!(
-        "Core OK: signal=v{} status={} conversations={} sample_msgs={} search_hits={} rss={:.1} MiB",
+        "Core OK: signal=v{} status={} socket={} conversations={} sample_msgs={} search_hits={} rss={:.1} MiB anon={:.1} MiB boot={}ms shutdown={}ms",
         init.signal_version,
         init.status,
+        socket_label,
         convos.len(),
         sample_msg_count,
         search_hits,
-        metrics.map_or(0.0, |m| m.rss_bytes as f64 / (1024.0 * 1024.0)),
+        metrics.as_ref().map_or(0.0, |m| m.rss_bytes as f64 / (1024.0 * 1024.0)),
+        metrics.as_ref().map_or(0.0, |m| m.heap_used_bytes as f64 / (1024.0 * 1024.0)),
+        boot_ms,
+        shutdown_ms,
     );
-    core.shutdown();
     0
 }
 

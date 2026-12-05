@@ -354,13 +354,13 @@ fn view_settings(state: &AizuState, tab: SettingsTab) -> Element<Msg> {
             let pid = state.core_metrics.as_ref().map(|m| m.pid.to_string()).unwrap_or_else(|| "—".to_owned());
             column![
                 form_section(
-                    "Headless Signal Core",
+                    "Native Rust Signal Core",
                     vec![
-                        form_row("Upstream Signal-Desktop Core", text(state.provenance.signal_version.clone()).mono())
+                        form_row("Signal Engine", text(state.provenance.signal_version.clone()).mono())
                             .into(),
                         form_row("Socket State", text(state.socket_status.display_label()).mono()).into(),
-                        form_row("Core PID", text(pid).mono()).into(),
-                        form_row("Core RSS / Heap", text(format!("{rss} / {heap}")).mono()).into(),
+                        form_row("Process PID", text(pid).mono()).into(),
+                        form_row("Process RSS / Anon", text(format!("{rss} / {heap}")).mono()).into(),
                         form_row("Conversations Loaded", text(state.conversations.len().to_string()).mono()).into(),
                     ],
                 ),

@@ -1,0 +1,251 @@
+//! Pure-Rust Signal content padding and Attachment V2 (AES-256-CBC + HMAC-SHA256)
+//! encryption/decryption for both local `attachments.noindex/` storage and CDN2/CDN3 transfers.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aes::Aes256;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
+type HmacSha256 = Hmac<Sha256>;
+
+pub const IV_LEN: usize = 16;
+pub const AES_KEY_LEN: usize = 32;
+pub const MAC_KEY_LEN: usize = 32;
+pub const KEY_SET_LEN: usize = AES_KEY_LEN + MAC_KEY_LEN;
+pub const MAC_LEN: usize = 32;
+
+#[derive(Debug, Error)]
+pub enum CryptoError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid base64 key: {0}")]
+    Base64(#[from] base64::DecodeError),
+    #[error("invalid attachment key length: expected {KEY_SET_LEN}, got {0}")]
+    KeyLen(usize),
+    #[error("ciphertext too short ({0} bytes)")]
+    TooShort(usize),
+    #[error("attachment HMAC verification failed")]
+    BadMac,
+    #[error("attachment SHA-256 digest verification failed")]
+    BadDigest,
+    #[error("AES-CBC decryption failed")]
+    DecryptFailed,
+}
+
+/// Signal protocol message padding: append `0x80` followed by `0x00` bytes so the
+/// padded length is a multiple of 160 bytes (matching Signal-Desktop `padPlaintext`).
+pub fn pad_message(plaintext: &[u8]) -> Vec<u8> {
+    let min_len = plaintext.len() + 1;
+    let bucket = 160usize;
+    let target = ((min_len + bucket - 1) / bucket) * bucket;
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(plaintext);
+    out.push(0x80);
+    out.resize(target, 0x00);
+    out
+}
+
+/// Strip Signal protocol `0x80 0x00*` padding from a decrypted `Content` payload.
+pub fn unpad_message(padded: &[u8]) -> &[u8] {
+    if let Some(pos) = padded.iter().rposition(|&b| b != 0x00) {
+        if padded[pos] == 0x80 {
+            return &padded[..pos];
+        }
+    }
+    padded
+}
+
+/// Decrypt an encrypted Signal V2 attachment buffer:
+/// `[16-byte IV][AES-256-CBC(PKCS7(plaintext + optional padding))][32-byte HMAC-SHA256]`
+/// where `keys` is 64 bytes (`[32B aes_key][32B mac_key]`).
+/// If `expected_digest` is provided, verifies SHA-256 over the entire ciphertext buffer.
+/// If `expected_size` is provided and smaller than decrypted length, trims Signal's log padding.
+pub fn decrypt_attachment_v2(
+    ciphertext: &[u8],
+    keys: &[u8],
+    expected_digest: Option<&[u8]>,
+    expected_size: Option<usize>,
+) -> Result<Vec<u8>, CryptoError> {
+    if keys.len() != KEY_SET_LEN {
+        return Err(CryptoError::KeyLen(keys.len()));
+    }
+    if ciphertext.len() < IV_LEN + 16 + MAC_LEN {
+        return Err(CryptoError::TooShort(ciphertext.len()));
+    }
+
+    if let Some(digest) = expected_digest {
+        let actual = Sha256::digest(ciphertext);
+        if actual.as_slice() != digest {
+            return Err(CryptoError::BadDigest);
+        }
+    }
+
+    let aes_key = &keys[..AES_KEY_LEN];
+    let mac_key = &keys[AES_KEY_LEN..KEY_SET_LEN];
+
+    let iv_and_ct = &ciphertext[..ciphertext.len() - MAC_LEN];
+    let their_mac = &ciphertext[ciphertext.len() - MAC_LEN..];
+
+    let mut mac = HmacSha256::new_from_slice(mac_key).map_err(|_| CryptoError::BadMac)?;
+    mac.update(iv_and_ct);
+    mac.verify_slice(their_mac).map_err(|_| CryptoError::BadMac)?;
+
+    let iv = &iv_and_ct[..IV_LEN];
+    let ct = &iv_and_ct[IV_LEN..];
+
+    let mut buf = ct.to_vec();
+    let plain_slice = Aes256CbcDec::new_from_slices(aes_key, iv)
+        .map_err(|_| CryptoError::DecryptFailed)?
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| CryptoError::DecryptFailed)?;
+    let plain_len = plain_slice.len();
+    buf.truncate(plain_len);
+
+    if let Some(sz) = expected_size
+        && sz > 0
+        && sz < buf.len()
+    {
+        buf.truncate(sz);
+    }
+    Ok(buf)
+}
+
+/// Encrypted attachment output with fresh 64-byte key material, ciphertext, and SHA-256 digest.
+pub struct EncryptedAttachment {
+    pub keys: [u8; KEY_SET_LEN],
+    pub ciphertext: Vec<u8>,
+    pub digest: [u8; 32],
+    pub plaintext_hash_b64: String,
+}
+
+/// Encrypt plaintext bytes into Signal V2 attachment format (`[IV][CBC-PKCS7][HMAC-SHA256]`).
+pub fn encrypt_attachment_v2(plaintext: &[u8]) -> EncryptedAttachment {
+    let mut keys = [0u8; KEY_SET_LEN];
+    let mut iv = [0u8; IV_LEN];
+    rand::rng().fill_bytes(&mut keys);
+    rand::rng().fill_bytes(&mut iv);
+
+    let aes_key = &keys[..AES_KEY_LEN];
+    let mac_key = &keys[AES_KEY_LEN..KEY_SET_LEN];
+
+    let pt_hash = Sha256::digest(plaintext);
+    let plaintext_hash_b64 = B64.encode(pt_hash);
+
+    let padded_cap = plaintext.len() + 16;
+    let mut buf = vec![0u8; padded_cap];
+    buf[..plaintext.len()].copy_from_slice(plaintext);
+    let ct_len = Aes256CbcEnc::new_from_slices(aes_key, &iv)
+        .expect("valid AES-256 key and IV")
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len())
+        .expect("padded buffer fits")
+        .len();
+    buf.truncate(ct_len);
+
+    let mut ciphertext = Vec::with_capacity(IV_LEN + ct_len + MAC_LEN);
+    ciphertext.extend_from_slice(&iv);
+    ciphertext.extend_from_slice(&buf);
+
+    let mut mac = HmacSha256::new_from_slice(mac_key).expect("valid HMAC key");
+    mac.update(&ciphertext);
+    let tag = mac.finalize().into_bytes();
+    ciphertext.extend_from_slice(&tag);
+
+    let digest: [u8; 32] = Sha256::digest(&ciphertext).into();
+
+    EncryptedAttachment { keys, ciphertext, digest, plaintext_hash_b64 }
+}
+
+/// Read and decrypt a Signal-Desktop local attachment or avatar file from disk.
+/// Supports both `version == 2` (encrypted with `local_key_b64`) and legacy `version <= 1`
+/// (plain bytes on disk).
+pub fn read_local_attachment(
+    abs_path: &Path,
+    local_key_b64: Option<&str>,
+    version: Option<u32>,
+    expected_size: Option<usize>,
+) -> Result<Vec<u8>, CryptoError> {
+    let raw = fs::read(abs_path)?;
+    if version.unwrap_or(1) >= 2
+        && let Some(key_b64) = local_key_b64
+        && !key_b64.is_empty()
+    {
+        let keys = B64.decode(key_b64.trim())?;
+        decrypt_attachment_v2(&raw, &keys, None, expected_size)
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Write plaintext bytes as a Signal-Desktop `version: 2` encrypted local attachment
+/// under `<attachments_root>/<xx>/<hexname>` and return `(relative_path, local_key_b64, plaintext_hash_b64)`.
+pub fn write_local_attachment(
+    attachments_root: &Path,
+    plaintext: &[u8],
+) -> Result<(String, String, String), CryptoError> {
+    let enc = encrypt_attachment_v2(plaintext);
+    let mut name_bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut name_bytes);
+    let name_hex = hex::encode(name_bytes);
+    let prefix = &name_hex[..2];
+    let dir = attachments_root.join(prefix);
+    fs::create_dir_all(&dir)?;
+    let abs = dir.join(&name_hex);
+    fs::write(&abs, &enc.ciphertext)?;
+    let rel = format!("{prefix}/{name_hex}");
+    Ok((rel, B64.encode(enc.keys), enc.plaintext_hash_b64))
+}
+
+/// Resolve a relative attachment path safely inside `root` (preventing path traversal).
+pub fn safe_join_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || Path::new(rel).is_absolute() {
+        return None;
+    }
+    let clean: PathBuf = Path::new(rel)
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    Some(root.join(clean))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_round_trip() {
+        for len in [0, 1, 159, 160, 161, 500] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let padded = pad_message(&data);
+            assert_eq!(padded.len() % 160, 0);
+            assert_eq!(unpad_message(&padded), data.as_slice());
+        }
+    }
+
+    #[test]
+    fn attachment_v2_round_trip_and_tamper_detection() {
+        let payload = b"hello native rust signal attachment!";
+        let enc = encrypt_attachment_v2(payload);
+        let dec = decrypt_attachment_v2(&enc.ciphertext, &enc.keys, Some(&enc.digest), Some(payload.len()))
+            .expect("decrypt valid attachment");
+        assert_eq!(dec, payload);
+
+        let mut bad = enc.ciphertext.clone();
+        bad[IV_LEN] ^= 0x01;
+        assert!(matches!(
+            decrypt_attachment_v2(&bad, &enc.keys, None, None),
+            Err(CryptoError::BadMac)
+        ));
+    }
+}

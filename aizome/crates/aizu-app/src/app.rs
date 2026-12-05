@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 use aizome_kit::WindowState;
 use aizome_kit::prelude::*;
 use aizome_kit::theme::ThemeChoice;
+use aizu_core::NativeCore;
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_keyring::{CandidateStatus, KeyCandidate, KeySourceKind, SignalProfile};
 use aizu_protocol::{
-    CoreConfig, CoreEvent, CoreHandle, CoreLaunchPaths, MessageKind, MessageStatus, WireAttachment, WireConversation,
-    WireLinkingState, WireMessage, WireQuote, WireReaction, WireSafetyNumber, WireSearchResult,
+    CoreEvent, MessageKind, MessageStatus, WireAttachment, WireConversation, WireLinkingState, WireMessage,
+    WireQuote, WireReaction, WireSafetyNumber, WireSearchResult,
 };
 use serde_json::json;
 
@@ -93,7 +94,6 @@ impl AizuApp {
             Phase::Unlocking { profile_label: profile.label.clone(), source_label: candidate.label.clone() };
 
         let sender = cx.stream();
-        let override_core_dir = self.state.options.core_dir.clone();
         let offline_only = self.state.options.offline_only;
         let state_dir = Self::state_dir();
 
@@ -108,9 +108,8 @@ impl AizuApp {
                 Err(e) => Some(format!("Backup skipped: {e}")),
             };
 
-            let res = (|| -> Result<(CoreHandle, aizu_protocol::InitResult), String> {
-                let paths = CoreLaunchPaths::discover(override_core_dir.as_deref()).map_err(|e| e.to_string())?;
-                let handle = CoreHandle::spawn(CoreConfig { paths, offline_only }, move |ev| {
+            let res = (|| -> Result<(NativeCore, aizu_protocol::InitResult), String> {
+                let handle = NativeCore::spawn(move |ev| {
                     let _ = sender.send(Msg::CoreEvent(ev));
                 })
                 .map_err(|e| e.to_string())?;

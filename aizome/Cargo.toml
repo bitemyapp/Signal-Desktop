@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/aizu-keyring",
     "crates/aizu-protocol",
+    "crates/aizu-core",
     "crates/aizu-app",
 ]
 
@@ -18,6 +19,7 @@ aizome-kit = { path = "../../sekka-aizome-kit/desktop/aizome/crates/aizome-kit" 
 aizome-theme = { path = "../../sekka-aizome-kit/desktop/aizome/crates/aizome-theme" }
 aizu-keyring = { path = "crates/aizu-keyring" }
 aizu-protocol = { path = "crates/aizu-protocol" }
+aizu-core = { path = "crates/aizu-core" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -59,3 +61,5 @@ codegen-units = 4
 [patch.crates-io]
 moxcms = { git = "https://github.com/bitemyapp/moxcms", rev = "b63298023362c19b0ea5499c2c8d35802fc1adac" }
 zune-core = { git = "https://github.com/bitemyapp/zune-image", branch = "scaled-idct" }
+boring = { git = "https://github.com/signalapp/boring", tag = "signal-v5.4.0" }
+boring-sys = { git = "https://github.com/signalapp/boring", tag = "signal-v5.4.0" }

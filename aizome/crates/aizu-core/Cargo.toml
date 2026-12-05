@@ -1,0 +1,46 @@
+[package]
+name = "aizu-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust Signal core for Aizu (libsignal + SQLCipher, zero Node.js)"
+
+[dependencies]
+aizu-keyring.workspace = true
+aizu-protocol.workspace = true
+
+libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+libsignal-net-chat = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+libsignal-bridge-types = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+libsignal-provisioning = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+
+rusqlite = { version = "0.32", features = ["sqlcipher", "functions", "modern_sqlite"] }
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+async-trait = "0.1"
+bytes = "1"
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
+
+aes.workspace = true
+cbc.workspace = true
+hmac = "0.12"
+sha2.workspace = true
+base64 = "0.22"
+hex.workspace = true
+uuid = { version = "1", features = ["v4"] }
+rand.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+prost-build = "0.14"

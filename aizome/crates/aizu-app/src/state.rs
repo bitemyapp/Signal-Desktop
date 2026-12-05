@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aizome_kit::prelude::*;
+use aizu_core::NativeCore;
 use aizu_keyring::{DiscoveryReport, KeyCandidate, SignalProfile};
 use aizu_protocol::{
-    CoreEvent, CoreHandle, CoreMetrics, InitResult, MediaGalleryItem, SocketStatusSnapshot, WireConversation,
+    CoreEvent, CoreMetrics, InitResult, MediaGalleryItem, SocketStatusSnapshot, WireConversation,
     WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
 };
 
@@ -157,7 +158,7 @@ pub enum Msg {
         profile: SignalProfile,
         candidate: KeyCandidate,
         backup_note: Option<String>,
-        result: Result<(CoreHandle, InitResult), String>,
+        result: Result<(NativeCore, InitResult), String>,
     },
     CoreEvent(CoreEvent),
     CancelLinking,
@@ -315,7 +316,7 @@ pub struct AizuState {
     pub active_key_for_save: Option<aizu_keyring::os_crypt::SecretHexKey>,
     pub provenance: SessionProvenance,
 
-    pub core: Option<CoreHandle>,
+    pub core: Option<NativeCore>,
     pub socket_status: SocketStatusSnapshot,
     pub core_metrics: Option<CoreMetrics>,
 

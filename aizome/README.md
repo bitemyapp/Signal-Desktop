@@ -1,6 +1,6 @@
 # Aizu 合図 — Native Signal Client for Aizome & Sekka
 
-**Aizu** (`aizome-aizu`) is a native Wayland Signal client built for Aizome and Sekka on `aizome-kit`, backed directly by upstream Signal Desktop's protocol, SQLCipher storage engine, and official `@signalapp/libsignal-client` without Electron, Chromium, or React DOM.
+**Aizu** (`aizome-aizu`) is a pure-Rust native Wayland Signal client built for Aizome and Sekka on `aizome-kit`, backed directly in-process by official `signalapp/libsignal` (`libsignal-protocol`, `libsignal-net`, `libsignal-net-chat`, `zkgroup`) and `rusqlite` (`bundled-sqlcipher`) — with zero Electron, zero Chromium, zero Node.js, and zero React DOM.
 
 ## Experience
 

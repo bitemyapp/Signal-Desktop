@@ -1,0 +1,2047 @@
+//! Pure-Rust Signal networking, live WebSocket listener, envelope decryption,
+//! outgoing message encryption & fanout, CDN2/CDN3 attachment transfer, and QR linking,
+//! built directly on official `signalapp/libsignal` (`libsignal-protocol`,
+//! `libsignal-net`, `libsignal-net-chat`, `libsignal-bridge-types`).
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use aizu_protocol::{
+    CoreError, CoreEvent, NotificationEvent, SocketInfo, SocketStatusSnapshot, WireLinkingState,
+    WireMessage,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use bytes::Bytes;
+use http::Method;
+use libsignal_bridge_types::net::chat::{
+    AuthenticatedChatConnection, BridgeChatConnection, ChatListener, ProvisioningChatConnection,
+    ProvisioningListener, ServerMessageAck,
+};
+use libsignal_bridge_types::net::{BuildVariant, ConnectionManager, Environment};
+use libsignal_bridge_types::support::BridgedError;
+use libsignal_core::{Aci, DeviceId, ServiceId};
+use libsignal_net::chat::{self, LanguageList, SendError};
+use libsignal_net_chat::api::messages::{
+    AuthenticatedChatApi as _, MismatchedDeviceError, SingleOutboundUnsealedMessage,
+    UnsealedSendFailure,
+};
+use libsignal_net_chat::api::RequestError;
+use libsignal_protocol::{
+    CiphertextMessage, CiphertextMessageType, IdentityKey, PlaintextContent, PreKeyBundle,
+    PreKeyId, PreKeySignalMessage, ProtocolAddress, PublicKey, SignalMessage, SignedPreKeyId,
+    Timestamp, group_decrypt, kem, message_decrypt_prekey, message_decrypt_signal, message_encrypt,
+    process_prekey_bundle, sealed_sender_decrypt_to_usmc,
+};
+use prost::Message as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, mpsc, watch};
+
+use crate::crypto::{
+    decrypt_attachment_v2, encrypt_attachment_v2, pad_message, unpad_message, write_local_attachment,
+};
+use crate::db::{AccountCredentials, AttachmentRecord, SignalDb, core_err, now_ms};
+use crate::proto::signalservice::{self, AttachmentPointer, Content, DataMessage, Envelope};
+use crate::store::SignalDbStore;
+
+/// Signal production unidentified-sender trust root public keys (from Signal-Desktop config/production.json).
+const PROD_TRUST_ROOTS_B64: [&str; 2] = [
+    "BXu6QIKVz5MA8gstzfOgRQGqyLqOwNKHL6INkv3IHWMF",
+    "BUkY0I+9+oPgDCn4+Ac6Iu813yvqkDr/ga8DzLxFxuk6",
+];
+
+const USER_AGENT: &str = "Signal-Desktop/8.37.0 Linux";
+
+pub type EventCallback = Arc<dyn Fn(CoreEvent) + Send + Sync + 'static>;
+
+enum IncomingItem {
+    Envelope { bytes: Bytes, server_ts: u64, ack: ServerMessageAck },
+    QueueEmpty,
+    Interrupted(Option<String>),
+}
+
+struct BridgeChatListener {
+    tx: mpsc::UnboundedSender<IncomingItem>,
+}
+
+impl ChatListener for BridgeChatListener {
+    fn received_incoming_message(
+        &mut self,
+        envelope: Bytes,
+        timestamp: Timestamp,
+        ack: ServerMessageAck,
+    ) {
+        let _ = self.tx.send(IncomingItem::Envelope {
+            bytes: envelope,
+            server_ts: timestamp.epoch_millis(),
+            ack,
+        });
+    }
+
+    fn received_queue_empty(&mut self) {
+        let _ = self.tx.send(IncomingItem::QueueEmpty);
+    }
+
+    fn received_alerts(&mut self, _alerts: Box<[String]>) {}
+
+    fn received_server_timestamp(&mut self, _timestamp: Timestamp) {}
+
+    fn connection_interrupted(&mut self, disconnect_cause: Option<BridgedError<SendError>>) {
+        let msg = disconnect_cause.map(|e| format!("{e:?}"));
+        let _ = self.tx.send(IncomingItem::Interrupted(msg));
+    }
+}
+
+pub struct SignalNet {
+    cm: Arc<ConnectionManager>,
+    http: reqwest::Client,
+    db: Arc<Mutex<SignalDb>>,
+    creds: Arc<RwLock<Option<AccountCredentials>>>,
+    auth_conn: Arc<RwLock<Option<Arc<AuthenticatedChatConnection>>>>,
+    socket_status: Arc<Mutex<SocketStatusSnapshot>>,
+    on_event: EventCallback,
+    shutdown_tx: watch::Sender<bool>,
+    link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl SignalNet {
+    pub fn new(
+        db: Arc<Mutex<SignalDb>>,
+        creds: Option<AccountCredentials>,
+        on_event: EventCallback,
+    ) -> Arc<Self> {
+        let cm = Arc::new(ConnectionManager::new(
+            Environment::Prod,
+            USER_AGENT,
+            HashMap::new(),
+            BuildVariant::Production,
+        ));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("build reqwest client");
+        let (shutdown_tx, _) = watch::channel(false);
+
+        Arc::new(Self {
+            cm,
+            http,
+            db,
+            creds: Arc::new(RwLock::new(creds)),
+            auth_conn: Arc::new(RwLock::new(None)),
+            socket_status: Arc::new(Mutex::new(SocketStatusSnapshot::default())),
+            on_event,
+            shutdown_tx,
+            link_cancel_tx: Mutex::new(None),
+        })
+    }
+
+    pub fn current_socket_status(&self) -> SocketStatusSnapshot {
+        self.socket_status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn set_socket_status(&self, status: i32, _has_connected: bool) {
+        let label = match status {
+            0 => "CONNECTING",
+            1 => "OPEN",
+            2 => "CLOSING",
+            _ => "CLOSED",
+        };
+        let snap = SocketStatusSnapshot {
+            authenticated: SocketInfo { status: label.into() },
+            unauthenticated: SocketInfo::default(),
+        };
+        if let Ok(mut g) = self.socket_status.lock() {
+            *g = snap.clone();
+        }
+        (self.on_event)(CoreEvent::SocketStatus(snap));
+    }
+
+    /// Spawn the persistent authenticated WebSocket receive loop with automatic reconnect.
+    pub fn start_receive_loop(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        let this = Arc::clone(self);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        rt.spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            let mut connected_once = false;
+
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let creds_opt = this.creds.read().await.clone();
+                let Some(creds) = creds_opt else {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                };
+
+                let Some(aci) = Aci::parse_from_service_id_string(&creds.aci) else {
+                    log::error!("invalid local ACI in credentials: {}", creds.aci);
+                    break;
+                };
+                let Ok(device_id) = DeviceId::try_from(creds.device_id as u8) else {
+                    log::error!("invalid local device_id: {}", creds.device_id);
+                    break;
+                };
+
+                this.set_socket_status(0, connected_once); // Connecting
+                let connect_fut = AuthenticatedChatConnection::connect(
+                    &this.cm,
+                    aci,
+                    device_id,
+                    creds.password.clone(),
+                    false,
+                    LanguageList::parse(&["en"]).expect("valid language list"),
+                );
+                let conn_res = tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    res = connect_fut => res,
+                };
+
+                let conn = match conn_res {
+                    Ok(c) => Arc::new(c),
+                    Err(err) => {
+                        log::warn!("Signal WebSocket connect failed: {err:?}; retrying in {backoff:?}");
+                        this.set_socket_status(3, connected_once); // Closed
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
+                };
+
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                tokio::task::block_in_place(|| {
+                    conn.init_listener(Box::new(BridgeChatListener { tx }));
+                });
+                *this.auth_conn.write().await = Some(Arc::clone(&conn));
+                connected_once = true;
+                backoff = Duration::from_secs(1);
+                this.set_socket_status(1, true); // Open
+
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            let _ = conn.disconnect().await;
+                            *this.auth_conn.write().await = None;
+                            this.set_socket_status(3, connected_once);
+                            return;
+                        }
+                        item = rx.recv() => {
+                            match item {
+                                Some(IncomingItem::Envelope { bytes, server_ts, ack }) => {
+                                    this.handle_incoming_envelope(&creds, bytes, server_ts);
+                                    if let Some(send_ack) = ack.take() {
+                                        let _ = send_ack(http::StatusCode::OK);
+                                    }
+                                }
+                                Some(IncomingItem::QueueEmpty) => {
+                                    log::info!("Signal initial message queue drained");
+                                }
+                                Some(IncomingItem::Interrupted(cause)) => {
+                                    log::warn!("Signal WebSocket interrupted: {cause:?}");
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+
+                *this.auth_conn.write().await = None;
+                this.set_socket_status(3, connected_once);
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        });
+    }
+
+    /// Signal background tasks to stop and disconnect WebSocket cleanly.
+    pub async fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut g) = self.link_cancel_tx.lock()
+            && let Some(tx) = g.take()
+        {
+            let _ = tx.send(true);
+        }
+        let conn = self.auth_conn.write().await.take();
+        if let Some(c) = conn {
+            let _ = tokio::time::timeout(Duration::from_millis(150), c.disconnect()).await;
+        }
+    }
+
+    // =========================================================================
+    // Incoming Envelope Decryption & Dispatch
+    // =========================================================================
+
+    fn handle_incoming_envelope(
+        &self,
+        creds: &AccountCredentials,
+        envelope_bytes: Bytes,
+        server_delivery_ts: u64,
+    ) {
+        let Ok(env) = Envelope::decode(envelope_bytes.as_ref()) else {
+            log::warn!("failed to decode incoming Signal Envelope protobuf");
+            return;
+        };
+        if env.story.unwrap_or(false) {
+            return;
+        }
+        let env_type = env.r#type.unwrap_or(0);
+        let Some(ciphertext) = env.content.as_deref() else {
+            return;
+        };
+        let env_ts = env.client_timestamp.or(env.server_timestamp).unwrap_or(server_delivery_ts);
+        let server_ts = env.server_timestamp.unwrap_or(server_delivery_ts);
+        let server_guid = env.server_guid.clone().or_else(|| {
+            env.server_guid_binary
+                .as_deref()
+                .and_then(|b| uuid::Uuid::from_slice(b).ok())
+                .map(|u| u.to_string())
+        });
+
+        let Ok(mut store) = SignalDbStore::for_aci(Arc::clone(&self.db), creds) else {
+            return;
+        };
+
+        let mut source_sid = extract_service_id(env.source_service_id.as_deref(), env.source_service_id_binary.as_deref());
+        let mut source_device = env.source_device_id.unwrap_or(1);
+
+        let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
+        let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
+
+        let plaintext_res: Result<Vec<u8>, String> = match env_type {
+            // Envelope.Type.UNIDENTIFIED_SENDER = 6 (supports Whisper, PreKey, SenderKey/Group v2, Plaintext)
+            6 => {
+                let mut id_s = store.clone();
+                match poll_ready_now(sealed_sender_decrypt_to_usmc(ciphertext, &id_s)) {
+                    Ok(usmc) => {
+                        let trust_roots: Vec<PublicKey> = PROD_TRUST_ROOTS_B64
+                            .iter()
+                            .filter_map(|b| B64.decode(b).ok())
+                            .filter_map(|bytes| PublicKey::deserialize(&bytes).ok())
+                            .collect();
+                        let sender_cert = usmc.sender().map_err(|e| format!("usmc sender: {e}"));
+                        match sender_cert {
+                            Err(e) => Err(e),
+                            Ok(cert) => {
+                                let valid = cert
+                                    .validate_with_trust_roots(
+                                        &trust_roots,
+                                        Timestamp::from_epoch_millis(env_ts),
+                                    )
+                                    .unwrap_or(false);
+                                if !valid {
+                                    Err("sealed sender certificate failed trust root validation".into())
+                                } else {
+                                    let sender_uuid = cert.sender_uuid().unwrap_or_default().to_lowercase();
+                                    let sender_dev = cert.sender_device_id().unwrap_or(DeviceId::new(1).unwrap());
+                                    if sender_uuid.eq_ignore_ascii_case(&creds.aci)
+                                        && u32::from(sender_dev) == creds.device_id
+                                    {
+                                        return;
+                                    }
+                                    source_sid = Some(sender_uuid.clone());
+                                    source_device = u32::from(sender_dev);
+                                    let remote_addr = ProtocolAddress::new(sender_uuid, sender_dev);
+                                    let mut sess_s = store.clone();
+                                    let mut pk_s = store.clone();
+                                    let mut spk_s = store.clone();
+                                    let mut kpk_s = store.clone();
+                                    let mut sk_s = store.clone();
+                                    let mut rng = rand::rng();
+                                    let contents = usmc.contents().unwrap_or(&[]);
+                                    match usmc.msg_type() {
+                                        Ok(CiphertextMessageType::Whisper) => {
+                                            SignalMessage::try_from(contents)
+                                                .map_err(|e| format!("SignalMessage parse: {e}"))
+                                                .and_then(|msg| {
+                                                    poll_ready_now(message_decrypt_signal(
+                                                        &msg,
+                                                        &remote_addr,
+                                                        &local_addr,
+                                                        &mut sess_s,
+                                                        &mut id_s,
+                                                        &mut rng,
+                                                    ))
+                                                    .map_err(|e| format!("message_decrypt_signal: {e}"))
+                                                })
+                                        }
+                                        Ok(CiphertextMessageType::PreKey) => {
+                                            PreKeySignalMessage::try_from(contents)
+                                                .map_err(|e| format!("PreKeySignalMessage parse: {e}"))
+                                                .and_then(|msg| {
+                                                    poll_ready_now(message_decrypt_prekey(
+                                                        &msg,
+                                                        &remote_addr,
+                                                        &local_addr,
+                                                        &mut sess_s,
+                                                        &mut id_s,
+                                                        &mut pk_s,
+                                                        &mut spk_s,
+                                                        &mut kpk_s,
+                                                        &mut rng,
+                                                    ))
+                                                    .map(|r| r.plaintext)
+                                                    .map_err(|e| format!("message_decrypt_prekey: {e}"))
+                                                })
+                                        }
+                                        Ok(CiphertextMessageType::SenderKey) => {
+                                            poll_ready_now(group_decrypt(contents, &mut sk_s, &remote_addr))
+                                                .map_err(|e| format!("group_decrypt: {e}"))
+                                        }
+                                        Ok(CiphertextMessageType::Plaintext) => {
+                                            PlaintextContent::try_from(contents)
+                                                .map(|p| p.body().to_vec())
+                                                .map_err(|e| format!("PlaintextContent parse: {e}"))
+                                        }
+                                        Err(e) => Err(format!("usmc msg_type: {e}")),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => Err(format!("sealed_sender_decrypt_to_usmc: {e}")),
+                }
+            }
+            // Envelope.Type.CIPHERTEXT = 1
+            1 => {
+                if let Some(sid) = source_sid.as_deref()
+                    && let Ok(dev) = DeviceId::try_from(source_device as u8)
+                {
+                    let addr = ProtocolAddress::new(sid.to_owned(), dev);
+                    let mut sess_s = store.clone();
+                    let mut id_s = store.clone();
+                    let mut rng = rand::rng();
+                    match SignalMessage::try_from(ciphertext) {
+                        Ok(msg) => poll_ready_now(message_decrypt_signal(
+                            &msg,
+                            &addr,
+                            &local_addr,
+                            &mut sess_s,
+                            &mut id_s,
+                            &mut rng,
+                        ))
+                        .map_err(|e| format!("message_decrypt_signal: {e}")),
+                        Err(e) => Err(format!("SignalMessage parse: {e}")),
+                    }
+                } else {
+                    Err("missing sourceServiceId on CIPHERTEXT envelope".into())
+                }
+            }
+            // Envelope.Type.PREKEY_BUNDLE = 3
+            3 => {
+                if let Some(sid) = source_sid.as_deref()
+                    && let Ok(dev) = DeviceId::try_from(source_device as u8)
+                {
+                    let addr = ProtocolAddress::new(sid.to_owned(), dev);
+                    let mut sess_s = store.clone();
+                    let mut id_s = store.clone();
+                    let mut pk_s = store.clone();
+                    let mut spk_s = store.clone();
+                    let mut kpk_s = store.clone();
+                    let mut rng = rand::rng();
+                    match PreKeySignalMessage::try_from(ciphertext) {
+                        Ok(msg) => poll_ready_now(message_decrypt_prekey(
+                            &msg,
+                            &addr,
+                            &local_addr,
+                            &mut sess_s,
+                            &mut id_s,
+                            &mut pk_s,
+                            &mut spk_s,
+                            &mut kpk_s,
+                            &mut rng,
+                        ))
+                        .map(|r| r.plaintext)
+                        .map_err(|e| format!("message_decrypt_prekey: {e}")),
+                        Err(e) => Err(format!("PreKeySignalMessage parse: {e}")),
+                    }
+                } else {
+                    Err("missing sourceServiceId on PREKEY_BUNDLE envelope".into())
+                }
+            }
+            // Envelope.Type.PLAINTEXT_CONTENT = 8
+            8 => Ok(PlaintextContent::try_from(ciphertext)
+                .map(|p| p.body().to_vec())
+                .unwrap_or_else(|_| ciphertext.to_vec())),
+            // Envelope.Type.RECEIPT = 5 (legacy server delivery receipt)
+            5 => {
+                if let Some(sid) = source_sid.as_deref() {
+                    self.apply_receipt(sid, &[env_ts], false);
+                }
+                return;
+            }
+            other => {
+                log::debug!("ignoring envelope type {other}");
+                return;
+            }
+        };
+
+        let plaintext = match plaintext_res {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("decrypt envelope (type={env_type}) failed: {err}");
+                return;
+            }
+        };
+
+        let unpadded = unpad_message(&plaintext);
+        let Ok(content) = Content::decode(unpadded) else {
+            log::warn!("failed to decode Signal Content protobuf (len={})", unpadded.len());
+            return;
+        };
+
+        // Process SenderKeyDistributionMessage if present (for Group v2 sender keys).
+        if let Some(skdm_bytes) = content.sender_key_distribution_message.as_deref()
+            && let Some(sid) = source_sid.as_deref()
+            && let Ok(dev) = DeviceId::try_from(source_device as u8)
+            && let Ok(skdm) = libsignal_protocol::SenderKeyDistributionMessage::try_from(skdm_bytes)
+        {
+            let addr = ProtocolAddress::new(sid.to_owned(), dev);
+            let _ = poll_ready_now(libsignal_protocol::process_sender_key_distribution_message(
+                &addr,
+                &skdm,
+                &mut store,
+            ));
+        }
+
+        match content.content {
+            Some(signalservice::content::Content::DataMessage(data_msg)) => {
+                self.handle_data_message(
+                    creds,
+                    data_msg,
+                    source_sid.as_deref(),
+                    source_device,
+                    env_ts,
+                    server_ts,
+                    server_guid.as_deref(),
+                    false,
+                    None,
+                );
+            }
+            Some(signalservice::content::Content::EditMessage(edit_msg)) => {
+                if let Some(dm) = edit_msg.data_message
+                    && let Some(target_ts) = edit_msg.target_sent_timestamp
+                {
+                    self.handle_edit_message(source_sid.as_deref(), dm, target_ts);
+                }
+            }
+            Some(signalservice::content::Content::ReceiptMessage(receipt)) => {
+                if let Some(sid) = source_sid.as_deref() {
+                    let is_read = receipt.r#type == Some(1) || receipt.r#type == Some(2);
+                    self.apply_receipt(sid, &receipt.timestamp, is_read);
+                }
+            }
+            Some(signalservice::content::Content::SyncMessage(sync)) => {
+                self.handle_sync_message(creds, sync, server_ts, server_guid.as_deref());
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_data_message(
+        &self,
+        creds: &AccountCredentials,
+        dm: DataMessage,
+        source_sid: Option<&str>,
+        source_device: u32,
+        sent_at: u64,
+        server_ts: u64,
+        server_guid: Option<&str>,
+        is_outgoing_sync: bool,
+        sync_destination_sid: Option<&str>,
+    ) {
+        let Ok(db) = self.db.lock() else { return };
+
+        // Resolve target conversation (Group v2 or Direct 1:1).
+        let conversation_id = if let Some(gv2) = &dm.group_v2 {
+            if let Some(mk) = gv2.master_key.as_deref()
+                && let Ok(gid_b64) = derive_group_v2_id_b64(mk)
+            {
+                let mk_b64 = B64.encode(mk);
+                match db.ensure_group_conversation(&gid_b64, Some(&mk_b64)) {
+                    Ok(id) => id,
+                    Err(_) => return,
+                }
+            } else {
+                return;
+            }
+        } else if is_outgoing_sync {
+            let dest = sync_destination_sid.unwrap_or(&creds.aci);
+            match db.ensure_direct_conversation(dest, None) {
+                Ok(id) => id,
+                Err(_) => return,
+            }
+        } else if let Some(sid) = source_sid {
+            match db.ensure_direct_conversation(sid, None) {
+                Ok(id) => id,
+                Err(_) => return,
+            }
+        } else {
+            return;
+        };
+
+        // 1. Reaction update
+        if let Some(reaction) = dm.reaction {
+            if let Some(target_ts) = reaction.target_sent_timestamp
+                && let Some(mid) = db.find_message_id_by_sent_at(&conversation_id, target_ts)
+                && let Some(mut msg) = db.get_message_raw(&mid)
+            {
+                let from_id = if is_outgoing_sync {
+                    creds.aci.clone()
+                } else {
+                    source_sid.unwrap_or("unknown").to_lowercase()
+                };
+                let emoji = reaction.emoji.unwrap_or_default();
+                let remove = reaction.remove.unwrap_or(false);
+                let arr = msg
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("reactions")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut();
+                if let Some(list) = arr {
+                    list.retain(|r| r.get("fromId").and_then(Value::as_str) != Some(from_id.as_str()));
+                    if !remove && !emoji.is_empty() {
+                        list.push(json!({
+                            "emoji": emoji,
+                            "fromId": from_id,
+                            "timestamp": sent_at,
+                        }));
+                    }
+                }
+                if let Ok(updated) = db.save_message(&msg, false) {
+                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+                }
+            }
+            return;
+        }
+
+        // 2. Delete-for-everyone
+        if let Some(del) = dm.delete {
+            if let Some(target_ts) = del.target_sent_timestamp
+                && let Some(mid) = db.find_message_id_by_sent_at(&conversation_id, target_ts)
+                && let Some(mut msg) = db.get_message_raw(&mid)
+                && let Some(obj) = msg.as_object_mut()
+            {
+                obj.insert("deletedForEveryone".into(), json!(true));
+                obj.insert("body".into(), Value::String(String::new()));
+                obj.insert("attachments".into(), json!([]));
+                if let Ok(updated) = db.save_message(&msg, false) {
+                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+                    if let Ok(convo) = db.get_conversation(&conversation_id, false) {
+                        (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo]));
+                    }
+                }
+            }
+            return;
+        }
+
+        // Skip empty control-only messages (e.g. profile key sync without body/attachments/sticker).
+        let body = dm.body.unwrap_or_default();
+        if body.is_empty() && dm.attachments.is_empty() && dm.sticker.is_none() {
+            return;
+        }
+
+        // Deduplicate by (conversationId, sent_at).
+        if db.find_message_id_by_sent_at(&conversation_id, sent_at).is_some() {
+            return;
+        }
+
+        let wire_atts: Vec<Value> = dm
+            .attachments
+            .iter()
+            .map(|a| {
+                let cdn_key = match &a.attachment_identifier {
+                    Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => Some(k.clone()),
+                    Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnId(id)) => Some(id.to_string()),
+                    None => None,
+                };
+                json!({
+                    "contentType": a.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()),
+                    "fileName": a.file_name,
+                    "size": a.size.unwrap_or(0),
+                    "width": a.width,
+                    "height": a.height,
+                    "caption": a.caption,
+                    "flags": a.flags.unwrap_or(0),
+                    "blurHash": a.blur_hash,
+                    "cdnKey": cdn_key,
+                    "cdnNumber": a.cdn_number.unwrap_or(2),
+                    "key": a.key.as_deref().map(|k| B64.encode(k)),
+                    "digest": a.digest.as_deref().map(|d| B64.encode(d)),
+                    "pending": true,
+                })
+            })
+            .collect();
+
+        let quote_val = dm.quote.map(|q| {
+            let qa = extract_service_id(q.author_aci.as_deref(), q.author_aci_binary.as_deref());
+            json!({
+                "id": q.id.unwrap_or(0),
+                "authorAci": qa,
+                "text": q.text.unwrap_or_default(),
+                "attachments": [],
+            })
+        });
+
+        let preview_val: Vec<Value> = dm
+            .preview
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "url": p.url.unwrap_or_default(),
+                    "title": p.title,
+                    "description": p.description,
+                })
+            })
+            .collect();
+
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let received_at = now_ms();
+        let mtype = if is_outgoing_sync { "outgoing" } else { "incoming" };
+        let mut msg_obj = json!({
+            "id": msg_id,
+            "conversationId": conversation_id,
+            "type": mtype,
+            "body": body,
+            "sent_at": sent_at,
+            "timestamp": sent_at,
+            "received_at": received_at,
+            "serverTimestamp": server_ts,
+            "serverGuid": server_guid,
+            "sourceServiceId": if is_outgoing_sync { creds.aci.clone() } else { source_sid.unwrap_or("").to_lowercase() },
+            "sourceDevice": source_device,
+            "expireTimer": dm.expire_timer.unwrap_or(0),
+            "isViewOnce": dm.is_view_once.unwrap_or(false),
+            "attachments": wire_atts,
+            "preview": preview_val,
+        });
+        if let Some(q) = quote_val {
+            msg_obj["quote"] = q;
+        }
+        if is_outgoing_sync {
+            msg_obj["sent"] = json!(true);
+        }
+
+        if let Ok(saved) = db.save_message(&msg_obj, !is_outgoing_sync) {
+            let convo_opt = db.get_conversation(&conversation_id, false).ok();
+            let title = convo_opt
+                .as_ref()
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| saved.author_name.clone());
+            let muted = convo_opt.as_ref().is_some_and(|c| c.is_muted);
+            let notif_body = if !saved.body.is_empty() {
+                Some(saved.body.clone())
+            } else {
+                Some("New attachment".into())
+            };
+            (self.on_event)(CoreEvent::MessageAdded(saved));
+            if let Some(c) = convo_opt {
+                (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+            }
+            if !is_outgoing_sync {
+                (self.on_event)(CoreEvent::Notification(NotificationEvent {
+                    title,
+                    body: notif_body,
+                    tag: Some(conversation_id),
+                    silent: muted,
+                }));
+            }
+        }
+    }
+
+    fn handle_edit_message(&self, source_sid: Option<&str>, dm: DataMessage, target_ts: u64) {
+        let Ok(db) = self.db.lock() else { return };
+        let cid = if let Some(gv2) = &dm.group_v2 {
+            gv2.master_key
+                .as_deref()
+                .and_then(|mk| derive_group_v2_id_b64(mk).ok())
+                .and_then(|gid| db.find_conversation_id_by_group_id(&gid))
+        } else {
+            source_sid.and_then(|s| db.find_conversation_id_by_service_id(s))
+        };
+        let Some(cid) = cid else { return };
+        let Some(mid) = db.find_message_id_by_sent_at(&cid, target_ts) else { return };
+        let Some(mut msg) = db.get_message_raw(&mid) else { return };
+        if let Some(obj) = msg.as_object_mut() {
+            let prev_body = obj.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+            let hist = obj.entry("editHistory").or_insert_with(|| json!([]));
+            if let Some(arr) = hist.as_array_mut() {
+                arr.push(json!({ "body": prev_body, "timestamp": now_ms() }));
+            }
+            if let Some(new_body) = dm.body {
+                obj.insert("body".into(), Value::String(new_body));
+            }
+        }
+        if let Ok(updated) = db.save_message(&msg, false) {
+            (self.on_event)(CoreEvent::MessageUpdated(updated));
+        }
+    }
+
+    fn handle_sync_message(
+        &self,
+        creds: &AccountCredentials,
+        sync: signalservice::SyncMessage,
+        server_ts: u64,
+        server_guid: Option<&str>,
+    ) {
+        if let Some(signalservice::sync_message::Content::Sent(sent)) = sync.content {
+            let dest_sid = extract_service_id(
+                sent.destination_service_id.as_deref(),
+                sent.destination_service_id_binary.as_deref(),
+            );
+            let ts = sent.timestamp.unwrap_or(server_ts);
+            if let Some(dm) = sent.message {
+                self.handle_data_message(
+                    creds,
+                    dm,
+                    Some(&creds.aci),
+                    creds.device_id,
+                    ts,
+                    server_ts,
+                    server_guid,
+                    true,
+                    dest_sid.as_deref(),
+                );
+            }
+            if let Some(edit) = sent.edit_message
+                && let Some(dm) = edit.data_message
+                && let Some(target_ts) = edit.target_sent_timestamp
+            {
+                self.handle_edit_message(dest_sid.as_deref(), dm, target_ts);
+            }
+        }
+
+        // Sync read receipts from our phone/other devices -> clear unread badges here too!
+        if !sync.read.is_empty()
+            && let Ok(db) = self.db.lock()
+        {
+            let mut touched = Vec::new();
+            for r in &sync.read {
+                if let Some(sender) = extract_service_id(r.sender_aci.as_deref(), r.sender_aci_binary.as_deref())
+                    && let Some(cid) = db.find_conversation_id_by_service_id(&sender)
+                {
+                    let _ = db.mark_read(&cid);
+                    if let Ok(c) = db.get_conversation(&cid, false) {
+                        touched.push(c);
+                    }
+                }
+            }
+            if !touched.is_empty() {
+                (self.on_event)(CoreEvent::ConversationsUpdated(touched));
+            }
+        }
+    }
+
+    fn apply_receipt(&self, sender_sid: &str, timestamps: &[u64], is_read: bool) {
+        let Ok(db) = self.db.lock() else { return };
+        for &ts in timestamps {
+            if let Some((mid, cid)) = db.find_outgoing_message_id_by_sent_at(ts)
+                && let Some(mut msg) = db.get_message_raw(&mid)
+                && let Some(obj) = msg.as_object_mut()
+            {
+                let field = if is_read { "read_by" } else { "delivered_to" };
+                let arr = obj.entry(field).or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut()
+                    && !list.iter().any(|v| v.as_str() == Some(sender_sid))
+                {
+                    list.push(Value::String(sender_sid.to_owned()));
+                }
+                if !is_read {
+                    let prev = obj.get("delivered").and_then(Value::as_u64).unwrap_or(0);
+                    obj.insert("delivered".into(), json!(prev + 1));
+                }
+                if let Ok(updated) = db.save_message(&msg, false) {
+                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+                    if let Ok(c) = db.get_conversation(&cid, false) {
+                        (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Outgoing Send Pipeline (1:1 Direct, Group v2 Fanout, Sync, Receipts)
+    // =========================================================================
+
+    pub async fn send_text_message(
+        &self,
+        conversation_id: &str,
+        body: &str,
+        quote_message_id: Option<&str>,
+        attachment_paths: &[String],
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
+        let convo_raw = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            db.get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?
+        };
+
+        let timestamp = now_ms();
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+
+        // Stage & upload attachments to Signal CDN if provided.
+        let mut proto_atts = Vec::new();
+        let mut db_atts = Vec::new();
+        for fp in attachment_paths {
+            let bytes = fs::read(fp).map_err(|e| core_err(format!("read {fp}: {e}")))?;
+            let att_root = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                db.profile_dir().join("attachments.noindex")
+            };
+            let (rel_path, local_key, pt_hash) = write_local_attachment(&att_root, &bytes)
+                .map_err(|e| core_err(format!("stage local attachment: {e}")))?;
+            let file_name = Path::new(fp)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".into());
+            let content_type = mime_for_path(fp).to_owned();
+
+            let enc = encrypt_attachment_v2(&bytes);
+            let (cdn_num, cdn_key) = self.upload_attachment_to_cdn(&enc.ciphertext).await?;
+
+            proto_atts.push(AttachmentPointer {
+                content_type: Some(content_type.clone()),
+                key: Some(enc.keys.to_vec()),
+                size: Some(bytes.len() as u32),
+                digest: Some(enc.digest.to_vec()),
+                file_name: Some(file_name.clone()),
+                cdn_number: Some(cdn_num),
+                attachment_identifier: Some(
+                    signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key.clone()),
+                ),
+                ..Default::default()
+            });
+            db_atts.push(json!({
+                "contentType": content_type,
+                "fileName": file_name,
+                "size": bytes.len(),
+                "path": rel_path,
+                "localKey": local_key,
+                "plaintextHash": pt_hash,
+                "version": 2,
+                "cdnKey": cdn_key,
+                "cdnNumber": cdn_num,
+                "key": B64.encode(enc.keys),
+                "digest": B64.encode(enc.digest),
+                "pending": false,
+            }));
+        }
+
+        // Build optional quote
+        let mut proto_quote = None;
+        let mut db_quote = None;
+        if let Some(qmid) = quote_message_id {
+            let qraw = self.db.lock().ok().and_then(|db| db.get_message_raw(qmid));
+            if let Some(q) = qraw {
+                let qid = q
+                    .get("sent_at")
+                    .or_else(|| q.get("timestamp"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let qauthor = if q.get("type").and_then(Value::as_str) == Some("outgoing") {
+                    creds.aci.clone()
+                } else {
+                    q.get("sourceServiceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&creds.aci)
+                        .to_owned()
+                };
+                let qtext = q.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+                proto_quote = Some(signalservice::data_message::Quote {
+                    id: Some(qid),
+                    author_aci: Some(qauthor.clone()),
+                    text: Some(qtext.clone()),
+                    ..Default::default()
+                });
+                db_quote = Some(json!({
+                    "id": qid,
+                    "authorAci": qauthor,
+                    "text": qtext,
+                    "attachments": [],
+                }));
+            }
+        }
+
+        let expire_timer = convo_raw.get("expireTimer").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let group_v2 = if is_group {
+            let mk_b64 = convo_raw.get("masterKey").and_then(Value::as_str);
+            let mk = mk_b64.and_then(|s| B64.decode(s).ok());
+            let rev = convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
+            Some(signalservice::GroupContextV2 {
+                master_key: mk,
+                revision: Some(rev),
+                group_change: None,
+            })
+        } else {
+            None
+        };
+
+        let dm = DataMessage {
+            body: (!body.is_empty()).then(|| body.to_owned()),
+            attachments: proto_atts,
+            group_v2,
+            expire_timer: (expire_timer > 0).then_some(expire_timer),
+            profile_key: creds.profile_key.clone(),
+            timestamp: Some(timestamp),
+            quote: proto_quote,
+            ..Default::default()
+        };
+
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let mut msg_obj = json!({
+            "id": msg_id,
+            "conversationId": conversation_id,
+            "type": "outgoing",
+            "body": body,
+            "sent_at": timestamp,
+            "timestamp": timestamp,
+            "received_at": timestamp,
+            "sourceServiceId": creds.aci,
+            "sourceDevice": creds.device_id,
+            "expireTimer": expire_timer,
+            "attachments": db_atts,
+            "sent": false,
+        });
+        if let Some(q) = db_quote {
+            msg_obj["quote"] = q;
+        }
+
+        // Persist immediately as Sending so UI feels instant.
+        let pending_wire = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            db.save_message(&msg_obj, false)?
+        };
+        (self.on_event)(CoreEvent::MessageAdded(pending_wire.clone()));
+
+        // Encrypt & transmit to recipient(s) + sync to our own other devices.
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(dm.clone())),
+            ..Default::default()
+        };
+        let recipients = extract_recipients(&convo_raw, &creds.aci);
+        let mut send_err = None;
+        for target_sid in &recipients {
+            if let Err(e) = self.send_content_to_service_id(&creds, target_sid, &content, timestamp, false, true).await {
+                log::warn!("send to {target_sid} failed: {e}");
+                send_err = Some(e);
+            }
+        }
+
+        // Sync message to our own linked devices (e.g. phone).
+        let sync_dest = if !is_group { recipients.first().cloned() } else { None };
+        let sync_content = Content {
+            content: Some(signalservice::content::Content::SyncMessage(
+                signalservice::SyncMessage {
+                    content: Some(signalservice::sync_message::Content::Sent(
+                        signalservice::sync_message::Sent {
+                            destination_service_id: sync_dest,
+                            timestamp: Some(timestamp),
+                            message: Some(dm),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = self.send_sync_content(&creds, &sync_content, timestamp).await;
+
+        // Mark sent or error in DB and emit live status update!
+        if let Some(err) = send_err {
+            msg_obj["errors"] = json!([{ "message": err.to_string() }]);
+        } else {
+            msg_obj["sent"] = json!(true);
+        }
+        let final_wire = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let w = db.save_message(&msg_obj, false)?;
+            if let Ok(c) = db.get_conversation(conversation_id, false) {
+                (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+            }
+            w
+        };
+        (self.on_event)(CoreEvent::MessageUpdated(final_wire.clone()));
+        Ok(Some(final_wire))
+    }
+
+    pub async fn send_edit(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        new_body: &str,
+    ) -> Result<(), CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked".into()))?;
+        let (convo_raw, target_ts) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let c = db
+                .get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err("Conversation not found".into()))?;
+            let m = db
+                .get_message_raw(message_id)
+                .ok_or_else(|| core_err("Message not found".into()))?;
+            let ts = m
+                .get("sent_at")
+                .or_else(|| m.get("timestamp"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| core_err("Target message missing timestamp".into()))?;
+            (c, ts)
+        };
+
+        let now = now_ms();
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+        let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
+            master_key: convo_raw
+                .get("masterKey")
+                .and_then(Value::as_str)
+                .and_then(|s| B64.decode(s).ok()),
+            revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
+            group_change: None,
+        });
+        let dm = DataMessage {
+            body: Some(new_body.to_owned()),
+            group_v2,
+            timestamp: Some(now),
+            ..Default::default()
+        };
+        let content = Content {
+            content: Some(signalservice::content::Content::EditMessage(
+                signalservice::EditMessage {
+                    target_sent_timestamp: Some(target_ts),
+                    data_message: Some(dm),
+                },
+            )),
+            ..Default::default()
+        };
+        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
+            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, false, true).await;
+        }
+        // Apply locally immediately
+        if let Ok(db) = self.db.lock()
+            && let Some(mut msg) = db.get_message_raw(message_id)
+        {
+            if let Some(obj) = msg.as_object_mut() {
+                let prev = obj.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+                let hist = obj.entry("editHistory").or_insert_with(|| json!([]));
+                if let Some(arr) = hist.as_array_mut() {
+                    arr.push(json!({ "body": prev, "timestamp": now }));
+                }
+                obj.insert("body".into(), Value::String(new_body.to_owned()));
+            }
+            if let Ok(updated) = db.save_message(&msg, false) {
+                (self.on_event)(CoreEvent::MessageUpdated(updated));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_message(&self, message_id: &str, for_everyone: bool) -> Result<(), CoreError> {
+        if !for_everyone {
+            let cid = self
+                .db
+                .lock()
+                .map_err(|_| core_err("db poisoned".into()))?
+                .delete_message_local(message_id)?;
+            if let Some(conversation_id) = cid {
+                (self.on_event)(CoreEvent::MessageRemoved {
+                    id: message_id.to_owned(),
+                    conversation_id,
+                });
+            }
+            return Ok(());
+        }
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked".into()))?;
+        let (cid, convo_raw, target_ts) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let m = db
+                .get_message_raw(message_id)
+                .ok_or_else(|| core_err("Message not found".into()))?;
+            let cid = m
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| core_err("missing conversationId".into()))?
+                .to_owned();
+            let c = db
+                .get_conversation_raw(&cid)
+                .ok_or_else(|| core_err("Conversation not found".into()))?;
+            let ts = m
+                .get("sent_at")
+                .or_else(|| m.get("timestamp"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (cid, c, ts)
+        };
+        let now = now_ms();
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+        let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
+            master_key: convo_raw
+                .get("masterKey")
+                .and_then(Value::as_str)
+                .and_then(|s| B64.decode(s).ok()),
+            revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
+            group_change: None,
+        });
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(DataMessage {
+                group_v2,
+                delete: Some(signalservice::data_message::Delete {
+                    target_sent_timestamp: Some(target_ts),
+                }),
+                timestamp: Some(now),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
+            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, false, true).await;
+        }
+        if let Ok(db) = self.db.lock()
+            && let Some(mut msg) = db.get_message_raw(message_id)
+            && let Some(obj) = msg.as_object_mut()
+        {
+            obj.insert("deletedForEveryone".into(), json!(true));
+            obj.insert("body".into(), Value::String(String::new()));
+            obj.insert("attachments".into(), json!([]));
+            if let Ok(updated) = db.save_message(&msg, false) {
+                (self.on_event)(CoreEvent::MessageUpdated(updated));
+                if let Ok(c) = db.get_conversation(&cid, false) {
+                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn send_reaction(&self, message_id: &str, emoji: &str, remove: bool) -> Result<(), CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked".into()))?;
+        let (cid, convo_raw, target_ts, target_author) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let m = db
+                .get_message_raw(message_id)
+                .ok_or_else(|| core_err("Message not found".into()))?;
+            let cid = m
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| core_err("missing cid".into()))?
+                .to_owned();
+            let c = db
+                .get_conversation_raw(&cid)
+                .ok_or_else(|| core_err("Conversation not found".into()))?;
+            let ts = m.get("sent_at").or_else(|| m.get("timestamp")).and_then(Value::as_u64).unwrap_or(0);
+            let author = if m.get("type").and_then(Value::as_str) == Some("outgoing") {
+                creds.aci.clone()
+            } else {
+                m.get("sourceServiceId").and_then(Value::as_str).unwrap_or(&creds.aci).to_owned()
+            };
+            (cid, c, ts, author)
+        };
+
+        let now = now_ms();
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+        let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
+            master_key: convo_raw
+                .get("masterKey")
+                .and_then(Value::as_str)
+                .and_then(|s| B64.decode(s).ok()),
+            revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
+            group_change: None,
+        });
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(DataMessage {
+                group_v2,
+                reaction: Some(signalservice::data_message::Reaction {
+                    emoji: Some(emoji.to_owned()),
+                    remove: Some(remove),
+                    target_author_aci: Some(target_author),
+                    target_sent_timestamp: Some(target_ts),
+                    ..Default::default()
+                }),
+                timestamp: Some(now),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
+            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, false, false).await;
+        }
+        // Apply locally immediately
+        if let Ok(db) = self.db.lock()
+            && let Some(mut msg) = db.get_message_raw(message_id)
+        {
+            if let Some(obj) = msg.as_object_mut() {
+                let arr = obj.entry("reactions").or_insert_with(|| json!([]));
+                if let Some(list) = arr.as_array_mut() {
+                    list.retain(|r| r.get("fromId").and_then(Value::as_str) != Some(creds.aci.as_str()));
+                    if !remove {
+                        list.push(json!({
+                            "emoji": emoji,
+                            "fromId": creds.aci,
+                            "timestamp": now,
+                        }));
+                    }
+                }
+            }
+            if let Ok(updated) = db.save_message(&msg, false) {
+                (self.on_event)(CoreEvent::MessageUpdated(updated));
+                if let Ok(c) = db.get_conversation(&cid, false) {
+                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn send_read_receipts(&self, newly_read: Vec<(String, u64)>) {
+        if newly_read.is_empty() {
+            return;
+        }
+        let Some(creds) = self.creds.read().await.clone() else {
+            return;
+        };
+        let now = now_ms();
+        // Send SyncMessage.Read to our own linked devices (e.g. phone).
+        let read_entries: Vec<signalservice::sync_message::Read> = newly_read
+            .iter()
+            .map(|(sid, ts)| signalservice::sync_message::Read {
+                sender_aci: Some(sid.clone()),
+                timestamp: Some(*ts),
+                ..Default::default()
+            })
+            .collect();
+        let sync = Content {
+            content: Some(signalservice::content::Content::SyncMessage(
+                signalservice::SyncMessage {
+                    read: read_entries,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = self.send_sync_content(&creds, &sync, now).await;
+
+        // Group timestamps by sender and send ReceiptMessage(READ).
+        let mut by_sender: HashMap<String, Vec<u64>> = HashMap::new();
+        for (sid, ts) in newly_read {
+            by_sender.entry(sid).or_default().push(ts);
+        }
+        for (sid, timestamps) in by_sender {
+            let receipt = Content {
+                content: Some(signalservice::content::Content::ReceiptMessage(
+                    signalservice::ReceiptMessage {
+                        r#type: Some(1), // READ
+                        timestamp: timestamps,
+                    },
+                )),
+                ..Default::default()
+            };
+            let _ = self.send_content_to_service_id(&creds, &sid, &receipt, now, false, false).await;
+        }
+    }
+
+    pub async fn send_typing(&self, conversation_id: &str, started: bool) {
+        let Some(creds) = self.creds.read().await.clone() else {
+            return;
+        };
+        let convo_raw = {
+            let Ok(db) = self.db.lock() else { return };
+            match db.get_conversation_raw(conversation_id) {
+                Some(c) => c,
+                None => return,
+            }
+        };
+        let now = now_ms();
+        let group_id = convo_raw
+            .get("groupId")
+            .and_then(Value::as_str)
+            .and_then(|s| B64.decode(s).ok());
+        let content = Content {
+            content: Some(signalservice::content::Content::TypingMessage(
+                signalservice::TypingMessage {
+                    timestamp: Some(now),
+                    action: Some(if started { 0 } else { 1 }),
+                    group_id,
+                },
+            )),
+            ..Default::default()
+        };
+        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
+            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, true, false).await;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Low-level Per-Device Encryption + MismatchedDevice PreKey Recovery
+    // -------------------------------------------------------------------------
+
+    async fn send_content_to_service_id(
+        &self,
+        creds: &AccountCredentials,
+        target_sid_str: &str,
+        content: &Content,
+        timestamp: u64,
+        online_only: bool,
+        urgent: bool,
+    ) -> Result<(), CoreError> {
+        let conn = self
+            .auth_conn
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Signal WebSocket is not connected".into()))?;
+        let target_sid = ServiceId::parse_from_service_id_string(target_sid_str)
+            .ok_or_else(|| core_err(format!("invalid target ServiceId: {target_sid_str}")))?;
+
+        let padded = pad_message(&content.encode_to_vec());
+
+        // Up to 3 attempts to reconcile MismatchedDeviceError (missing/stale/extra devices).
+        for _attempt in 0..3 {
+            let mut device_ids = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                db.device_ids_for_service_id(&creds.aci, target_sid_str)
+            };
+            if target_sid_str.eq_ignore_ascii_case(&creds.aci) {
+                device_ids.retain(|&d| d != creds.device_id);
+            }
+            if device_ids.is_empty() {
+                self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await?;
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                device_ids = db.device_ids_for_service_id(&creds.aci, target_sid_str);
+                if target_sid_str.eq_ignore_ascii_case(&creds.aci) {
+                    device_ids.retain(|&d| d != creds.device_id);
+                }
+            }
+            if device_ids.is_empty() {
+                return Ok(());
+            }
+
+            let messages = self.encrypt_for_devices(creds, target_sid_str, &device_ids, &padded, timestamp)?;
+            if messages.is_empty() {
+                return Ok(());
+            }
+
+            let ts = Timestamp::from_epoch_millis(timestamp);
+            let res = conn
+                .as_typed(|c| {
+                    Box::pin(async move {
+                        c.send_message(target_sid, ts, &messages, online_only, urgent).await
+                    })
+                })
+                .await;
+
+            match res {
+                Ok(()) => return Ok(()),
+                Err(RequestError::Other(UnsealedSendFailure::MismatchedDevices(mm))) => {
+                    self.reconcile_mismatched_devices(&conn, creds, target_sid, mm).await?;
+                }
+                Err(err) => return Err(core_err(format!("send_message error: {err:?}"))),
+            }
+        }
+
+        Err(core_err("exceeded device reconciliation retries".into()))
+    }
+
+    async fn send_sync_content(
+        &self,
+        creds: &AccountCredentials,
+        content: &Content,
+        timestamp: u64,
+    ) -> Result<(), CoreError> {
+        let Some(conn) = self.auth_conn.read().await.clone() else {
+            return Ok(());
+        };
+        let Some(self_sid) = ServiceId::parse_from_service_id_string(&creds.aci) else {
+            return Ok(());
+        };
+        let padded = pad_message(&content.encode_to_vec());
+
+        for _attempt in 0..3 {
+            let mut device_ids = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                db.device_ids_for_service_id(&creds.aci, &creds.aci)
+            };
+            device_ids.retain(|&d| d != creds.device_id);
+            if device_ids.is_empty() {
+                let _ = self.fetch_and_process_prekeys(&conn, creds, self_sid, "*").await;
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                device_ids = db.device_ids_for_service_id(&creds.aci, &creds.aci);
+                device_ids.retain(|&d| d != creds.device_id);
+            }
+            if device_ids.is_empty() {
+                return Ok(());
+            }
+            let messages = self.encrypt_for_devices(creds, &creds.aci, &device_ids, &padded, timestamp)?;
+            if messages.is_empty() {
+                return Ok(());
+            }
+            let ts = Timestamp::from_epoch_millis(timestamp);
+            let res = conn
+                .as_typed(|c| Box::pin(async move { c.send_sync_message(ts, &messages, false).await }))
+                .await;
+            match res {
+                Ok(()) => return Ok(()),
+                Err(RequestError::Other(mm)) => {
+                    self.reconcile_mismatched_devices(&conn, creds, self_sid, mm).await?;
+                }
+                Err(err) => return Err(core_err(format!("send_sync_message: {err:?}"))),
+            }
+        }
+        Ok(())
+    }
+
+    fn encrypt_for_devices(
+        &self,
+        creds: &AccountCredentials,
+        target_sid: &str,
+        device_ids: &[u32],
+        padded: &[u8],
+        _timestamp: u64,
+    ) -> Result<Vec<SingleOutboundUnsealedMessage<CiphertextMessage>>, CoreError> {
+        let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
+        let mut out = Vec::with_capacity(device_ids.len());
+        let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
+        let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
+        let now = SystemTime::now();
+        let mut rng = rand::rng();
+
+        for &dev_u32 in device_ids {
+            let Ok(dev) = DeviceId::try_from(dev_u32 as u8) else {
+                continue;
+            };
+            let addr = ProtocolAddress::new(target_sid.to_lowercase(), dev);
+            let mut sess_s = store.clone();
+            let mut id_s = store.clone();
+            let reg_id = match poll_ready_now(libsignal_protocol::SessionStore::load_session(&sess_s, &addr)) {
+                Ok(Some(rec)) => rec.remote_registration_id().unwrap_or(0),
+                _ => continue,
+            };
+            match poll_ready_now(message_encrypt(
+                padded,
+                &addr,
+                &local_addr,
+                &mut sess_s,
+                &mut id_s,
+                now,
+                &mut rng,
+            )) {
+                Ok(ct) => out.push(SingleOutboundUnsealedMessage {
+                    device_id: dev,
+                    registration_id: reg_id,
+                    contents: ct,
+                }),
+                Err(e) => {
+                    log::warn!("message_encrypt failed for {target_sid}.{dev_u32}: {e}");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn reconcile_mismatched_devices(
+        &self,
+        conn: &AuthenticatedChatConnection,
+        creds: &AccountCredentials,
+        target_sid: ServiceId,
+        mm: MismatchedDeviceError,
+    ) -> Result<(), CoreError> {
+        let sid_str = target_sid.service_id_string();
+        {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
+                let _ = db.delete_session(&creds.aci, &sid_str, u32::from(*dev));
+            }
+        }
+        for dev in mm.missing_devices.iter().chain(mm.stale_devices.iter()) {
+            let dev_str = u32::from(*dev).to_string();
+            let _ = self.fetch_and_process_prekeys(conn, creds, target_sid, &dev_str).await;
+        }
+        Ok(())
+    }
+
+    async fn fetch_and_process_prekeys(
+        &self,
+        conn: &AuthenticatedChatConnection,
+        creds: &AccountCredentials,
+        target_sid: ServiceId,
+        device_spec: &str,
+    ) -> Result<(), CoreError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PreKeyResp {
+            identity_key: String,
+            devices: Vec<DevEntry>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DevEntry {
+            device_id: u32,
+            registration_id: u32,
+            signed_pre_key: SignedPk,
+            #[serde(default)]
+            pre_key: Option<EcPk>,
+            #[serde(default)]
+            pq_pre_key: Option<PqPk>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SignedPk {
+            key_id: u32,
+            public_key: String,
+            signature: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct EcPk {
+            key_id: u32,
+            public_key: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PqPk {
+            key_id: u32,
+            public_key: String,
+            signature: String,
+        }
+
+        let path = format!("/v2/keys/{}/{device_spec}", target_sid.service_id_string());
+        let req = chat::Request {
+            method: Method::GET,
+            path: path.parse().map_err(|e| core_err(format!("invalid keys path: {e}")))?,
+            headers: http::HeaderMap::new(),
+            body: None,
+        };
+        let resp = conn
+            .send(req, Duration::from_secs(15))
+            .await
+            .map_err(|e| core_err(format!("GET {path}: {e:?}")))?;
+        if !resp.status.is_success() {
+            return Err(core_err(format!("GET {path} returned HTTP {}", resp.status)));
+        }
+        let body = resp.body.unwrap_or_default();
+        let parsed: PreKeyResp =
+            serde_json::from_slice(&body).map_err(|e| core_err(format!("parse prekeys JSON: {e}")))?;
+
+        let id_bytes = B64
+            .decode(parsed.identity_key.trim())
+            .map_err(|e| core_err(format!("decode identity_key: {e}")))?;
+        let identity_key = IdentityKey::try_from(id_bytes.as_slice())
+            .map_err(|e| core_err(format!("invalid identity_key: {e}")))?;
+
+        let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
+        let sid_str = target_sid.service_id_string();
+        let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
+        let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
+        let mut rng = rand::rng();
+
+        for dev in parsed.devices {
+            if sid_str.eq_ignore_ascii_case(&creds.aci) && dev.device_id == creds.device_id {
+                continue;
+            }
+            let Ok(device_id) = DeviceId::try_from(dev.device_id as u8) else {
+                continue;
+            };
+            let spk_pub_b = B64.decode(dev.signed_pre_key.public_key.trim()).ok();
+            let spk_sig = B64.decode(dev.signed_pre_key.signature.trim()).ok();
+            let (Some(spk_pub_b), Some(spk_sig)) = (spk_pub_b, spk_sig) else {
+                continue;
+            };
+            let Ok(spk_pub) = PublicKey::deserialize(&spk_pub_b) else {
+                continue;
+            };
+            let pre_key = dev.pre_key.and_then(|pk| {
+                let b = B64.decode(pk.public_key.trim()).ok()?;
+                let pubk = PublicKey::deserialize(&b).ok()?;
+                Some((PreKeyId::from(pk.key_id), pubk))
+            });
+            let Some(pq) = dev.pq_pre_key else {
+                continue;
+            };
+            let Ok(pq_pub_b) = B64.decode(pq.public_key.trim()) else { continue };
+            let Ok(pq_sig) = B64.decode(pq.signature.trim()) else { continue };
+            let Ok(pq_pub) = kem::PublicKey::deserialize(&pq_pub_b) else { continue };
+
+            let Ok(bundle) = PreKeyBundle::new(
+                dev.registration_id,
+                device_id,
+                pre_key,
+                SignedPreKeyId::from(dev.signed_pre_key.key_id),
+                spk_pub,
+                spk_sig,
+                libsignal_protocol::KyberPreKeyId::from(pq.key_id),
+                pq_pub,
+                pq_sig,
+                identity_key,
+            ) else {
+                continue;
+            };
+
+            let addr = ProtocolAddress::new(sid_str.to_lowercase(), device_id);
+            let mut sess_s = store.clone();
+            let mut id_s = store.clone();
+            let _ = poll_ready_now(process_prekey_bundle(
+                &addr,
+                &local_addr,
+                &mut sess_s,
+                &mut id_s,
+                &bundle,
+                SystemTime::now(),
+                &mut rng,
+            ));
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Signal CDN2/CDN3 Attachment Download & Upload
+    // =========================================================================
+
+    pub async fn download_attachment(&self, rec: &AttachmentRecord) -> Result<Vec<u8>, CoreError> {
+        let cdn_key = rec
+            .cdn_key
+            .as_deref()
+            .ok_or_else(|| core_err("Attachment missing CDN key".into()))?;
+        let key_b64 = rec
+            .key_b64
+            .as_deref()
+            .ok_or_else(|| core_err("Attachment missing encryption key".into()))?;
+        let keys = B64
+            .decode(key_b64.trim())
+            .map_err(|e| core_err(format!("decode attachment key: {e}")))?;
+        let digest = rec.digest_b64.as_deref().and_then(|d| B64.decode(d.trim()).ok());
+
+        let base_url = match rec.cdn_number.unwrap_or(2) {
+            0 => "https://cdn.signal.org",
+            3 => "https://cdn3.signal.org",
+            _ => "https://cdn2.signal.org",
+        };
+        let url = format!("{base_url}/attachments/{cdn_key}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| core_err(format!("CDN download failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(core_err(format!("CDN download HTTP {}", resp.status())));
+        }
+        let ct = resp
+            .bytes()
+            .await
+            .map_err(|e| core_err(format!("read CDN body: {e}")))?;
+        let expected_size = (rec.size > 0).then_some(rec.size as usize);
+        let plain = decrypt_attachment_v2(&ct, &keys, digest.as_deref(), expected_size)
+            .map_err(|e| core_err(format!("decrypt CDN attachment: {e}")))?;
+
+        // Persist encrypted copy locally in attachments.noindex/ so future opens are instant.
+        if let Ok(db) = self.db.lock() {
+            let att_root = db.profile_dir().join("attachments.noindex");
+            if let Ok((rel, local_key, pt_hash)) = write_local_attachment(&att_root, &plain) {
+                let _ = db.update_attachment_local(
+                    &rec.message_id,
+                    rec.index,
+                    &rel,
+                    &local_key,
+                    &pt_hash,
+                    plain.len() as u64,
+                );
+            }
+        }
+        Ok(plain)
+    }
+
+    async fn upload_attachment_to_cdn(&self, ciphertext: &[u8]) -> Result<(u32, String), CoreError> {
+        let conn = self
+            .auth_conn
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not connected to Signal".into()))?;
+        let upload_size = ciphertext.len() as u64;
+        let form = conn
+            .as_typed(|c| Box::pin(async move { c.get_upload_form(upload_size).await }))
+            .await
+            .map_err(|e| core_err(format!("get_upload_form: {e:?}")))?;
+
+        let base_url = match form.cdn {
+            0 => "https://cdn.signal.org",
+            3 => "https://cdn3.signal.org",
+            _ => "https://cdn2.signal.org",
+        };
+        let url = format!("{base_url}/attachments/");
+        let mut req = self.http.put(&url).body(ciphertext.to_vec());
+        for (k, v) in &form.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| core_err(format!("CDN upload failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(core_err(format!("CDN upload HTTP {}", resp.status())));
+        }
+        Ok((form.cdn, form.key))
+    }
+
+    // =========================================================================
+    // QR Device Linking (ProvisioningChatConnection)
+    // =========================================================================
+
+    pub fn start_qr_linking(self: &Arc<Self>, rt: &tokio::runtime::Handle) -> WireLinkingState {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        if let Ok(mut g) = self.link_cancel_tx.lock() {
+            if let Some(prev) = g.replace(cancel_tx) {
+                let _ = prev.send(true);
+            }
+        }
+        let this = Arc::clone(self);
+        let init_state = WireLinkingState {
+            step: "Connecting to Signal…".into(),
+            qr_code_uri: None,
+            error: None,
+        };
+        (this.on_event)(CoreEvent::LinkingState(init_state.clone()));
+
+        rt.spawn(async move {
+            let conn = match ProvisioningChatConnection::connect(&this.cm).await {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                        step: "Error".into(),
+                        qr_code_uri: None,
+                        error: Some(format!("Provisioning connect failed: {e:?}")),
+                    }));
+                    return;
+                }
+            };
+
+            let keypair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+            let pub_b64 = B64.encode(keypair.public_key.serialize());
+
+            enum ProvEv {
+                Address(String, ServerMessageAck),
+                Envelope(Bytes, ServerMessageAck),
+                Stopped(Option<String>),
+            }
+            struct PL(mpsc::UnboundedSender<ProvEv>);
+            impl ProvisioningListener for PL {
+                fn received_address(&mut self, address: String, send_ack: ServerMessageAck) {
+                    let _ = self.0.send(ProvEv::Address(address, send_ack));
+                }
+                fn received_envelope(&mut self, envelope: Bytes, send_ack: ServerMessageAck) {
+                    let _ = self.0.send(ProvEv::Envelope(envelope, send_ack));
+                }
+                fn connection_interrupted(&mut self, cause: Option<BridgedError<SendError>>) {
+                    let _ = self.0.send(ProvEv::Stopped(cause.map(|e| format!("{e:?}"))));
+                }
+            }
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tokio::task::block_in_place(|| {
+                conn.init_listener(Box::new(PL(tx)));
+            });
+
+            loop {
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        let _ = conn.disconnect().await;
+                        break;
+                    }
+                    ev = rx.recv() => match ev {
+                        Some(ProvEv::Address(uuid_addr, ack)) => {
+                            if let Some(send_ack) = ack.take() {
+                                let _ = send_ack(http::StatusCode::OK);
+                            }
+                            let uri = format!(
+                                "sgnl://linkdevice?uuid={}&pub_key={}",
+                                url_encode_simple(&uuid_addr),
+                                url_encode_simple(&pub_b64),
+                            );
+                            (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                                step: "Scan QR code in Signal on your phone".into(),
+                                qr_code_uri: Some(uri),
+                                error: None,
+                            }));
+                        }
+                        Some(ProvEv::Envelope(_env_bytes, ack)) => {
+                            if let Some(send_ack) = ack.take() {
+                                let _ = send_ack(http::StatusCode::OK);
+                            }
+                            (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                                step: "Completing device link…".into(),
+                                qr_code_uri: None,
+                                error: Some("QR envelope received — primary device finish-link not yet completed in standalone mode; link via Signal Desktop once or complete provisioning.".into()),
+                            }));
+                            let _ = conn.disconnect().await;
+                            break;
+                        }
+                        Some(ProvEv::Stopped(err)) => {
+                            if let Some(e) = err {
+                                (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                                    step: "Disconnected".into(),
+                                    qr_code_uri: None,
+                                    error: Some(e),
+                                }));
+                            }
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
+
+        init_state
+    }
+
+    pub fn cancel_qr_linking(&self) {
+        if let Ok(mut g) = self.link_cancel_tx.lock()
+            && let Some(tx) = g.take()
+        {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Poll a `libsignal-protocol` async future synchronously.
+///
+/// `libsignal-protocol` marks its store traits `#[async_trait(?Send)]`, making
+/// its futures `!Send`. Because our [`SignalDbStore`] performs synchronous
+/// SQLite/in-memory operations, every future resolves on the first poll.
+fn poll_ready_now<F: std::future::Future>(fut: F) -> F::Output {
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut fut = std::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => panic!("SignalDbStore future unexpectedly yielded Pending"),
+    }
+}
+
+fn extract_service_id(str_opt: Option<&str>, bin_opt: Option<&[u8]>) -> Option<String> {
+    if let Some(s) = str_opt
+        && !s.is_empty()
+    {
+        return Some(s.to_lowercase());
+    }
+    if let Some(b) = bin_opt {
+        if let Some(sid) = ServiceId::parse_from_service_id_binary(b) {
+            return Some(sid.service_id_string().to_lowercase());
+        }
+        if b.len() == 16
+            && let Ok(u) = uuid::Uuid::from_slice(b)
+        {
+            return Some(u.to_string());
+        }
+    }
+    None
+}
+
+fn derive_group_v2_id_b64(master_key: &[u8]) -> Result<String, String> {
+    let mk_arr: [u8; 32] = master_key
+        .try_into()
+        .map_err(|_| format!("invalid group master key len {}", master_key.len()))?;
+    let mk = zkgroup::groups::GroupMasterKey::new(mk_arr);
+    let params = zkgroup::groups::GroupSecretParams::derive_from_master_key(mk);
+    let gid = params.get_public_params().get_group_identifier();
+    Ok(B64.encode(gid))
+}
+
+fn extract_recipients(convo_raw: &Value, our_aci: &str) -> Vec<String> {
+    if convo_raw.get("type").and_then(Value::as_str) == Some("group") {
+        let mut out = Vec::new();
+        if let Some(members) = convo_raw.get("membersV2").and_then(Value::as_array) {
+            for m in members {
+                if let Some(aci) = m
+                    .get("aci")
+                    .or_else(|| m.get("serviceId"))
+                    .and_then(Value::as_str)
+                    && !aci.eq_ignore_ascii_case(our_aci)
+                {
+                    out.push(aci.to_lowercase());
+                }
+            }
+        }
+        out
+    } else {
+        convo_raw
+            .get("serviceId")
+            .or_else(|| convo_raw.get("aci"))
+            .and_then(Value::as_str)
+            .map(|s| vec![s.to_lowercase()])
+            .unwrap_or_default()
+    }
+}
+
+fn mime_for_path(p: &str) -> &'static str {
+    let lower = p.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".txt") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

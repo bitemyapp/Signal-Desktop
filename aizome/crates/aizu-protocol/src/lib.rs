@@ -1,10 +1,23 @@
-//! Typed wire models and process supervisor for the headless Signal-Desktop core.
-
-pub mod client;
+//! Typed Signal UI models, events, and error types shared between `aizu-core` and `aizu-app`.
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-pub use client::{CoreConfig, CoreError, CoreHandle, CoreLaunchPaths};
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("I/O error in Signal core: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("database key rejected ({code}): {message}")]
+    BadDatabaseKey { code: String, message: String },
+    #[error("Signal core error ({code}): {message}")]
+    Rpc { code: String, message: String },
+    #[error("Signal core timed out waiting for {0}")]
+    Timeout(&'static str),
+    #[error("Signal core is not initialized")]
+    Disconnected,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
