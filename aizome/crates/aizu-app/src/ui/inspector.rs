@@ -216,6 +216,65 @@ fn view_info_tab(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
         );
     }
 
+    // Group management actions (Rename / Leave)
+    if convo.kind == ConversationKind::Group {
+        let mut grp_rows: Vec<Element<Msg>> = Vec::new();
+        if let Some(draft) = &state.group_rename_draft {
+            grp_rows.push(
+                row![
+                    text_field(draft)
+                        .placeholder("Group name…")
+                        .on_change(Msg::GroupRenameChanged)
+                        .on_submit(Msg::CommitGroupRename(convo.id.clone()))
+                        .on_escape(Msg::CancelGroupRename)
+                        .width(Fill),
+                    icon_button(Icon::Check)
+                        .compact()
+                        .tooltip("Save name")
+                        .on_press(Msg::CommitGroupRename(convo.id.clone())),
+                    icon_button(Icon::X)
+                        .compact()
+                        .plain()
+                        .tooltip("Cancel")
+                        .on_press(Msg::CancelGroupRename),
+                ]
+                .spacing(4.0)
+                .width(Fill)
+                .into(),
+            );
+        } else {
+            grp_rows.push(
+                button("Rename Group")
+                    .icon(Icon::Pencil)
+                    .compact()
+                    .on_press(Msg::StartGroupRename)
+                    .width(Fill)
+                    .into(),
+            );
+        }
+        grp_rows.push(
+            button("Leave Group")
+                .icon(Icon::LogOut)
+                .destructive()
+                .compact()
+                .on_press(Msg::LeaveGroup(convo.id.clone()))
+                .width(Fill)
+                .into(),
+        );
+        items.push(
+            column![
+                caption("Group Actions"),
+                container(column(grp_rows).spacing(6.0))
+                    .padding(10.0)
+                    .fill(Tone::Chrome)
+                    .border(Edge::Line)
+                    .width(Fill),
+            ]
+            .spacing(6.0)
+            .into(),
+        );
+    }
+
     scroll(column(items).spacing(12.0).padding(10.0)).width(Fill).height(Fill).into()
 }
 

@@ -9,8 +9,10 @@
 //! - Native V4L2 camera capture + `libvpx` VP8 real-time encode/decode + RFC 7741 RTP + PLI/FIR (`video.rs`)
 
 pub mod audio;
+pub mod devices;
 pub mod group;
 pub mod ice;
+pub mod screencast;
 pub mod srtp;
 pub mod video;
 
@@ -20,7 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aizu_protocol::{CallPhase, CoreError, CoreEvent, NotificationEvent, WireCallState, WireVideoFrame};
+use aizu_protocol::{
+    CallPhase, CoreError, CoreEvent, MediaDeviceKind, MediaDevicesSnapshot, NotificationEvent,
+    WireCallState, WireVideoFrame,
+};
 use prost::Message as _;
 use rand::RngCore;
 use serde::Deserialize;
@@ -28,6 +33,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::call::audio::{OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder, PipeWireCallAudio};
+use crate::call::devices::{SelectedMediaDevices, enumerate_media_devices};
+use crate::call::screencast::ScreenCastCapture;
 use crate::call::ice::{
     CandidateKind, ParsedCandidate, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE,
     TURN_ALLOCATE_ERROR, TURN_ALLOCATE_RESPONSE, TURN_CREATE_PERMISSION_ERROR,
@@ -90,6 +97,8 @@ enum CallCmd {
     },
     SetMuted(bool),
     SetVideoEnabled(bool),
+    SetScreenSharing(bool),
+    SwitchDevices(SelectedMediaDevices),
     LocalHangup {
         hangup_type: i32,
         send_signaling: bool,
@@ -130,6 +139,7 @@ pub struct CallManager {
     latest_remote_videos: Mutex<std::collections::HashMap<u32, WireVideoFrame>>,
     local_video_notified: AtomicBool,
     remote_video_notified: Mutex<HashSet<u32>>,
+    selected_devices: Mutex<SelectedMediaDevices>,
     on_event: EventCallback,
 }
 
@@ -142,8 +152,50 @@ impl CallManager {
             latest_remote_videos: Mutex::new(std::collections::HashMap::new()),
             local_video_notified: AtomicBool::new(false),
             remote_video_notified: Mutex::new(HashSet::new()),
+            selected_devices: Mutex::new(SelectedMediaDevices::default()),
             on_event,
         })
+    }
+
+    pub fn selected_devices(&self) -> SelectedMediaDevices {
+        self.selected_devices
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn list_media_devices(&self) -> MediaDevicesSnapshot {
+        let sel = self.selected_devices();
+        enumerate_media_devices(&sel)
+    }
+
+    pub fn select_media_device(
+        &self,
+        kind: MediaDeviceKind,
+        device_id: Option<String>,
+    ) -> MediaDevicesSnapshot {
+        let clean = device_id.filter(|s| !s.trim().is_empty());
+        let sel = {
+            let mut g = self.selected_devices.lock().unwrap_or_else(|e| e.into_inner());
+            match kind {
+                MediaDeviceKind::AudioInput => g.audio_input = clean,
+                MediaDeviceKind::AudioOutput => g.audio_output = clean,
+                MediaDeviceKind::VideoInput => g.video_input = clean,
+            }
+            g.clone()
+        };
+        if let Ok(g) = self.active.lock() {
+            match g.as_ref() {
+                Some(ActiveCallSlot::Running { cmd_tx, .. }) => {
+                    let _ = cmd_tx.send(CallCmd::SwitchDevices(sel.clone()));
+                }
+                Some(ActiveCallSlot::GroupRunning { cmd_tx, .. }) => {
+                    let _ = cmd_tx.send(group::GroupCallCmd::SwitchDevices(sel.clone()));
+                }
+                _ => {}
+            }
+        }
+        enumerate_media_devices(&sel)
     }
 
     pub fn current_state(&self) -> Option<WireCallState> {
@@ -285,6 +337,7 @@ impl CallManager {
             local_video_enabled: with_video,
             remote_video_enabled: false,
             camera_available: true,
+            screen_sharing: false,
             connected_at_ms: None,
             local_level: 0,
             remote_level: 0,
@@ -400,6 +453,7 @@ impl CallManager {
             local_video_enabled: with_video,
             remote_video_enabled: false,
             camera_available: true,
+            screen_sharing: false,
             connected_at_ms: None,
             local_level: 0,
             remote_level: 0,
@@ -561,6 +615,7 @@ impl CallManager {
                 local_video_enabled: false,
                 remote_video_enabled: is_video_call,
                 camera_available: true,
+                screen_sharing: false,
                 connected_at_ms: None,
                 local_level: 0,
                 remote_level: 0,
@@ -791,6 +846,21 @@ impl CallManager {
         Ok(())
     }
 
+    pub fn set_screen_sharing(&self, enabled: bool) -> Result<(), CoreError> {
+        if let Ok(g) = self.active.lock() {
+            match g.as_ref() {
+                Some(ActiveCallSlot::Running { cmd_tx, .. }) => {
+                    let _ = cmd_tx.send(CallCmd::SetScreenSharing(enabled));
+                }
+                Some(ActiveCallSlot::GroupRunning { cmd_tx, .. }) => {
+                    let _ = cmd_tx.send(group::GroupCallCmd::SetScreenSharing(enabled));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Terminate any active call and return `true` if a running call was signaled to hang up.
     pub fn stop_all(&self) -> bool {
         let mut had_running = false;
@@ -889,7 +959,10 @@ struct VideoSessionState {
     local_video_enabled: bool,
     remote_video_enabled: bool,
     camera_available: bool,
+    screen_sharing: bool,
+    preferred_camera: Option<String>,
     camera: Option<CameraCapture>,
+    screencast: Option<ScreenCastCapture>,
     vp8_enc: Option<Vp8Encoder>,
     vp8_dec: Option<Vp8Decoder>,
     depack: Vp8Depacketizer,
@@ -906,13 +979,16 @@ struct VideoSessionState {
 }
 
 impl VideoSessionState {
-    fn new(is_caller: bool, is_video_call: bool) -> Self {
+    fn new(is_caller: bool, is_video_call: bool, preferred_camera: Option<String>) -> Self {
         let mut st = Self {
             is_video_call,
             local_video_enabled: false,
             remote_video_enabled: !is_caller && is_video_call,
             camera_available: true,
+            screen_sharing: false,
+            preferred_camera,
             camera: None,
+            screencast: None,
             vp8_enc: None,
             vp8_dec: Vp8Decoder::new().ok(),
             depack: Vp8Depacketizer::new(),
@@ -934,9 +1010,15 @@ impl VideoSessionState {
     }
 
     fn enable_local_camera(&mut self) {
+        self.stop_screen_share();
         self.is_video_call = true;
         if self.camera.is_none() {
-            match CameraCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS) {
+            match CameraCapture::start_device(
+                self.preferred_camera.as_deref(),
+                DEFAULT_VIDEO_WIDTH,
+                DEFAULT_VIDEO_HEIGHT,
+                DEFAULT_VIDEO_FPS,
+            ) {
                 Some(cam) => {
                     self.camera_available = true;
                     if self.vp8_enc.is_none() {
@@ -965,9 +1047,53 @@ impl VideoSessionState {
     }
 
     fn disable_local_camera(&mut self) {
+        self.stop_screen_share();
         self.local_video_enabled = false;
         if let Some(mut cam) = self.camera.take() {
             cam.stop();
+        }
+    }
+
+    async fn start_screen_share(&mut self) -> Result<(), String> {
+        self.stop_screen_share();
+        if let Some(mut cam) = self.camera.take() {
+            cam.stop();
+        }
+        let sc = ScreenCastCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS).await?;
+        self.is_video_call = true;
+        if self.vp8_enc.is_none() {
+            self.vp8_enc = Vp8Encoder::new(
+                sc.width,
+                sc.height,
+                DEFAULT_VIDEO_FPS,
+                DEFAULT_VIDEO_BITRATE_KBPS,
+            )
+            .ok();
+        }
+        self.screencast = Some(sc);
+        self.screen_sharing = true;
+        self.local_video_enabled = true;
+        self.force_keyframe = true;
+        Ok(())
+    }
+
+    fn stop_screen_share(&mut self) {
+        if let Some(mut sc) = self.screencast.take() {
+            sc.stop();
+        }
+        if self.screen_sharing {
+            self.screen_sharing = false;
+            if self.camera.is_none() {
+                self.local_video_enabled = false;
+            }
+        }
+    }
+
+    fn take_latest_local_frame(&self) -> Option<crate::call::video::CapturedFrame> {
+        if let Some(sc) = self.screencast.as_ref() {
+            sc.take_latest()
+        } else {
+            self.camera.as_ref().and_then(CameraCapture::take_latest)
         }
     }
 
@@ -1187,10 +1313,15 @@ async fn run_call_session(mut args: CallSessionArgs) {
     let mut muted = false;
     let mut remote_muted = false;
 
+    let mut selected_devices = args.mgr.selected_devices();
     let mut audio_io: Option<PipeWireCallAudio> = None;
     let mut opus_enc = OpusVoiceEncoder::new().ok();
     let mut opus_dec = OpusVoiceDecoder::new().ok();
-    let mut video = VideoSessionState::new(args.is_caller, args.is_video_call);
+    let mut video = VideoSessionState::new(
+        args.is_caller,
+        args.is_video_call,
+        selected_devices.video_input.clone(),
+    );
 
     let our_audio_ssrc = if args.is_caller { CALLER_AUDIO_SSRC } else { CALLEE_AUDIO_SSRC };
     let mut audio_seq: u16 = 1;
@@ -1226,6 +1357,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
             local_video_enabled: video.local_video_enabled,
             remote_video_enabled: video.remote_video_enabled,
             camera_available: video.camera_available,
+            screen_sharing: video.screen_sharing,
             connected_at_ms,
             local_level,
             remote_level,
@@ -1440,7 +1572,11 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         }
                         if audio_io.is_none() {
                             connected_at_ms.get_or_insert_with(now_ms);
-                            let io = PipeWireCallAudio::start(&args.peer_name);
+                            let io = PipeWireCallAudio::start_with_devices(
+                                &args.peer_name,
+                                selected_devices.audio_input.as_deref(),
+                                selected_devices.audio_output.as_deref(),
+                            );
                             io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                             audio_io = Some(io);
                         }
@@ -1558,6 +1694,63 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             None
                         };
                         emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, detail);
+                    }
+                    Some(CallCmd::SetScreenSharing(enabled)) => {
+                        let detail = if enabled {
+                            match video.start_screen_share().await {
+                                Ok(()) => Some("Sharing screen".into()),
+                                Err(e) => Some(e),
+                            }
+                        } else {
+                            video.stop_screen_share();
+                            None
+                        };
+                        for p in peers.values_mut().filter(|p| p.ice_connected) {
+                            send_rtp_data(
+                                &sock4,
+                                sock6.as_ref(),
+                                p.selected_peer,
+                                turn_state.as_ref(),
+                                turn_tcp.as_ref(),
+                                p.srtp.as_mut(),
+                                &mut rtp_data_seq,
+                                RtpDataMessage {
+                                    sender_status: Some(RtpSenderStatus {
+                                        id: Some(args.call_id),
+                                        video_enabled: Some(video.local_video_enabled),
+                                        sharing_screen: Some(video.screen_sharing),
+                                        audio_enabled: Some(!muted),
+                                    }),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        }
+                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, detail);
+                    }
+                    Some(CallCmd::SwitchDevices(devs)) => {
+                        let audio_changed = devs.audio_input != selected_devices.audio_input
+                            || devs.audio_output != selected_devices.audio_output;
+                        let cam_changed = devs.video_input != selected_devices.video_input;
+                        selected_devices = devs;
+                        video.preferred_camera = selected_devices.video_input.clone();
+                        if audio_changed && audio_io.is_some() {
+                            if let Some(mut old) = audio_io.take() {
+                                old.stop();
+                            }
+                            let io = PipeWireCallAudio::start_with_devices(
+                                &args.peer_name,
+                                selected_devices.audio_input.as_deref(),
+                                selected_devices.audio_output.as_deref(),
+                            );
+                            io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
+                            audio_io = Some(io);
+                        }
+                        if cam_changed && video.camera.is_some() && !video.screen_sharing {
+                            video.disable_local_camera();
+                            video.enable_local_camera();
+                        }
+                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
                     }
                     Some(CallCmd::LocalHangup { hangup_type, send_signaling }) => {
                         for p in peers.values_mut().filter(|p| p.ice_connected) {
@@ -1678,7 +1871,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                 }
 
                 if video.local_video_enabled
-                    && let Some(captured) = video.camera.as_ref().and_then(CameraCapture::take_latest)
+                    && let Some(captured) = video.take_latest_local_frame()
                 {
                     args.mgr.emit_video_frame(WireVideoFrame {
                         call_id: args.call_id,
@@ -2157,7 +2350,11 @@ async fn run_call_session(mut args: CallSessionArgs) {
             connected_at_ms.get_or_insert_with(now_ms);
             video.force_keyframe = true;
             if audio_io.is_none() {
-                let io = PipeWireCallAudio::start(&args.peer_name);
+                let io = PipeWireCallAudio::start_with_devices(
+                    &args.peer_name,
+                    selected_devices.audio_input.as_deref(),
+                    selected_devices.audio_output.as_deref(),
+                );
                 io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                 audio_io = Some(io);
             }

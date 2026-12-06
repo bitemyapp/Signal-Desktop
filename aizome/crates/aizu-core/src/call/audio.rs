@@ -282,15 +282,27 @@ impl PipeWireCallAudio {
     /// Start PipeWire capture + playback streams on a dedicated thread.
     /// If PipeWire is unavailable (e.g. headless test), returns a silent fallback session cleanly.
     pub fn start(peer_label: &str) -> Self {
+        Self::start_with_devices(peer_label, None, None)
+    }
+
+    pub fn start_with_devices(
+        peer_label: &str,
+        input_device: Option<&str>,
+        output_device: Option<&str>,
+    ) -> Self {
         let buffers = AudioBuffers::new();
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let bufs = Arc::clone(&buffers);
         let label = peer_label.to_owned();
+        let in_dev = input_device.map(ToOwned::to_owned);
+        let out_dev = output_device.map(ToOwned::to_owned);
 
         let thread = std::thread::Builder::new()
             .name("aizu-call-pw".into())
             .spawn(move || {
-                if let Err(err) = run_pipewire_duplex(quit_rx, bufs, &label) {
+                if let Err(err) =
+                    run_pipewire_duplex(quit_rx, bufs, &label, in_dev.as_deref(), out_dev.as_deref())
+                {
                     log::warn!("PipeWire voice audio unavailable ({err}); running in silent fallback");
                 }
             })
@@ -344,6 +356,8 @@ fn run_pipewire_duplex(
     quit_rx: pw::channel::Receiver<()>,
     buffers: Arc<AudioBuffers>,
     peer_label: &str,
+    input_device: Option<&str>,
+    output_device: Option<&str>,
 ) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
@@ -360,7 +374,7 @@ fn run_pipewire_duplex(
     let pod_bytes = build_mono_48k_f32_pod()?;
 
     // 1. Playback stream (remote voice -> speakers/headphones)
-    let play_props = pw::properties::properties! {
+    let mut play_props = pw::properties::properties! {
         "media.type" => "Audio",
         "media.category" => "Playback",
         "media.role" => "Communication",
@@ -370,6 +384,9 @@ fn run_pipewire_duplex(
         "node.name" => "aizu-call-playback",
         "node.latency" => "960/48000",
     };
+    if let Some(out_dev) = output_device.filter(|s| !s.is_empty()) {
+        play_props.insert("target.object", out_dev);
+    }
     let play_stream = pw::stream::StreamRc::new(core.clone(), "aizu-call-playback", play_props)
         .map_err(|e| e.to_string())?;
     let play_bufs = Arc::clone(&buffers);
@@ -432,7 +449,7 @@ fn run_pipewire_duplex(
         .map_err(|e| e.to_string())?;
 
     // 2. Capture stream (microphone -> Opus encoder)
-    let cap_props = pw::properties::properties! {
+    let mut cap_props = pw::properties::properties! {
         "media.type" => "Audio",
         "media.category" => "Capture",
         "media.role" => "Communication",
@@ -442,6 +459,9 @@ fn run_pipewire_duplex(
         "node.name" => "aizu-call-capture",
         "node.latency" => "960/48000",
     };
+    if let Some(in_dev) = input_device.filter(|s| !s.is_empty()) {
+        cap_props.insert("target.object", in_dev);
+    }
     let cap_stream = pw::stream::StreamRc::new(core, "aizu-call-capture", cap_props)
         .map_err(|e| e.to_string())?;
     let cap_bufs = Arc::clone(&buffers);

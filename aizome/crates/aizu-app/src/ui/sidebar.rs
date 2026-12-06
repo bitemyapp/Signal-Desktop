@@ -68,6 +68,7 @@ pub fn view_sidebar(state: &AizuState) -> Element<Msg> {
             ]
             .spacing(1.0),
             spacer(),
+            icon_button(Icon::SquarePen).toolbar().tooltip("New chat or group (❖N)").on_press(Msg::OpenNewChat),
             icon_button(Icon::Search).toolbar().tooltip("Search all messages (⇧❖F)").on_press(Msg::OpenGlobalSearch),
             icon_button(Icon::Keyboard).toolbar().tooltip("Quick switcher (❖K)").on_press(Msg::OpenQuickSwitcher),
             icon_button(Icon::Settings)

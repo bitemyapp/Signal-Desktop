@@ -931,10 +931,15 @@ pub struct CameraCapture {
 }
 
 impl CameraCapture {
-    /// Try to open the first streaming V4L2 capture device (`/dev/video0`..`/dev/video7`).
-    /// Returns `None` cleanly if no camera is attached or accessible.
     pub fn start(target_w: u32, target_h: u32, fps: u32) -> Option<Self> {
-        let (fd, dev_path, src_w, src_h, bytesperline, pixfmt) = open_first_v4l2_camera(target_w, target_h)?;
+        Self::start_device(None, target_w, target_h, fps)
+    }
+
+    /// Try to open `preferred_path` (if provided) or the first streaming V4L2 capture device (`/dev/video0`..`/dev/video7`).
+    /// Returns `None` cleanly if no camera is attached or accessible.
+    pub fn start_device(preferred_path: Option<&str>, target_w: u32, target_h: u32, fps: u32) -> Option<Self> {
+        let (fd, dev_path, src_w, src_h, bytesperline, pixfmt) =
+            open_v4l2_camera(preferred_path, target_w, target_h)?;
         log::info!(
             "opened V4L2 camera {dev_path} ({src_w}x{src_h}, bpl={bytesperline}, fourcc=0x{pixfmt:08x}) -> {target_w}x{target_h}@{fps}"
         );
@@ -990,12 +995,67 @@ impl Drop for CameraCapture {
     }
 }
 
-fn open_first_v4l2_camera(target_w: u32, target_h: u32) -> Option<(c_int, String, u32, u32, u32, u32)> {
+/// Enumerate streaming V4L2 video capture cameras (`/dev/video0`..`/dev/video15`).
+pub fn enumerate_v4l2_cameras() -> Vec<aizu_protocol::MediaDeviceInfo> {
+    let vidioc_querycap = ior::<V4l2Capability>(b'V', 0);
+    let mut out = Vec::new();
+    for idx in 0..16 {
+        let path = format!("/dev/video{idx}");
+        let Ok(cpath) = CString::new(path.as_str()) else { continue };
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue;
+        }
+        let mut cap: V4l2Capability = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::ioctl(fd, vidioc_querycap as _, &mut cap) } >= 0;
+        unsafe { libc::close(fd) };
+        if !ok {
+            continue;
+        }
+        let eff_caps = if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
+            cap.device_caps
+        } else {
+            cap.capabilities
+        };
+        if (eff_caps & V4L2_CAP_VIDEO_CAPTURE) == 0 || (eff_caps & V4L2_CAP_STREAMING) == 0 {
+            continue;
+        }
+        let nul = cap.card.iter().position(|&b| b == 0).unwrap_or(cap.card.len());
+        let card = String::from_utf8_lossy(&cap.card[..nul]).trim().to_owned();
+        let name = if card.is_empty() {
+            format!("Camera ({path})")
+        } else {
+            format!("{card} ({path})")
+        };
+        out.push(aizu_protocol::MediaDeviceInfo {
+            id: path,
+            name,
+            kind: aizu_protocol::MediaDeviceKind::VideoInput,
+        });
+    }
+    out
+}
+
+fn open_v4l2_camera(
+    preferred_path: Option<&str>,
+    target_w: u32,
+    target_h: u32,
+) -> Option<(c_int, String, u32, u32, u32, u32)> {
     let vidioc_querycap = ior::<V4l2Capability>(b'V', 0);
     let vidioc_s_fmt = iowr::<V4l2Format>(b'V', 5);
 
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_path.filter(|s| !s.is_empty()) {
+        candidates.push(pref.to_owned());
+    }
     for idx in 0..8 {
-        let path = format!("/dev/video{idx}");
+        let p = format!("/dev/video{idx}");
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+
+    for path in candidates {
         let Ok(cpath) = CString::new(path.as_str()) else { continue };
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if fd < 0 {

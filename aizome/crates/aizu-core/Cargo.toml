@@ -16,6 +16,7 @@ libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.
 libsignal-net-chat = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 libsignal-bridge-types = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 libsignal-provisioning = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
+usernames = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.0" }
 
 rusqlite = { version = "0.32", features = ["sqlcipher", "functions", "modern_sqlite"] }
@@ -38,6 +39,7 @@ hmac = "0.12"
 sha1.workspace = true
 sha2.workspace = true
 pipewire = { version = "0.10.1", features = ["v1_2_0"] }
+zbus.workspace = true
 base64 = "0.22"
 hex.workspace = true
 uuid = { version = "1", features = ["v4"] }

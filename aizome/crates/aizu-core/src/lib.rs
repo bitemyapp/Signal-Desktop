@@ -8,7 +8,9 @@ pub mod fts;
 pub mod net;
 pub mod proto;
 pub mod provisioning;
+pub mod rich_text;
 pub mod store;
+pub mod voice_note;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,9 +19,9 @@ use std::time::Instant;
 
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
-    CoreError, CoreEvent, CoreMetrics, InitResult, MediaGalleryItem, ResolvedMedia,
-    WireCallState, WireConversation, WireLinkingState, WireMessage, WireSafetyNumber,
-    WireSearchResult,
+    CoreError, CoreEvent, CoreMetrics, InitResult, MediaDeviceKind, MediaDevicesSnapshot,
+    MediaGalleryItem, ResolvedMedia, VoicePlaybackState, VoiceRecordingState, WireCallState,
+    WireConversation, WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
 };
 use libsignal_core::ServiceId;
 use serde_json::Value;
@@ -29,12 +31,14 @@ use crate::crypto::{read_local_attachment, safe_join_inside};
 use crate::db::{SignalDb, core_err};
 use crate::net::{EventCallback, SignalNet};
 use crate::store::SignalDbStore;
+use crate::voice_note::VoiceNoteManager;
 
 const AIZU_SIGNAL_VERSION: &str = "8.37.0-rust";
 
 struct ActiveSession {
     db: Arc<Mutex<SignalDb>>,
     net: Arc<SignalNet>,
+    voice_notes: Arc<VoiceNoteManager>,
     temp_media: TempDir,
 }
 
@@ -117,10 +121,12 @@ impl NativeCore {
         };
 
         let socket_status = net.current_socket_status();
+        let voice_notes = Arc::new(VoiceNoteManager::new(Arc::clone(&self.on_event)));
         let mut guard = self.session.lock().map_err(|_| core_err("session lock poisoned".into()))?;
         *guard = Some(ActiveSession {
             db: db_arc,
             net,
+            voice_notes,
             temp_media,
         });
 
@@ -173,6 +179,17 @@ impl NativeCore {
         quote_message_id: Option<&str>,
         attachment_paths: &[PathBuf],
     ) -> Result<Option<WireMessage>, CoreError> {
+        self.send_message_with_mentions(conversation_id, body, quote_message_id, attachment_paths, &[])
+    }
+
+    pub fn send_message_with_mentions(
+        &self,
+        conversation_id: &str,
+        body: &str,
+        quote_message_id: Option<&str>,
+        attachment_paths: &[PathBuf],
+        mentions: &[(String, String)],
+    ) -> Result<Option<WireMessage>, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
         let body = body.to_owned();
@@ -181,8 +198,149 @@ impl NativeCore {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let mentions = mentions.to_vec();
+        self.rt.block_on(async move {
+            net.send_text_message(&cid, &body, quote.as_deref(), &atts, &mentions, false, None)
+                .await
+        })
+    }
+
+    pub fn set_expire_timer(
+        &self,
+        conversation_id: &str,
+        expire_seconds: u32,
+    ) -> Result<WireConversation, CoreError> {
+        let net = self.net()?;
+        let cid = conversation_id.to_owned();
         self.rt
-            .block_on(async move { net.send_text_message(&cid, &body, quote.as_deref(), &atts).await })
+            .block_on(async move { net.set_expire_timer(&cid, expire_seconds).await })
+    }
+
+    pub fn start_dm_conversation(&self, query: &str) -> Result<WireConversation, CoreError> {
+        let net = self.net()?;
+        let q = query.to_owned();
+        self.rt
+            .block_on(async move { net.start_dm_conversation(&q).await })
+    }
+
+    pub fn create_group_conversation(
+        &self,
+        title: &str,
+        member_conversation_ids: &[String],
+    ) -> Result<WireConversation, CoreError> {
+        let net = self.net()?;
+        let t = title.to_owned();
+        let members = member_conversation_ids.to_vec();
+        self.rt
+            .block_on(async move { net.create_group_conversation(&t, &members).await })
+    }
+
+    pub fn update_group_name(
+        &self,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<WireConversation, CoreError> {
+        let net = self.net()?;
+        let cid = conversation_id.to_owned();
+        let t = title.to_owned();
+        self.rt
+            .block_on(async move { net.update_group_name(&cid, &t).await })
+    }
+
+    pub fn leave_group(&self, conversation_id: &str) -> Result<WireConversation, CoreError> {
+        let net = self.net()?;
+        let cid = conversation_id.to_owned();
+        self.rt.block_on(async move { net.leave_group(&cid).await })
+    }
+
+    pub fn respond_message_request(
+        &self,
+        conversation_id: &str,
+        action: &str,
+    ) -> Result<WireConversation, CoreError> {
+        let net = self.net()?;
+        let cid = conversation_id.to_owned();
+        let act = action.to_owned();
+        self.rt
+            .block_on(async move { net.respond_message_request(&cid, &act).await })
+    }
+
+    pub fn forward_message(
+        &self,
+        source_message_id: &str,
+        target_conversation_id: &str,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let net = self.net()?;
+        let src = source_message_id.to_owned();
+        let dst = target_conversation_id.to_owned();
+        self.rt
+            .block_on(async move { net.forward_message(&src, &dst).await })
+    }
+
+    pub fn start_voice_recording(&self) -> Result<VoiceRecordingState, CoreError> {
+        let (vn, input_dev) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (Arc::clone(&sess.voice_notes), sess.net.calls().selected_devices().audio_input)
+        };
+        vn.start_recording(input_dev.as_deref())
+    }
+
+    pub fn finish_voice_recording_and_send(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let (vn, net, temp_dir) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (
+                Arc::clone(&sess.voice_notes),
+                Arc::clone(&sess.net),
+                sess.temp_media.path().to_path_buf(),
+            )
+        };
+        let (ogg_path, duration_ms) = vn.finish_recording(&temp_dir)?;
+        let cid = conversation_id.to_owned();
+        let att_str = ogg_path.to_string_lossy().into_owned();
+        let res = self.rt.block_on(async move {
+            net.send_text_message(&cid, "", None, &[att_str], &[], true, Some(duration_ms))
+                .await
+        });
+        let _ = fs::remove_file(&ogg_path);
+        res
+    }
+
+    pub fn cancel_voice_recording(&self) {
+        if let Ok(g) = self.session.lock()
+            && let Some(sess) = g.as_ref()
+        {
+            sess.voice_notes.cancel_recording();
+        }
+    }
+
+    pub fn toggle_voice_playback(
+        &self,
+        message_id: &str,
+        attachment_index: usize,
+    ) -> Result<VoicePlaybackState, CoreError> {
+        let resolved = self.resolve_attachment(message_id, attachment_index, false)?;
+        let path_str = resolved
+            .path
+            .ok_or_else(|| core_err("Voice note attachment not available locally".into()))?;
+        let (vn, out_dev) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (Arc::clone(&sess.voice_notes), sess.net.calls().selected_devices().audio_output)
+        };
+        vn.toggle_playback(message_id, attachment_index, Path::new(&path_str), out_dev.as_deref())
+    }
+
+    pub fn stop_voice_playback(&self) {
+        if let Ok(g) = self.session.lock()
+            && let Some(sess) = g.as_ref()
+        {
+            sess.voice_notes.stop_playback();
+        }
     }
 
     pub fn edit_message(&self, conversation_id: &str, message_id: &str, body: &str) -> Result<(), CoreError> {
@@ -519,6 +677,22 @@ impl NativeCore {
         self.net()?.calls().set_video_enabled(enabled)
     }
 
+    pub fn set_call_screen_sharing(&self, enabled: bool) -> Result<(), CoreError> {
+        self.net()?.calls().set_screen_sharing(enabled)
+    }
+
+    pub fn list_media_devices(&self) -> Result<MediaDevicesSnapshot, CoreError> {
+        Ok(self.net()?.calls().list_media_devices())
+    }
+
+    pub fn select_media_device(
+        &self,
+        kind: MediaDeviceKind,
+        device_id: Option<String>,
+    ) -> Result<MediaDevicesSnapshot, CoreError> {
+        Ok(self.net()?.calls().select_media_device(kind, device_id))
+    }
+
     pub fn take_call_video_frame(
         &self,
         is_local: bool,
@@ -556,6 +730,8 @@ impl NativeCore {
     pub fn shutdown(&self) {
         let sess = self.session.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = sess {
+            sess.voice_notes.cancel_recording();
+            sess.voice_notes.stop_playback();
             self.rt.block_on(async {
                 sess.net.stop().await;
             });

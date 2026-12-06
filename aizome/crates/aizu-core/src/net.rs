@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use aizu_protocol::{
-    CoreError, CoreEvent, NotificationEvent, SocketInfo, SocketStatusSnapshot, WireLinkingState,
-    WireMessage,
+    CoreError, CoreEvent, NotificationEvent, SocketInfo, SocketStatusSnapshot, WireConversation,
+    WireLinkingState, WireMessage,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -19,7 +19,7 @@ use bytes::Bytes;
 use http::Method;
 use libsignal_bridge_types::net::chat::{
     AuthenticatedChatConnection, BridgeChatConnection, ChatListener, ProvisioningChatConnection,
-    ProvisioningListener, ServerMessageAck,
+    ProvisioningListener, ServerMessageAck, UnauthenticatedChatConnection,
 };
 use libsignal_bridge_types::net::{BuildVariant, ConnectionManager, Environment};
 use libsignal_bridge_types::support::BridgedError;
@@ -29,6 +29,7 @@ use libsignal_net_chat::api::messages::{
     AuthenticatedChatApi as _, MismatchedDeviceError, SingleOutboundUnsealedMessage,
     UnsealedSendFailure,
 };
+use libsignal_net_chat::api::usernames::UnauthenticatedChatApi as _;
 use libsignal_net_chat::api::RequestError;
 use libsignal_protocol::{
     CiphertextMessage, CiphertextMessageType, IdentityKey, PlaintextContent, PreKeyBundle,
@@ -46,6 +47,9 @@ use crate::crypto::{
     decrypt_attachment_v2, encrypt_attachment_v2, pad_message, unpad_message, write_local_attachment,
 };
 use crate::db::{AccountCredentials, AttachmentRecord, SignalDb, core_err, now_ms};
+use crate::rich_text::{
+    encode_outbound_rich_text, parse_contacts_sync_stream, proto_body_ranges_to_json,
+};
 use crate::proto::signalservice::{self, AttachmentPointer, Content, DataMessage, Envelope};
 use crate::store::SignalDbStore;
 
@@ -109,6 +113,7 @@ pub struct SignalNet {
     shutdown_tx: watch::Sender<bool>,
     creds_notify: tokio::sync::Notify,
     link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+    dem_rate_limit: Mutex<HashMap<(String, u32), Instant>>,
 }
 
 impl SignalNet {
@@ -151,6 +156,7 @@ impl SignalNet {
             shutdown_tx,
             creds_notify: tokio::sync::Notify::new(),
             link_cancel_tx: Mutex::new(None),
+            dem_rate_limit: Mutex::new(HashMap::new()),
         })
     }
 
@@ -481,8 +487,56 @@ impl SignalNet {
         (self.on_event)(CoreEvent::SocketStatus(snap));
     }
 
-    /// Spawn the persistent authenticated WebSocket receive loop with automatic reconnect.
+    /// Spawn the persistent authenticated WebSocket receive loop with automatic reconnect,
+    /// plus the background disappearing-messages expiry sweeper and periodic prekey replenishment.
     pub fn start_receive_loop(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        // Background disappearing-messages sweeper (every 5 seconds).
+        {
+            let this = Arc::clone(self);
+            let mut sweep_shutdown = self.shutdown_tx.subscribe();
+            rt.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = sweep_shutdown.changed() => break,
+                        _ = tick.tick() => {
+                            let purged = this
+                                .db
+                                .lock()
+                                .ok()
+                                .and_then(|db| db.purge_expired_messages(now_ms()).ok())
+                                .unwrap_or_default();
+                            if !purged.is_empty() {
+                                let mut touched = std::collections::HashSet::new();
+                                for (mid, cid) in purged {
+                                    touched.insert(cid.clone());
+                                    (this.on_event)(CoreEvent::MessageRemoved {
+                                        id: mid,
+                                        conversation_id: cid,
+                                    });
+                                }
+                                let updated_convos: Vec<WireConversation> = this
+                                    .db
+                                    .lock()
+                                    .ok()
+                                    .map(|db| {
+                                        touched
+                                            .iter()
+                                            .filter_map(|cid| db.get_conversation(cid, false).ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !updated_convos.is_empty() {
+                                    (this.on_event)(CoreEvent::ConversationsUpdated(updated_convos));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         let this = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         rt.spawn(async move {
@@ -548,6 +602,21 @@ impl SignalNet {
                 backoff = Duration::from_secs(1);
                 this.set_socket_status(1, true); // Open
 
+                // Check server prekey counts shortly after connecting and replenish if low.
+                {
+                    let conn_c = Arc::clone(&conn);
+                    let db_c = Arc::clone(&this.db);
+                    let creds_c = creds.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::provisioning::replenish_prekeys_if_low(&conn_c, &db_c, &creds_c).await {
+                            log::debug!("prekey count/replenish check skipped: {e}");
+                        }
+                    });
+                }
+
+                let mut prekey_tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                prekey_tick.reset();
+
                 loop {
                     tokio::select! {
                         _ = shutdown_rx.changed() => {
@@ -555,6 +624,16 @@ impl SignalNet {
                             *this.auth_conn.write().await = None;
                             this.set_socket_status(3, connected_once);
                             return;
+                        }
+                        _ = prekey_tick.tick() => {
+                            let conn_c = Arc::clone(&conn);
+                            let db_c = Arc::clone(&this.db);
+                            let creds_c = creds.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = crate::provisioning::replenish_prekeys_if_low(&conn_c, &db_c, &creds_c).await {
+                                    log::debug!("periodic prekey replenish failed: {e}");
+                                }
+                            });
                         }
                         item = rx.recv() => {
                             match item {
@@ -669,6 +748,7 @@ impl SignalNet {
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
         let local_addr = ProtocolAddress::new(local_sid, local_dev);
 
+        let mut failed_ratchet_key: Option<Vec<u8>> = None;
         let plaintext_res: Result<Vec<u8>, String> = match env_type {
             // Envelope.Type.UNIDENTIFIED_SENDER = 6 (supports Whisper, PreKey, SenderKey/Group v2, Plaintext)
             6 => {
@@ -716,7 +796,8 @@ impl SignalNet {
                                             SignalMessage::try_from(contents)
                                                 .map_err(|e| format!("SignalMessage parse: {e}"))
                                                 .and_then(|msg| {
-                                                    poll_ready_now(message_decrypt_signal(
+                                                    let rk = msg.sender_ratchet_key().serialize().into_vec();
+                                                    let res = poll_ready_now(message_decrypt_signal(
                                                         &msg,
                                                         &remote_addr,
                                                         &local_addr,
@@ -724,7 +805,11 @@ impl SignalNet {
                                                         &mut id_s,
                                                         &mut rng,
                                                     ))
-                                                    .map_err(|e| format!("message_decrypt_signal: {e}"))
+                                                    .map_err(|e| format!("message_decrypt_signal: {e}"));
+                                                    if res.is_err() {
+                                                        failed_ratchet_key = Some(rk);
+                                                    }
+                                                    res
                                                 })
                                         }
                                         Ok(CiphertextMessageType::PreKey) => {
@@ -774,15 +859,22 @@ impl SignalNet {
                     let mut id_s = store.clone();
                     let mut rng = rand::rng();
                     match SignalMessage::try_from(ciphertext) {
-                        Ok(msg) => poll_ready_now(message_decrypt_signal(
-                            &msg,
-                            &addr,
-                            &local_addr,
-                            &mut sess_s,
-                            &mut id_s,
-                            &mut rng,
-                        ))
-                        .map_err(|e| format!("message_decrypt_signal: {e}")),
+                        Ok(msg) => {
+                            let rk = msg.sender_ratchet_key().serialize().into_vec();
+                            let res = poll_ready_now(message_decrypt_signal(
+                                &msg,
+                                &addr,
+                                &local_addr,
+                                &mut sess_s,
+                                &mut id_s,
+                                &mut rng,
+                            ))
+                            .map_err(|e| format!("message_decrypt_signal: {e}"));
+                            if res.is_err() {
+                                failed_ratchet_key = Some(rk);
+                            }
+                            res
+                        }
                         Err(e) => Err(format!("SignalMessage parse: {e}")),
                     }
                 } else {
@@ -842,6 +934,47 @@ impl SignalNet {
             Ok(p) => p,
             Err(err) => {
                 log::warn!("decrypt envelope (type={env_type}) failed: {err}");
+                // Send rate-limited DecryptionErrorMessage back to sender so they reset our session.
+                if let (Some(sid), Some(rk)) = (source_sid.as_deref(), failed_ratchet_key)
+                    && source_device > 0
+                {
+                    let allow = self
+                        .dem_rate_limit
+                        .lock()
+                        .ok()
+                        .map(|mut map| {
+                            let key = (sid.to_lowercase(), source_device);
+                            let now = Instant::now();
+                            if map.get(&key).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
+                                false
+                            } else {
+                                map.insert(key, now);
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if allow {
+                        let this = Arc::clone(self);
+                        let creds_c = creds.clone();
+                        let sid_owned = sid.to_owned();
+                        tokio::spawn(async move {
+                            let dem_proto = signalservice::DecryptionErrorMessage {
+                                ratchet_key: Some(rk),
+                                timestamp: Some(env_ts),
+                                device_id: Some(creds_c.device_id),
+                            };
+                            let dem = Content {
+                                content: Some(signalservice::content::Content::DecryptionErrorMessage(
+                                    dem_proto.encode_to_vec(),
+                                )),
+                                ..Default::default()
+                            };
+                            let _ = this
+                                .send_content_to_service_id(&creds_c, &sid_owned, &dem, now_ms(), false, false)
+                                .await;
+                        });
+                    }
+                }
                 return;
             }
         };
@@ -855,8 +988,8 @@ impl SignalNet {
         // Security: Envelope.Type.PLAINTEXT_CONTENT (8) is unencrypted and MUST ONLY carry
         // DecryptionErrorMessage — never dispatch DataMessage, SyncMessage, or CallMessage from it.
         if env_type == 8 {
-            if matches!(content.content, Some(signalservice::content::Content::DecryptionErrorMessage(_))) {
-                log::debug!("received PlaintextContent DecryptionErrorMessage from {:?}", source_sid);
+            if let Some(signalservice::content::Content::DecryptionErrorMessage(dem)) = content.content {
+                self.handle_decryption_error_message(creds, source_sid.as_deref(), dem);
             } else {
                 log::warn!("rejecting non-DecryptionErrorMessage payload inside PLAINTEXT_CONTENT envelope");
             }
@@ -911,6 +1044,9 @@ impl SignalNet {
                 } else {
                     log::warn!("rejecting forged SyncMessage from non-self sender {:?}", source_sid);
                 }
+            }
+            Some(signalservice::content::Content::DecryptionErrorMessage(dem)) => {
+                self.handle_decryption_error_message(creds, source_sid.as_deref(), dem);
             }
             Some(signalservice::content::Content::CallMessage(call_msg)) => {
                 if let Some(sid) = source_sid {
@@ -1045,7 +1181,38 @@ impl SignalNet {
             return;
         }
 
-        // Skip empty control-only messages (e.g. profile key sync without body/attachments/sticker).
+        // Skip empty control-only messages unless it's an EXPIRATION_TIMER_UPDATE flag (bit 1 = 2).
+        let flags = dm.flags.unwrap_or(0);
+        if (flags & 2) != 0 {
+            let new_timer = dm.expire_timer.unwrap_or(0);
+            if let Some(mut convo) = db.get_conversation_raw(&conversation_id)
+                && let Some(obj) = convo.as_object_mut()
+            {
+                obj.insert("expireTimer".into(), json!(new_timer));
+                let _ = db.upsert_conversation_raw(&conversation_id, &convo);
+            }
+            let timer_msg = json!({
+                "id": uuid::Uuid::new_v4().to_string(),
+                "conversationId": conversation_id,
+                "type": "timer-notification",
+                "sent_at": sent_at,
+                "timestamp": sent_at,
+                "received_at": now_ms(),
+                "sourceServiceId": if is_outgoing_sync { creds.aci.clone() } else { source_sid.unwrap_or("").to_lowercase() },
+                "expirationTimerUpdate": {
+                    "expireTimer": new_timer,
+                    "fromSync": is_outgoing_sync,
+                },
+            });
+            if let Ok(saved) = db.save_message(&timer_msg, false) {
+                (self.on_event)(CoreEvent::MessageAdded(saved));
+            }
+            if let Ok(convo) = db.get_conversation(&conversation_id, false) {
+                (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo]));
+            }
+            return;
+        }
+
         let body = dm.body.unwrap_or_default();
         if body.is_empty() && dm.attachments.is_empty() && dm.sticker.is_none() {
             return;
@@ -1105,14 +1272,17 @@ impl SignalNet {
             })
             .collect();
 
+        let body_ranges_json = proto_body_ranges_to_json(&dm.body_ranges);
         let msg_id = uuid::Uuid::new_v4().to_string();
         let received_at = now_ms();
         let mtype = if is_outgoing_sync { "outgoing" } else { "incoming" };
+        let expire_timer = dm.expire_timer.unwrap_or(0);
         let mut msg_obj = json!({
             "id": msg_id,
             "conversationId": conversation_id,
             "type": mtype,
             "body": body,
+            "bodyRanges": body_ranges_json,
             "sent_at": sent_at,
             "timestamp": sent_at,
             "received_at": received_at,
@@ -1120,11 +1290,14 @@ impl SignalNet {
             "serverGuid": server_guid,
             "sourceServiceId": if is_outgoing_sync { creds.aci.clone() } else { source_sid.unwrap_or("").to_lowercase() },
             "sourceDevice": source_device,
-            "expireTimer": dm.expire_timer.unwrap_or(0),
+            "expireTimer": expire_timer,
             "isViewOnce": dm.is_view_once.unwrap_or(false),
             "attachments": wire_atts,
             "preview": preview_val,
         });
+        if is_outgoing_sync && expire_timer > 0 {
+            msg_obj["expirationStartTimestamp"] = json!(sent_at);
+        }
         if let Some(q) = quote_val {
             msg_obj["quote"] = q;
         }
@@ -1202,38 +1375,246 @@ impl SignalNet {
         }
     }
 
-    fn handle_sync_message(
+    fn handle_decryption_error_message(
         &self,
+        creds: &AccountCredentials,
+        source_sid: Option<&str>,
+        dem_bytes: Vec<u8>,
+    ) {
+        let Ok(dem) = signalservice::DecryptionErrorMessage::decode(dem_bytes.as_slice()) else {
+            return;
+        };
+        let Some(sid) = source_sid else { return };
+        let Some(dev_id) = dem.device_id else { return };
+        if let Ok(db) = self.db.lock() {
+            log::info!(
+                "Received DecryptionErrorMessage from {sid}.{dev_id} (ts={:?}); resetting session",
+                dem.timestamp
+            );
+            let _ = db.delete_session(&creds.aci, sid, dev_id);
+        }
+    }
+
+    fn handle_sync_message(
+        self: &Arc<Self>,
         creds: &AccountCredentials,
         sync: signalservice::SyncMessage,
         server_ts: u64,
         server_guid: Option<&str>,
     ) {
-        if let Some(signalservice::sync_message::Content::Sent(sent)) = sync.content {
-            let dest_sid = extract_service_id(
-                sent.destination_service_id.as_deref(),
-                sent.destination_service_id_binary.as_deref(),
-            );
-            let ts = sent.timestamp.unwrap_or(server_ts);
-            if let Some(dm) = sent.message {
-                self.handle_data_message(
-                    creds,
-                    dm,
-                    Some(&creds.aci),
-                    creds.device_id,
-                    ts,
-                    server_ts,
-                    server_guid,
-                    true,
-                    dest_sid.as_deref(),
+        match sync.content {
+            Some(signalservice::sync_message::Content::Sent(sent)) => {
+                let dest_sid = extract_service_id(
+                    sent.destination_service_id.as_deref(),
+                    sent.destination_service_id_binary.as_deref(),
                 );
+                let ts = sent.timestamp.unwrap_or(server_ts);
+                if let Some(dm) = sent.message {
+                    self.handle_data_message(
+                        creds,
+                        dm,
+                        Some(&creds.aci),
+                        creds.device_id,
+                        ts,
+                        server_ts,
+                        server_guid,
+                        true,
+                        dest_sid.as_deref(),
+                    );
+                }
+                if let Some(edit) = sent.edit_message
+                    && let Some(dm) = edit.data_message
+                    && let Some(target_ts) = edit.target_sent_timestamp
+                {
+                    self.handle_edit_message(creds, Some(&creds.aci), dm, target_ts, true, dest_sid.as_deref());
+                }
             }
-            if let Some(edit) = sent.edit_message
-                && let Some(dm) = edit.data_message
-                && let Some(target_ts) = edit.target_sent_timestamp
-            {
-                self.handle_edit_message(creds, Some(&creds.aci), dm, target_ts, true, dest_sid.as_deref());
+            Some(signalservice::sync_message::Content::Contacts(contacts)) => {
+                if let Some(blob) = contacts.blob {
+                    let this = Arc::clone(self);
+                    tokio::spawn(async move {
+                        match this.download_attachment_pointer(&blob).await {
+                            Ok(bytes) => {
+                                let entries = parse_contacts_sync_stream(&bytes);
+                                let mut updated = Vec::new();
+                                if let Ok(db) = this.db.lock() {
+                                    let att_root = db.profile_dir().join("attachments.noindex");
+                                    for entry in entries {
+                                        let aci = extract_service_id(
+                                            entry.details.aci.as_deref(),
+                                            entry.details.aci_binary.as_deref(),
+                                        );
+                                        let (av_rel, av_key) = if let Some(ref av) = entry.avatar_bytes {
+                                            match write_local_attachment(&att_root, av) {
+                                                Ok((rel, lk, _)) => (Some(rel), Some(lk)),
+                                                Err(_) => (None, None),
+                                            }
+                                        } else {
+                                            (None, None)
+                                        };
+                                        if let Ok(Some(cid)) = db.upsert_contact_from_sync(
+                                            aci.as_deref(),
+                                            entry.details.number.as_deref(),
+                                            entry.details.name.as_deref(),
+                                            entry.details.expire_timer,
+                                            entry.details.inbox_position,
+                                            av_rel.as_deref(),
+                                            av_key.as_deref(),
+                                        ) && let Ok(c) = db.get_conversation(&cid, false)
+                                        {
+                                            updated.push(c);
+                                        }
+                                    }
+                                }
+                                if !updated.is_empty() {
+                                    (this.on_event)(CoreEvent::ConversationsUpdated(updated));
+                                }
+                            }
+                            Err(e) => log::warn!("SyncMessage::Contacts blob download failed: {e}"),
+                        }
+                    });
+                }
             }
+            Some(signalservice::sync_message::Content::Blocked(blocked)) => {
+                if let Ok(db) = self.db.lock() {
+                    let mut blocked_cids = std::collections::HashSet::new();
+                    for a in &blocked.acis {
+                        if let Some(cid) = db.find_conversation_id_by_service_id(a) {
+                            blocked_cids.insert(cid);
+                        }
+                    }
+                    for b in &blocked.acis_binary {
+                        if let Some(a) = extract_service_id(None, Some(b))
+                            && let Some(cid) = db.find_conversation_id_by_service_id(&a)
+                        {
+                            blocked_cids.insert(cid);
+                        }
+                    }
+                    for ba in &blocked.blocked_acis {
+                        if let Some(a) = extract_service_id(None, ba.aci_binary.as_deref())
+                            && let Some(cid) = db.find_conversation_id_by_service_id(&a)
+                        {
+                            blocked_cids.insert(cid);
+                        }
+                    }
+                    for num in &blocked.numbers {
+                        if let Some(cid) = db.find_conversation_id_by_e164(num) {
+                            blocked_cids.insert(cid);
+                        }
+                    }
+                    for be in &blocked.blocked_e164s {
+                        if let Some(num) = be.e164.as_deref()
+                            && let Some(cid) = db.find_conversation_id_by_e164(num)
+                        {
+                            blocked_cids.insert(cid);
+                        }
+                    }
+                    for gid in &blocked.group_ids {
+                        let gid_b64 = B64.encode(gid);
+                        if let Some(cid) = db.find_conversation_id_by_group_id(&gid_b64) {
+                            blocked_cids.insert(cid);
+                        }
+                    }
+                    for bg in &blocked.blocked_groups {
+                        if let Some(gid) = bg.group_id.as_deref() {
+                            let gid_b64 = B64.encode(gid);
+                            if let Some(cid) = db.find_conversation_id_by_group_id(&gid_b64) {
+                                blocked_cids.insert(cid);
+                            }
+                        }
+                    }
+                    let mut touched = Vec::new();
+                    if let Ok(all) = db.list_conversations() {
+                        for c in all {
+                            let should_block = blocked_cids.contains(&c.id);
+                            if c.is_blocked != should_block
+                                && let Ok(Some(updated)) = db.set_blocked_status(&c.id, should_block)
+                            {
+                                touched.push(updated);
+                            }
+                        }
+                    }
+                    if !touched.is_empty() {
+                        (self.on_event)(CoreEvent::ConversationsUpdated(touched));
+                    }
+                }
+            }
+            Some(signalservice::sync_message::Content::Configuration(cfg)) => {
+                if let Ok(db) = self.db.lock() {
+                    if let Some(v) = cfg.read_receipts {
+                        let _ = db.set_setting_bool("read-receipt-setting", v);
+                    }
+                    if let Some(v) = cfg.typing_indicators {
+                        let _ = db.set_setting_bool("typing-indicators-setting", v);
+                    }
+                    if let Some(v) = cfg.link_previews {
+                        let _ = db.set_setting_bool("link-previews-setting", v);
+                    }
+                    if let Some(v) = cfg.unidentified_delivery_indicators {
+                        let _ = db.set_setting_bool("unidentified-delivery-indicators", v);
+                    }
+                }
+            }
+            Some(signalservice::sync_message::Content::Verified(ver)) => {
+                if let Some(aci) = extract_service_id(
+                    ver.destination_aci.as_deref(),
+                    ver.destination_aci_binary.as_deref(),
+                ) && let Ok(db) = self.db.lock()
+                    && let Ok(Some(cid)) =
+                        db.set_verified_state(&aci, ver.identity_key.as_deref(), ver.state.unwrap_or(0))
+                    && let Ok(c) = db.get_conversation(&cid, false)
+                {
+                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                }
+            }
+            Some(signalservice::sync_message::Content::MessageRequestResponse(mrr)) => {
+                if let Ok(db) = self.db.lock() {
+                    let cid = extract_service_id(
+                        mrr.thread_aci.as_deref(),
+                        mrr.thread_aci_binary.as_deref(),
+                    )
+                    .and_then(|a| db.find_conversation_id_by_service_id(&a))
+                    .or_else(|| {
+                        mrr.group_id
+                            .as_deref()
+                            .and_then(|g| db.find_conversation_id_by_group_id(&B64.encode(g)))
+                    });
+                    if let Some(cid) = cid {
+                        let action = match mrr.r#type.unwrap_or(0) {
+                            1 => "accept",
+                            2 => "delete",
+                            3 => "block",
+                            4 => "block_and_delete",
+                            5 => "spam",
+                            6 => "block_and_spam",
+                            _ => "",
+                        };
+                        if let Ok(Some(c)) = db.apply_message_request_action(&cid, action) {
+                            (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                        }
+                    }
+                }
+            }
+            Some(signalservice::sync_message::Content::ViewOnceOpen(vo)) => {
+                if let (Some(sender), Some(ts)) = (
+                    extract_service_id(vo.sender_aci.as_deref(), vo.sender_aci_binary.as_deref()),
+                    vo.timestamp,
+                ) && let Ok(db) = self.db.lock()
+                    && let Some(cid) = db.find_conversation_id_by_service_id(&sender)
+                    && let Some(mid) = db.find_message_id_by_sent_at(&cid, ts)
+                    && let Some(mut msg) = db.get_message_raw(&mid)
+                {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.insert("isViewOnce".into(), json!(true));
+                        obj.insert("attachments".into(), json!([]));
+                        obj.insert("body".into(), Value::String(String::new()));
+                    }
+                    if let Ok(updated) = db.update_message_json(&mid, &msg, false) {
+                        (self.on_event)(CoreEvent::MessageUpdated(updated));
+                    }
+                }
+            }
+            _ => {}
         }
 
         // Sync read receipts from our phone/other devices -> clear unread badges here too!
@@ -1295,6 +1676,9 @@ impl SignalNet {
         body: &str,
         quote_message_id: Option<&str>,
         attachment_paths: &[String],
+        mentions: &[(String, String)],
+        is_voice_note: bool,
+        voice_duration_ms: Option<u64>,
     ) -> Result<Option<WireMessage>, CoreError> {
         let creds = self
             .creds
@@ -1326,7 +1710,11 @@ impl SignalNet {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".into());
-            let content_type = mime_for_path(fp).to_owned();
+            let content_type = if is_voice_note {
+                "audio/ogg; codecs=opus".to_owned()
+            } else {
+                mime_for_path(fp).to_owned()
+            };
 
             let enc = encrypt_attachment_v2(&bytes);
             let (cdn_num, cdn_key) = self.upload_attachment_to_cdn(&enc.ciphertext).await?;
@@ -1337,13 +1725,14 @@ impl SignalNet {
                 size: Some(bytes.len() as u32),
                 digest: Some(enc.digest.to_vec()),
                 file_name: Some(file_name.clone()),
+                flags: is_voice_note.then_some(1),
                 cdn_number: Some(cdn_num),
                 attachment_identifier: Some(
                     signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key.clone()),
                 ),
                 ..Default::default()
             });
-            db_atts.push(json!({
+            let mut att_json = json!({
                 "contentType": content_type,
                 "fileName": file_name,
                 "size": bytes.len(),
@@ -1356,7 +1745,12 @@ impl SignalNet {
                 "key": B64.encode(enc.keys),
                 "digest": B64.encode(enc.digest),
                 "pending": false,
-            }));
+                "flags": if is_voice_note { 1 } else { 0 },
+            });
+            if let Some(dur_ms) = voice_duration_ms {
+                att_json["duration"] = json!((dur_ms as f64) / 1000.0);
+            }
+            db_atts.push(att_json);
         }
 
         // Build optional quote
@@ -1408,8 +1802,12 @@ impl SignalNet {
             None
         };
 
+        let (wire_body, proto_body_ranges, db_body_ranges) =
+            encode_outbound_rich_text(body, mentions);
+
         let dm = DataMessage {
-            body: (!body.is_empty()).then(|| body.to_owned()),
+            body: (!wire_body.is_empty()).then(|| wire_body.clone()),
+            body_ranges: proto_body_ranges,
             attachments: proto_atts,
             group_v2,
             expire_timer: (expire_timer > 0).then_some(expire_timer),
@@ -1424,7 +1822,8 @@ impl SignalNet {
             "id": msg_id,
             "conversationId": conversation_id,
             "type": "outgoing",
-            "body": body,
+            "body": wire_body,
+            "bodyRanges": db_body_ranges,
             "sent_at": timestamp,
             "timestamp": timestamp,
             "received_at": timestamp,
@@ -1434,6 +1833,9 @@ impl SignalNet {
             "attachments": db_atts,
             "sent": false,
         });
+        if expire_timer > 0 {
+            msg_obj["expirationStartTimestamp"] = json!(timestamp);
+        }
         if let Some(q) = db_quote {
             msg_obj["quote"] = q;
         }
@@ -1830,7 +2232,15 @@ impl SignalNet {
         };
         let _ = self.send_sync_content(&creds, &sync, now).await;
 
-        // Group timestamps by sender and send ReceiptMessage(READ).
+        // Group timestamps by sender and send ReceiptMessage(READ) if enabled in synced config.
+        let read_receipts_enabled = self
+            .db
+            .lock()
+            .map(|db| db.get_setting_bool("read-receipt-setting", true))
+            .unwrap_or(true);
+        if !read_receipts_enabled {
+            return;
+        }
         let mut by_sender: HashMap<String, Vec<u64>> = HashMap::new();
         for (sid, ts) in newly_read {
             by_sender.entry(sid).or_default().push(ts);
@@ -1853,6 +2263,14 @@ impl SignalNet {
         let Some(creds) = self.creds.read().await.clone() else {
             return;
         };
+        let typing_enabled = self
+            .db
+            .lock()
+            .map(|db| db.get_setting_bool("typing-indicators-setting", true))
+            .unwrap_or(true);
+        if !typing_enabled {
+            return;
+        }
         let convo_raw = {
             let Ok(db) = self.db.lock() else { return };
             match db.get_conversation_raw(conversation_id) {
@@ -1878,6 +2296,400 @@ impl SignalNet {
         for target_sid in extract_recipients(&convo_raw, &creds.aci) {
             let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, true, false).await;
         }
+    }
+
+    /// Update disappearing messages timer (`expire_seconds == 0` disables it) and notify peers + linked devices.
+    pub async fn set_expire_timer(
+        &self,
+        conversation_id: &str,
+        expire_seconds: u32,
+    ) -> Result<WireConversation, CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
+        let convo_raw = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let mut raw = db
+                .get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
+            if let Some(obj) = raw.as_object_mut() {
+                obj.insert("expireTimer".into(), json!(expire_seconds));
+            }
+            db.upsert_conversation_raw(conversation_id, &raw)?;
+            raw
+        };
+
+        let timestamp = now_ms();
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+        let group_v2 = is_group.then(|| {
+            let mk = convo_raw
+                .get("masterKey")
+                .and_then(Value::as_str)
+                .and_then(|s| B64.decode(s).ok());
+            let rev = convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
+            signalservice::GroupContextV2 {
+                master_key: mk,
+                revision: Some(rev),
+                group_change: None,
+            }
+        });
+        let dm = DataMessage {
+            flags: Some(2), // EXPIRATION_TIMER_UPDATE
+            expire_timer: Some(expire_seconds),
+            group_v2,
+            timestamp: Some(timestamp),
+            profile_key: creds.profile_key.clone(),
+            ..Default::default()
+        };
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(dm.clone())),
+            ..Default::default()
+        };
+        let recipients = extract_recipients(&convo_raw, &creds.aci);
+        for target_sid in &recipients {
+            let _ = self
+                .send_content_to_service_id(&creds, target_sid, &content, timestamp, false, false)
+                .await;
+        }
+        let sync_dest = (!is_group).then(|| recipients.first().cloned()).flatten();
+        let sync = Content {
+            content: Some(signalservice::content::Content::SyncMessage(
+                signalservice::SyncMessage {
+                    content: Some(signalservice::sync_message::Content::Sent(
+                        signalservice::sync_message::Sent {
+                            destination_service_id: sync_dest,
+                            timestamp: Some(timestamp),
+                            message: Some(dm),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = self.send_sync_content(&creds, &sync, timestamp).await;
+
+        let updated = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let timer_msg = json!({
+                "id": uuid::Uuid::new_v4().to_string(),
+                "conversationId": conversation_id,
+                "type": "timer-notification",
+                "sent_at": timestamp,
+                "timestamp": timestamp,
+                "received_at": timestamp,
+                "sourceServiceId": creds.aci,
+                "expirationTimerUpdate": {
+                    "expireTimer": expire_seconds,
+                    "fromSync": false,
+                },
+            });
+            if let Ok(saved) = db.save_message(&timer_msg, false) {
+                (self.on_event)(CoreEvent::MessageAdded(saved));
+            }
+            db.get_conversation(conversation_id, true)?
+        };
+        (self.on_event)(CoreEvent::ConversationsUpdated(vec![updated.clone()]));
+        Ok(updated)
+    }
+
+    /// Start or locate a direct conversation by `@username.01`, ACI UUID, or E.164 phone number.
+    pub async fn start_dm_conversation(&self, query: &str) -> Result<WireConversation, CoreError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Err(core_err("Enter a Signal username (name.01), ACI UUID, or phone number".into()));
+        }
+
+        // 1. Check existing conversations first.
+        {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if let Some(cid) = db
+                .find_conversation_id_by_username(q)
+                .or_else(|| db.find_conversation_id_by_service_id(q))
+                .or_else(|| db.find_conversation_id_by_e164(q))
+            {
+                return db.get_conversation(&cid, true);
+            }
+        }
+
+        let trimmed = q.trim_start_matches('@');
+
+        // 2. Direct ACI UUID?
+        if let Ok(uuid) = uuid::Uuid::parse_str(trimmed) {
+            let aci = uuid.hyphenated().to_string();
+            let convo = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                let cid = db.ensure_direct_conversation(&aci, None)?;
+                db.get_conversation(&cid, true)?
+            };
+            (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo.clone()]));
+            return Ok(convo);
+        }
+
+        // 3. Signal username (`nickname.discriminator`, e.g. `alice.01`) -> live hash lookup!
+        if trimmed.contains('.') && !trimmed.starts_with('+') {
+            let parsed_user = usernames::Username::new(trimmed)
+                .map_err(|e| core_err(format!("Invalid Signal username '{trimmed}': {e}")))?;
+            let hash = parsed_user.hash();
+            let unauth = UnauthenticatedChatConnection::connect(
+                &self.cm,
+                LanguageList::parse(&["en"]).expect("valid language list"),
+            )
+            .await
+            .map_err(|e| core_err(format!("Connect for username lookup failed: {e:?}")))?;
+            let aci_opt = unauth
+                .as_typed(|c| Box::pin(async move { c.look_up_username_hash(&hash).await }))
+                .await
+                .map_err(|e| core_err(format!("Username lookup failed: {e:?}")))?;
+            let _ = unauth.disconnect().await;
+            let aci = aci_opt
+                .ok_or_else(|| core_err(format!("No Signal account found for @{trimmed}")))?;
+            let aci_str = aci.service_id_string();
+            let convo = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                let cid = db.ensure_direct_conversation(&aci_str, None)?;
+                if let Some(mut raw) = db.get_conversation_raw(&cid)
+                    && let Some(obj) = raw.as_object_mut()
+                {
+                    obj.insert("username".into(), Value::String(trimmed.to_owned()));
+                    let _ = db.upsert_conversation_raw(&cid, &raw);
+                }
+                db.get_conversation(&cid, true)?
+            };
+            (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo.clone()]));
+            return Ok(convo);
+        }
+
+        // 4. E.164 phone number fallback (local conversation shell if already known or valid E.164).
+        if trimmed.starts_with('+') && trimmed.len() >= 8 && trimmed[1..].chars().all(|c| c.is_ascii_digit()) {
+            return Err(core_err(
+                "Phone number not found in synced contacts. Use their Signal @username.01 or ACI UUID to start a new chat."
+                    .into(),
+            ));
+        }
+
+        Err(core_err(
+            "Enter an existing contact, Signal @username.01 (e.g. alice.01), or ACI UUID".into(),
+        ))
+    }
+
+    /// Create a new Group v2 conversation locally with a random zkgroup master key and selected member conversations.
+    pub async fn create_group_conversation(
+        &self,
+        title: &str,
+        member_conversation_ids: &[String],
+    ) -> Result<WireConversation, CoreError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(core_err("Group name cannot be empty".into()));
+        }
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
+
+        let mut member_acis = vec![creds.aci.to_lowercase()];
+        {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            for mcid in member_conversation_ids {
+                if let Some(raw) = db.get_conversation_raw(mcid)
+                    && let Some(sid) = raw
+                        .get("serviceId")
+                        .or_else(|| raw.get("aci"))
+                        .and_then(Value::as_str)
+                {
+                    let lower = sid.to_lowercase();
+                    if !member_acis.contains(&lower) {
+                        member_acis.push(lower);
+                    }
+                }
+            }
+        }
+        if member_acis.len() < 2 {
+            return Err(core_err("Select at least one member with a Signal ACI".into()));
+        }
+
+        let mut mk_bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut mk_bytes);
+        let group_id_b64 = derive_group_v2_id_b64(&mk_bytes).map_err(core_err)?;
+        let mk_b64 = B64.encode(mk_bytes);
+
+        let convo = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let cid = db.create_group_v2_conversation(&group_id_b64, &mk_b64, title, &member_acis)?;
+            db.get_conversation(&cid, true)?
+        };
+        (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo.clone()]));
+        Ok(convo)
+    }
+
+    pub async fn update_group_name(
+        &self,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<WireConversation, CoreError> {
+        if title.trim().is_empty() {
+            return Err(core_err("Group name cannot be empty".into()));
+        }
+        let updated = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            db.update_group_name(conversation_id, title)?
+        };
+        (self.on_event)(CoreEvent::ConversationsUpdated(vec![updated.clone()]));
+        Ok(updated)
+    }
+
+    pub async fn leave_group(&self, conversation_id: &str) -> Result<WireConversation, CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
+        let updated = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            db.leave_group_conversation(conversation_id, &creds.aci)?
+        };
+        (self.on_event)(CoreEvent::ConversationsUpdated(vec![updated.clone()]));
+        Ok(updated)
+    }
+
+    /// Respond to a message request (`accept`, `delete`, `block`, `block_and_delete`) and sync to linked devices.
+    pub async fn respond_message_request(
+        &self,
+        conversation_id: &str,
+        action: &str,
+    ) -> Result<WireConversation, CoreError> {
+        let creds = self.creds.read().await.clone();
+        let (convo_raw, updated) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let raw = db
+                .get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
+            let upd = db
+                .apply_message_request_action(conversation_id, action)?
+                .ok_or_else(|| core_err("Conversation vanished".into()))?;
+            (raw, upd)
+        };
+        if let Some(creds) = creds {
+            let mrr_type = match action {
+                "accept" => 1,
+                "delete" => 2,
+                "block" => 3,
+                "block_and_delete" => 4,
+                "spam" => 5,
+                "block_and_spam" => 6,
+                _ => 0,
+            };
+            let thread_aci = convo_raw
+                .get("serviceId")
+                .or_else(|| convo_raw.get("aci"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let group_id = convo_raw
+                .get("groupId")
+                .and_then(Value::as_str)
+                .and_then(|s| B64.decode(s).ok());
+            let sync = Content {
+                content: Some(signalservice::content::Content::SyncMessage(
+                    signalservice::SyncMessage {
+                        content: Some(signalservice::sync_message::Content::MessageRequestResponse(
+                            signalservice::sync_message::MessageRequestResponse {
+                                thread_aci,
+                                group_id,
+                                r#type: Some(mrr_type),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let _ = self.send_sync_content(&creds, &sync, now_ms()).await;
+        }
+        (self.on_event)(CoreEvent::ConversationsUpdated(vec![updated.clone()]));
+        Ok(updated)
+    }
+
+    /// Forward an existing message (body + any locally available/decrypted attachments) to `target_conversation_id`.
+    pub async fn forward_message(
+        &self,
+        source_message_id: &str,
+        target_conversation_id: &str,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let (body, att_records) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let msg = db
+                .get_message_raw(source_message_id)
+                .ok_or_else(|| core_err(format!("Message not found: {source_message_id}")))?;
+            let body = msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+            let att_count = msg
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let mut recs = Vec::new();
+            for i in 0..att_count {
+                if let Some(rec) = db.get_attachment_record(source_message_id, i) {
+                    recs.push(rec);
+                }
+            }
+            (body, recs)
+        };
+
+        let mut temp_files = Vec::new();
+        let mut temp_paths = Vec::new();
+        for rec in att_records {
+            let bytes = if let Some(ref rel) = rec.path {
+                let full = self
+                    .db
+                    .lock()
+                    .map_err(|_| core_err("db poisoned".into()))?
+                    .profile_dir()
+                    .join("attachments.noindex")
+                    .join(rel);
+                if full.is_file() {
+                    crate::crypto::read_local_attachment(
+                        &full,
+                        rec.local_key.as_deref(),
+                        rec.version,
+                        (rec.size > 0).then_some(rec.size as usize),
+                    )
+                    .map_err(|e| core_err(format!("read local att: {e}")))?
+                } else {
+                    self.download_attachment(&rec).await?
+                }
+            } else {
+                self.download_attachment(&rec).await?
+            };
+            let ext = rec
+                .file_name
+                .as_deref()
+                .and_then(|n| Path::new(n).extension().and_then(|e| e.to_str()))
+                .unwrap_or("bin");
+            let mut tf = tempfile::Builder::new()
+                .prefix("aizu-fwd-")
+                .suffix(&format!(".{ext}"))
+                .tempfile()
+                .map_err(|e| core_err(format!("temp file: {e}")))?;
+            std::io::Write::write_all(&mut tf, &bytes)
+                .map_err(|e| core_err(format!("write temp file: {e}")))?;
+            temp_paths.push(tf.path().to_string_lossy().into_owned());
+            temp_files.push(tf);
+        }
+
+        let res = self
+            .send_text_message(target_conversation_id, &body, None, &temp_paths, &[], false, None)
+            .await;
+        drop(temp_files);
+        res
     }
 
     // -------------------------------------------------------------------------
@@ -2204,6 +3016,47 @@ impl SignalNet {
     // =========================================================================
     // Signal CDN2/CDN3 Attachment Download & Upload
     // =========================================================================
+
+    /// Download and decrypt an arbitrary Signal `AttachmentPointer` (e.g. `SyncMessage::Contacts` blob).
+    pub async fn download_attachment_pointer(
+        &self,
+        ptr: &AttachmentPointer,
+    ) -> Result<Vec<u8>, CoreError> {
+        let cdn_key = match &ptr.attachment_identifier {
+            Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => k.clone(),
+            Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnId(id)) => id.to_string(),
+            None => return Err(core_err("AttachmentPointer missing CDN identifier".into())),
+        };
+        let keys = ptr
+            .key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| core_err("AttachmentPointer missing encryption key".into()))?;
+        let digest = ptr.digest.as_deref().filter(|d| d.len() == 32);
+        let base_url = match ptr.cdn_number.unwrap_or(2) {
+            0 => "https://cdn.signal.org",
+            3 => "https://cdn3.signal.org",
+            _ => "https://cdn2.signal.org",
+        };
+        let encoded_key = url_encode_simple(&cdn_key);
+        let url = format!("{base_url}/attachments/{encoded_key}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| core_err(format!("CDN pointer download failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(core_err(format!("CDN pointer download HTTP {}", resp.status())));
+        }
+        let ct = resp
+            .bytes()
+            .await
+            .map_err(|e| core_err(format!("read CDN pointer body: {e}")))?;
+        let expected_size = ptr.size.filter(|&s| s > 0).map(|s| s as usize);
+        decrypt_attachment_v2(&ct, keys, digest, expected_size)
+            .map_err(|e| core_err(format!("decrypt CDN pointer: {e}")))
+    }
 
     pub async fn download_attachment(&self, rec: &AttachmentRecord) -> Result<Vec<u8>, CoreError> {
         let cdn_key = rec

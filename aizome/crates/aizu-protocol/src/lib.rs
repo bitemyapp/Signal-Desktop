@@ -214,6 +214,31 @@ pub struct WireQuote {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BodyRangeKind {
+    Bold,
+    Italic,
+    Strikethrough,
+    Monospace,
+    Spoiler,
+    Mention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireBodyRange {
+    /// Start offset in UTF-16 code units (matching Signal's `BodyRange` wire format).
+    pub start: u32,
+    /// Length in UTF-16 code units.
+    pub length: u32,
+    pub kind: BodyRangeKind,
+    #[serde(default)]
+    pub mention_aci: Option<String>,
+    #[serde(default)]
+    pub mention_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireLinkPreview {
     pub url: String,
@@ -268,6 +293,8 @@ pub struct WireMessage {
     pub author_color: String,
     #[serde(default)]
     pub body: String,
+    #[serde(default)]
+    pub body_ranges: Vec<WireBodyRange>,
     #[serde(default)]
     pub is_edited: bool,
     #[serde(default)]
@@ -486,6 +513,8 @@ pub struct WireCallState {
     #[serde(default)]
     pub camera_available: bool,
     #[serde(default)]
+    pub screen_sharing: bool,
+    #[serde(default)]
     pub connected_at_ms: Option<u64>,
     #[serde(default)]
     pub local_level: u8,
@@ -525,6 +554,51 @@ impl std::fmt::Debug for WireVideoFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaDeviceKind {
+    AudioInput,
+    AudioOutput,
+    VideoInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: MediaDeviceKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDevicesSnapshot {
+    pub audio_inputs: Vec<MediaDeviceInfo>,
+    pub audio_outputs: Vec<MediaDeviceInfo>,
+    pub video_inputs: Vec<MediaDeviceInfo>,
+    pub selected_audio_input: Option<String>,
+    pub selected_audio_output: Option<String>,
+    pub selected_video_input: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceRecordingState {
+    pub active: bool,
+    pub duration_ms: u64,
+    pub levels: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePlaybackState {
+    pub message_id: String,
+    pub attachment_index: usize,
+    pub playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
 /// Real-time push events emitted by the Signal core to the UI.
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
@@ -542,6 +616,8 @@ pub enum CoreEvent {
     CallVideoFrameReady { call_id: u64, is_local: bool, participant_id: u32 },
     /// Signals that a Group v2 conversation has an active (or ended) group call.
     GroupCallActive { conversation_id: String, era_id: Option<String> },
+    VoiceRecordingState(VoiceRecordingState),
+    VoicePlaybackState(Option<VoicePlaybackState>),
     CoreError(String),
     Exited(Option<i32>),
 }

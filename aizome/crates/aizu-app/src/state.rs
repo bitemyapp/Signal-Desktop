@@ -8,8 +8,9 @@ use aizome_kit::prelude::*;
 use aizu_core::NativeCore;
 use aizu_keyring::{DiscoveryReport, KeyCandidate, SignalProfile};
 use aizu_protocol::{
-    CoreEvent, CoreMetrics, InitResult, MediaGalleryItem, SocketStatusSnapshot, WireCallState, WireConversation,
-    WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
+    CoreEvent, CoreMetrics, InitResult, MediaDeviceKind, MediaDevicesSnapshot, MediaGalleryItem,
+    SocketStatusSnapshot, VoicePlaybackState, VoiceRecordingState, WireCallState,
+    WireConversation, WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
 };
 
 use crate::media::MediaCache;
@@ -117,6 +118,16 @@ pub enum Overlay {
     Lightbox { title: String, subtitle: String, image_key: String, file_path: Option<PathBuf> },
     ReactionPicker { message_id: String },
     ConfirmDelete { message_id: String, can_delete_for_everyone: bool },
+    NewChat {
+        tab: usize,
+        dm_query: String,
+        group_name: String,
+        selected_member_ids: Vec<String>,
+        creating: bool,
+        error: Option<String>,
+    },
+    ForwardMessage { message_id: String, query: String },
+    CallDevices { devices: MediaDevicesSnapshot },
 }
 
 /// Active unlocked session provenance (no raw secret bytes stored in UI state!).
@@ -287,7 +298,7 @@ pub enum Msg {
     OpenExternalUrl(String),
     OpenLocalFile(PathBuf),
 
-    // 1:1 Voice & Video Calls
+    // 1:1 & Group Voice & Video Calls
     StartAudioCall(String),
     StartVideoCall(String),
     CallStarted(Result<WireCallState, String>),
@@ -299,8 +310,52 @@ pub enum Msg {
     HangupCall(u64),
     ToggleCallMute,
     ToggleCallVideo,
+    ToggleCallScreenShare,
+    OpenCallDevices,
+    MediaDevicesLoaded(Result<MediaDevicesSnapshot, String>),
+    SelectMediaDevice {
+        kind: MediaDeviceKind,
+        device_id: Option<String>,
+    },
     ToggleVideoCallExpanded,
     DemoCallConnected(u64),
+
+    // New Chat, Group Management, Mentions, Spoilers, Forwarding, Message Requests, Voice Notes
+    OpenNewChat,
+    NewChatTab(usize),
+    NewChatDmQueryChanged(String),
+    NewChatGroupNameChanged(String),
+    NewChatToggleMember(String),
+    NewChatSubmit,
+    NewChatCreated(Result<WireConversation, String>),
+    OpenForwardMessage(String),
+    ForwardQueryChanged(String),
+    ConfirmForwardMessage {
+        message_id: String,
+        target_conversation_id: String,
+    },
+    InsertMention {
+        display_name: String,
+        aci: String,
+    },
+    RevealSpoiler(String),
+    RespondMessageRequest {
+        conversation_id: String,
+        action: String,
+    },
+    StartGroupRename,
+    GroupRenameChanged(String),
+    CommitGroupRename(String),
+    CancelGroupRename,
+    LeaveGroup(String),
+    StartVoiceRecording,
+    FinishVoiceRecording,
+    CancelVoiceRecording,
+    ToggleVoicePlayback {
+        message_id: String,
+        attachment_index: usize,
+    },
+    StopVoicePlayback,
 
     // Overlays, Menus & Desktop Integration
     OpenQuickSwitcher,
@@ -364,6 +419,12 @@ pub struct AizuState {
 
     pub composer: EditorContent,
     pub drafts: HashMap<String, String>,
+    pub active_mentions: Vec<(String, String)>,
+    pub revealed_spoilers: HashSet<String>,
+    pub voice_recording: VoiceRecordingState,
+    pub voice_playback: Option<VoicePlaybackState>,
+    pub media_devices: Option<MediaDevicesSnapshot>,
+    pub group_rename_draft: Option<String>,
     pub composer_mode: ComposerMode,
     pub staged_attachments: Vec<StagedAttachment>,
     pub emoji_popover_open: bool,
@@ -420,6 +481,12 @@ impl AizuState {
             in_chat_results: Vec::new(),
             composer: EditorContent::new(""),
             drafts: HashMap::new(),
+            active_mentions: Vec::new(),
+            revealed_spoilers: HashSet::new(),
+            voice_recording: VoiceRecordingState::default(),
+            voice_playback: None,
+            media_devices: None,
+            group_rename_draft: None,
             composer_mode: ComposerMode::Normal,
             staged_attachments: Vec::new(),
             emoji_popover_open: false,

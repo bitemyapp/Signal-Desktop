@@ -25,6 +25,7 @@ use crate::proto::signalservice::ProvisionMessage;
 use aizu_protocol::CoreError;
 
 pub const ONE_TIME_PREKEY_COUNT: u32 = 100;
+pub const PREKEY_LOW_WATERMARK: u32 = 25;
 
 /// Parsed fields extracted from a decrypted `ProvisionMessage`.
 pub struct ParsedProvisioning {
@@ -396,6 +397,208 @@ pub async fn upload_one_time_prekeys(
         .map_err(|e| core_err(format!("Upload {kind:?} one-time Kyber prekeys failed: {e:?}")))?;
 
     Ok(())
+}
+
+/// Generate `count` fresh one-time EC prekeys starting at `start_id` (wrapping safely within 24-bit IDs).
+pub fn generate_one_time_ec_batch(start_id: u32, count: u32) -> Vec<PreKeyRecord> {
+    let mut rng = rand::rng();
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let id = ((start_id.wrapping_add(i)) % 0x00FF_FFE0) + 1;
+        out.push(PreKeyRecord::new(PreKeyId::from(id), &KeyPair::generate(&mut rng)));
+    }
+    out
+}
+
+/// Generate `count` fresh signed one-time Kyber-1024 prekeys starting at `start_id`.
+pub fn generate_one_time_kyber_batch(
+    identity_priv_bytes: &[u8],
+    start_id: u32,
+    count: u32,
+) -> Result<Vec<KyberPreKeyRecord>, CoreError> {
+    let mut rng = rand::rng();
+    let id_priv = PrivateKey::deserialize(identity_priv_bytes)
+        .map_err(|e| core_err(format!("Invalid identity private key: {e}")))?;
+    let ts = Timestamp::from_epoch_millis(now_ms());
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let id = ((start_id.wrapping_add(i)) % 0x00FF_FFE0) + 1;
+        let rec = KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, KyberPreKeyId::from(id), &id_priv)
+            .map_err(|e| core_err(format!("Generate Kyber prekey: {e}")))?;
+        // Ensure timestamp sanity (unused local, keeps clippy clean).
+        let _ = (ts, &mut rng);
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Query server prekey counts over gRPC and automatically replenish any EC or Kyber-1024
+/// bucket that has fallen below `PREKEY_LOW_WATERMARK` (persisting locally before upload).
+pub async fn replenish_prekeys_if_low(
+    conn: &libsignal_bridge_types::net::chat::AuthenticatedChatConnection,
+    db: &std::sync::Arc<std::sync::Mutex<SignalDb>>,
+    creds: &AccountCredentials,
+) -> Result<bool, CoreError> {
+    let counts = conn
+        .require_grpc()
+        .await
+        .get_pre_key_count()
+        .await
+        .map_err(|e| core_err(format!("get_pre_key_count failed: {e:?}")))?;
+
+    let mut replenished = false;
+
+    // ACI EC one-time prekeys
+    if counts.aci_ec_pre_key_count < PREKEY_LOW_WATERMARK {
+        let start = db
+            .lock()
+            .map(|d| d.max_pre_key_id(&creds.aci).saturating_add(1))
+            .unwrap_or(1);
+        let batch = generate_one_time_ec_batch(start, ONE_TIME_PREKEY_COUNT);
+        {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            for pk in &batch {
+                let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
+                let pubk = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                let privk = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                d.save_pre_key(&creds.aci, id, &pubk, &privk)?;
+            }
+        }
+        let owned: Vec<(PreKeyId, PublicKey)> = batch
+            .iter()
+            .map(|k| Ok((k.id()?, k.public_key()?)))
+            .collect::<Result<Vec<_>, libsignal_protocol::SignalProtocolError>>()
+            .map_err(|e| core_err(e.to_string()))?;
+        let refs: Vec<PublicEcPreKey<'_>> = owned
+            .iter()
+            .map(|(id, pk)| PublicEcPreKey { key_id: *id, public_key: pk })
+            .collect();
+        conn.require_grpc()
+            .await
+            .set_one_time_ec_pre_keys(ServiceIdKind::Aci, refs)
+            .await
+            .map_err(|e| core_err(format!("replenish ACI EC prekeys: {e:?}")))?;
+        log::info!(
+            "Replenished {} ACI one-time EC prekeys (server had {})",
+            ONE_TIME_PREKEY_COUNT,
+            counts.aci_ec_pre_key_count
+        );
+        replenished = true;
+    }
+
+    // ACI Kyber-1024 one-time prekeys
+    if counts.aci_kem_pre_key_count < PREKEY_LOW_WATERMARK && !creds.aci_identity_priv.is_empty() {
+        let start = db
+            .lock()
+            .map(|d| d.max_kyber_pre_key_id(&creds.aci).saturating_add(1))
+            .unwrap_or(1);
+        let batch = generate_one_time_kyber_batch(&creds.aci_identity_priv, start, ONE_TIME_PREKEY_COUNT)?;
+        {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            for kp in &batch {
+                let id: u32 = kp.id().map_err(|e| core_err(e.to_string()))?.into();
+                let ser = kp.serialize().map_err(|e| core_err(e.to_string()))?;
+                d.save_kyber_pre_key(&creds.aci, id, &ser, false)?;
+            }
+        }
+        let owned: Vec<(KyberPreKeyId, kem::PublicKey, Vec<u8>)> = batch
+            .iter()
+            .map(|k| Ok((k.id()?, k.public_key()?, k.signature()?)))
+            .collect::<Result<Vec<_>, libsignal_protocol::SignalProtocolError>>()
+            .map_err(|e| core_err(e.to_string()))?;
+        let refs: Vec<PublicKemPreKey<'_>> = owned
+            .iter()
+            .map(|(id, pk, sig)| PublicKemPreKey {
+                key_id: *id,
+                public_key: pk,
+                signature: std::borrow::Cow::Borrowed(sig.as_slice()),
+            })
+            .collect();
+        conn.require_grpc()
+            .await
+            .set_one_time_kem_pre_keys(ServiceIdKind::Aci, refs)
+            .await
+            .map_err(|e| core_err(format!("replenish ACI Kyber prekeys: {e:?}")))?;
+        log::info!(
+            "Replenished {} ACI one-time Kyber prekeys (server had {})",
+            ONE_TIME_PREKEY_COUNT,
+            counts.aci_kem_pre_key_count
+        );
+        replenished = true;
+    }
+
+    // PNI EC & Kyber one-time prekeys (when PNI identity is present)
+    if let (Some(pni), Some(pni_priv)) = (creds.pni.as_deref(), creds.pni_identity_priv.as_deref())
+        && !pni_priv.is_empty()
+    {
+        if counts.pni_ec_pre_key_count < PREKEY_LOW_WATERMARK {
+            let start = db
+                .lock()
+                .map(|d| d.max_pre_key_id(pni).saturating_add(1))
+                .unwrap_or(1);
+            let batch = generate_one_time_ec_batch(start, ONE_TIME_PREKEY_COUNT);
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                for pk in &batch {
+                    let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
+                    let pubk = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                    let privk = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                    d.save_pre_key(pni, id, &pubk, &privk)?;
+                }
+            }
+            let owned: Vec<(PreKeyId, PublicKey)> = batch
+                .iter()
+                .map(|k| Ok((k.id()?, k.public_key()?)))
+                .collect::<Result<Vec<_>, libsignal_protocol::SignalProtocolError>>()
+                .map_err(|e| core_err(e.to_string()))?;
+            let refs: Vec<PublicEcPreKey<'_>> = owned
+                .iter()
+                .map(|(id, pk)| PublicEcPreKey { key_id: *id, public_key: pk })
+                .collect();
+            conn.require_grpc()
+                .await
+                .set_one_time_ec_pre_keys(ServiceIdKind::Pni, refs)
+                .await
+                .map_err(|e| core_err(format!("replenish PNI EC prekeys: {e:?}")))?;
+            replenished = true;
+        }
+        if counts.pni_kem_pre_key_count < PREKEY_LOW_WATERMARK {
+            let start = db
+                .lock()
+                .map(|d| d.max_kyber_pre_key_id(pni).saturating_add(1))
+                .unwrap_or(1);
+            let batch = generate_one_time_kyber_batch(pni_priv, start, ONE_TIME_PREKEY_COUNT)?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                for kp in &batch {
+                    let id: u32 = kp.id().map_err(|e| core_err(e.to_string()))?.into();
+                    let ser = kp.serialize().map_err(|e| core_err(e.to_string()))?;
+                    d.save_kyber_pre_key(pni, id, &ser, false)?;
+                }
+            }
+            let owned: Vec<(KyberPreKeyId, kem::PublicKey, Vec<u8>)> = batch
+                .iter()
+                .map(|k| Ok((k.id()?, k.public_key()?, k.signature()?)))
+                .collect::<Result<Vec<_>, libsignal_protocol::SignalProtocolError>>()
+                .map_err(|e| core_err(e.to_string()))?;
+            let refs: Vec<PublicKemPreKey<'_>> = owned
+                .iter()
+                .map(|(id, pk, sig)| PublicKemPreKey {
+                    key_id: *id,
+                    public_key: pk,
+                    signature: std::borrow::Cow::Borrowed(sig.as_slice()),
+                })
+                .collect();
+            conn.require_grpc()
+                .await
+                .set_one_time_kem_pre_keys(ServiceIdKind::Pni, refs)
+                .await
+                .map_err(|e| core_err(format!("replenish PNI Kyber prekeys: {e:?}")))?;
+            replenished = true;
+        }
+    }
+
+    Ok(replenished)
 }
 
 /// Choose a sensible linked-device label (e.g. `"Aizu (hostname)"`).

@@ -7,9 +7,9 @@
 //! - Staged attachments chips, quick emoji popover, and per-conversation drafts
 
 use aizome_kit::{column, prelude::*, row};
-use aizu_protocol::WireConversation;
+use aizu_protocol::{ConversationKind, WireConversation};
 
-use crate::format::format_bytes;
+use crate::format::{format_bytes, format_duration_ms};
 use crate::state::{AizuState, ComposerMode, Msg};
 
 const EMOJI_PALETTE: [&str; 24] = [
@@ -145,29 +145,131 @@ pub fn view_composer(state: &AizuState, convo: &WireConversation) -> Element<Msg
     )
     .on_dismiss(Msg::ToggleEmojiPopover);
 
+    // @mention autocomplete strip for Group v2 chats when text ends with `@<query>`
+    if convo.kind == ConversationKind::Group
+        && let Some(members) = &convo.members
+        && let Some(mention_q) = active_mention_query(&state.composer.text())
+    {
+        let q_low = mention_q.to_ascii_lowercase();
+        let matches: Vec<_> = members
+            .iter()
+            .filter(|m| {
+                m.aci.is_some()
+                    && (q_low.is_empty() || m.name.to_ascii_lowercase().contains(&q_low))
+            })
+            .take(6)
+            .collect();
+        if !matches.is_empty() {
+            let mut chips: Vec<Element<Msg>> = vec![
+                icon(Icon::AtSign).size(13.0).role(Role::Accent).into(),
+                text("Mention:").size(11.5).role(Role::Text3).into(),
+            ];
+            for m in matches {
+                let aci = m.aci.clone().unwrap_or_default();
+                let name = m.name.clone();
+                chips.push(
+                    button(format!("@{name}"))
+                        .compact()
+                        .on_press(Msg::InsertMention { display_name: name, aci })
+                        .into(),
+                );
+            }
+            rows.push(
+                container(scroll(row(chips).spacing(6.0)).horizontal().height(32.0).width(Fill))
+                    .padding([4.0, 8.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .width(Fill)
+                    .into(),
+            );
+        }
+    }
+
     let has_payload = !state.composer.text().trim().is_empty() || !state.staged_attachments.is_empty();
     let send_label = if matches!(state.composer_mode, ComposerMode::Edit { .. }) { "Save" } else { "Send" };
 
-    let mut send_btn = button(send_label).icon(Icon::Send).enabled(has_payload).on_press(Msg::ComposerSubmit);
-    if has_payload {
-        send_btn = send_btn.primary();
-    }
+    if state.voice_recording.active {
+        let dur_str = format_duration_ms(state.voice_recording.duration_ms);
+        let bars: Vec<Element<Msg>> = {
+            let lvls = &state.voice_recording.levels;
+            let count = 20usize;
+            (0..count)
+                .map(|i| {
+                    let lvl = lvls
+                        .get(lvls.len().saturating_sub(count) + i)
+                        .copied()
+                        .unwrap_or(8);
+                    let h = (4.0 + (f64::from(lvl) / 100.0) * 18.0).clamp(4.0, 22.0);
+                    container(space(3.0))
+                        .width(3.0)
+                        .height(h)
+                        .fill(Tone::Color(Color::rgb(0.88, 0.30, 0.34)))
+                        .into()
+                })
+                .collect()
+        };
+        rows.push(
+            container(
+                row![
+                    icon(Icon::Mic).size(15.0).role(Role::Danger),
+                    text("Recording voice note").size(12.5).semibold().role(Role::Danger),
+                    text(dur_str).size(12.5).mono().tabular(),
+                    row(bars).spacing(2.0).align(Align::Center),
+                    spacer(),
+                    button("Cancel")
+                        .icon(Icon::X)
+                        .on_press(Msg::CancelVoiceRecording),
+                    button("Send Voice")
+                        .icon(Icon::Send)
+                        .primary()
+                        .on_press(Msg::FinishVoiceRecording),
+                ]
+                .spacing(10.0)
+                .align(Align::Center)
+                .width(Fill),
+            )
+            .padding([8.0, 12.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Color(Color::rgb(0.84, 0.30, 0.34)))
+            .width(Fill)
+            .into(),
+        );
+    } else {
+        let mut send_btn = button(send_label).icon(Icon::Send).enabled(has_payload).on_press(Msg::ComposerSubmit);
+        if has_payload {
+            send_btn = send_btn.primary();
+        }
 
-    rows.push(
-        row![
-            icon_button(Icon::Paperclip)
-                .toolbar()
-                .tooltip("Attach file (or drag & drop / ❖V screenshot)")
-                .on_press(Msg::PickAttachments),
-            emoji_btn,
-            editor,
-            send_btn,
-        ]
-        .spacing(8.0)
-        .align(Align::End)
-        .width(Fill)
-        .into(),
-    );
+        let voice_or_send: Element<Msg> = if !has_payload && matches!(state.composer_mode, ComposerMode::Normal) {
+            row![
+                icon_button(Icon::Mic)
+                    .toolbar()
+                    .tooltip("Record voice message")
+                    .on_press(Msg::StartVoiceRecording),
+                send_btn,
+            ]
+            .spacing(6.0)
+            .into()
+        } else {
+            send_btn.into()
+        };
+
+        rows.push(
+            row![
+                icon_button(Icon::Paperclip)
+                    .toolbar()
+                    .tooltip("Attach file (or drag & drop / ❖V screenshot)")
+                    .on_press(Msg::PickAttachments),
+                emoji_btn,
+                editor,
+                voice_or_send,
+            ]
+            .spacing(8.0)
+            .align(Align::End)
+            .width(Fill)
+            .into(),
+        );
+    }
 
     container(column(rows).spacing(8.0))
         .padding([10.0, 14.0])
@@ -175,4 +277,20 @@ pub fn view_composer(state: &AizuState, convo: &WireConversation) -> Element<Msg
         .edges(Edge::Line, Sides::TOP)
         .width(Fill)
         .into()
+}
+
+/// Extract trailing `@query` token when typing a mention in the composer.
+pub fn active_mention_query(text: &str) -> Option<&str> {
+    let at_idx = text.rfind('@')?;
+    if at_idx > 0 {
+        let prev = text[..at_idx].chars().next_back()?;
+        if !prev.is_whitespace() && prev != '(' {
+            return None;
+        }
+    }
+    let query = &text[at_idx + 1..];
+    if query.contains('\n') || query.len() > 32 {
+        return None;
+    }
+    Some(query)
 }

@@ -17,7 +17,9 @@ use aizome_kit::element::MsgFn;
 use aizome_kit::sidestep_ui::KeyEvent;
 use aizome_kit::widget::{Event, EventCx, LayoutCx, Status, Widget};
 use aizome_kit::{Constraints, column, prelude::*, row, stack};
-use aizu_protocol::{CallPhase, WireCallState};
+use aizu_protocol::{
+    CallPhase, ConversationKind, MediaDeviceKind, MediaDevicesSnapshot, WireCallState,
+};
 
 use crate::format::{format_bytes, format_duration_ms, format_sidebar_time};
 use crate::state::{AizuState, Msg, Overlay, Phase, SettingsTab};
@@ -257,12 +259,19 @@ fn view_call_bar(call: &WireCallState) -> Element<Msg> {
         }
     } else {
         row![
-            button(if call.local_video_enabled { "Camera Off" } else { "Camera" })
-                .icon(if call.local_video_enabled { Icon::EyeOff } else { Icon::Video })
+            button(if call.local_video_enabled && !call.screen_sharing { "Camera Off" } else { "Camera" })
+                .icon(if call.local_video_enabled && !call.screen_sharing { Icon::EyeOff } else { Icon::Video })
                 .on_press(Msg::ToggleCallVideo),
+            button(if call.screen_sharing { "Stop Share" } else { "Share Screen" })
+                .icon(Icon::Monitor)
+                .on_press(Msg::ToggleCallScreenShare),
             button(if call.muted { "Unmute" } else { "Mute" })
                 .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
                 .on_press(Msg::ToggleCallMute),
+            icon_button(Icon::SlidersHorizontal)
+                .toolbar()
+                .tooltip("Audio & video devices")
+                .on_press(Msg::OpenCallDevices),
             button("End Call").icon(Icon::X).destructive().on_press(Msg::HangupCall(call.call_id)),
         ]
         .spacing(8.0)
@@ -390,12 +399,19 @@ fn view_group_call_stage(state: &AizuState, call: &WireCallState, expanded: bool
             text(format!("{participant_count} in call")).size(11.5).role(Role::Text3),
             text(status_text).size(12.0).mono().role(Role::Text2),
             spacer(),
-            button(if call.local_video_enabled { "Camera Off" } else { "Camera On" })
-                .icon(if call.local_video_enabled { Icon::EyeOff } else { Icon::Video })
+            button(if call.local_video_enabled && !call.screen_sharing { "Camera Off" } else { "Camera On" })
+                .icon(if call.local_video_enabled && !call.screen_sharing { Icon::EyeOff } else { Icon::Video })
                 .on_press(Msg::ToggleCallVideo),
+            button(if call.screen_sharing { "Stop Share" } else { "Share Screen" })
+                .icon(Icon::Monitor)
+                .on_press(Msg::ToggleCallScreenShare),
             button(if call.muted { "Unmute" } else { "Mute" })
                 .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
                 .on_press(Msg::ToggleCallMute),
+            icon_button(Icon::SlidersHorizontal)
+                .toolbar()
+                .tooltip("Audio & video devices")
+                .on_press(Msg::OpenCallDevices),
             icon_button(if expanded { Icon::Minimize2 } else { Icon::Maximize2 })
                 .toolbar()
                 .tooltip(if expanded { "Dock group call above chat" } else { "Expand group call" })
@@ -496,12 +512,19 @@ fn view_video_stage(state: &AizuState, call: &WireCallState, expanded: bool) -> 
             text(status_text).size(12.0).mono().role(Role::Text2),
             view_speaking_indicator(call),
             spacer(),
-            button(if call.local_video_enabled { "Camera Off" } else { "Camera On" })
-                .icon(if call.local_video_enabled { Icon::EyeOff } else { Icon::Video })
+            button(if call.local_video_enabled && !call.screen_sharing { "Camera Off" } else { "Camera On" })
+                .icon(if call.local_video_enabled && !call.screen_sharing { Icon::EyeOff } else { Icon::Video })
                 .on_press(Msg::ToggleCallVideo),
+            button(if call.screen_sharing { "Stop Share" } else { "Share Screen" })
+                .icon(Icon::Monitor)
+                .on_press(Msg::ToggleCallScreenShare),
             button(if call.muted { "Unmute" } else { "Mute" })
                 .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
                 .on_press(Msg::ToggleCallMute),
+            icon_button(Icon::SlidersHorizontal)
+                .toolbar()
+                .tooltip("Audio & video devices")
+                .on_press(Msg::OpenCallDevices),
             icon_button(if expanded { Icon::Minimize2 } else { Icon::Maximize2 })
                 .toolbar()
                 .tooltip(if expanded { "Dock video above chat" } else { "Expand video call" })
@@ -559,6 +582,11 @@ fn view_overlay(state: &AizuState, overlay: &Overlay) -> Element<Msg> {
         Overlay::ConfirmDelete { message_id, can_delete_for_everyone } => {
             view_confirm_delete(message_id, *can_delete_for_everyone)
         }
+        Overlay::NewChat { tab, dm_query, group_name, selected_member_ids, creating, error } => {
+            view_new_chat_overlay(state, *tab, dm_query, group_name, selected_member_ids, *creating, error.as_deref())
+        }
+        Overlay::ForwardMessage { message_id, query } => view_forward_overlay(state, message_id, query),
+        Overlay::CallDevices { devices } => view_call_devices_overlay(devices),
     };
 
     container(dialog_content)
@@ -991,6 +1019,350 @@ fn view_confirm_delete(message_id: &str, can_delete_for_everyone: bool) -> Eleme
         .width(420.0),
     )
     .padding(18.0)
+    .floating()
+    .into()
+}
+
+fn view_new_chat_overlay(
+    state: &AizuState,
+    tab: usize,
+    dm_query: &str,
+    group_name: &str,
+    selected_member_ids: &[String],
+    creating: bool,
+    error: Option<&str>,
+) -> Element<Msg> {
+    let tabs = segmented(["Direct Message", "New Group"], tab)
+        .on_select(Msg::NewChatTab)
+        .width(Fill);
+
+    let err_banner: Element<Msg> = if let Some(err) = error {
+        container(text(err).size(12.0).role(Role::Danger).wrap())
+            .padding([6.0, 10.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Color(Color::rgb(0.84, 0.30, 0.34)))
+            .width(Fill)
+            .into()
+    } else {
+        space(0.0)
+    };
+
+    let body: Element<Msg> = if tab == 0 {
+        let mut quick_contacts: Vec<Element<Msg>> = state
+            .conversations
+            .iter()
+            .filter(|c| c.kind == ConversationKind::Private && !c.is_note_to_self)
+            .filter(|c| {
+                let q = dm_query.trim().to_ascii_lowercase();
+                q.is_empty()
+                    || c.title.to_ascii_lowercase().contains(&q)
+                    || c.username.as_deref().is_some_and(|u| u.to_ascii_lowercase().contains(&q))
+                    || c.e164.as_deref().is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+            })
+            .take(8)
+            .map(|c| {
+                mouse_area(
+                    container(
+                        row![
+                            avatar_tile(state, c, 26.0),
+                            column![
+                                text(c.title.clone()).size(12.5).semibold(),
+                                text(
+                                    c.username
+                                        .as_deref()
+                                        .map(|u| format!("@{u}"))
+                                        .or_else(|| c.e164.clone())
+                                        .unwrap_or_default()
+                                )
+                                .size(11.0)
+                                .mono()
+                                .role(Role::Text3),
+                            ]
+                            .spacing(1.0)
+                            .width(Fill),
+                        ]
+                        .spacing(8.0),
+                    )
+                    .padding([5.0, 8.0])
+                    .fill(Tone::Chrome)
+                    .border(Edge::Line)
+                    .width(Fill),
+                )
+                .on_press(Msg::SelectConversation(c.id.clone()))
+                .into()
+            })
+            .collect();
+        if quick_contacts.is_empty() {
+            quick_contacts.push(
+                container(
+                    text("Press Start Chat to look up a Signal @username.01 or ACI UUID")
+                        .size(12.0)
+                        .role(Role::Text3)
+                        .wrap(),
+                )
+                .padding(10.0)
+                .into(),
+            );
+        }
+        column![
+            text("Start a chat by Signal username (e.g. alice.01), ACI UUID, or pick an existing contact:")
+                .size(12.0)
+                .role(Role::Text2)
+                .wrap(),
+            text_field(dm_query)
+                .placeholder("@username.01, ACI UUID, or contact name…")
+                .on_change(Msg::NewChatDmQueryChanged)
+                .on_submit(Msg::NewChatSubmit)
+                .on_escape(Msg::CloseOverlay)
+                .id("new-chat-dm-input")
+                .width(Fill),
+            scroll(column(quick_contacts).spacing(4.0)).height(210.0).width(Fill),
+        ]
+        .spacing(8.0)
+        .width(Fill)
+        .into()
+    } else {
+        let member_rows: Vec<Element<Msg>> = state
+            .conversations
+            .iter()
+            .filter(|c| c.kind == ConversationKind::Private && !c.is_note_to_self && c.aci.is_some())
+            .map(|c| {
+                let checked = selected_member_ids.iter().any(|id| id == &c.id);
+                let cid = c.id.clone();
+                mouse_area(
+                    container(
+                        row![
+                            icon(if checked { Icon::SquareCheck } else { Icon::Square })
+                                .size(14.0)
+                                .role(if checked { Role::Accent } else { Role::Text3 }),
+                            avatar_tile(state, c, 24.0),
+                            text(c.title.clone()).size(12.5).width(Fill),
+                        ]
+                        .spacing(8.0)
+                        .align(Align::Center),
+                    )
+                    .padding([5.0, 8.0])
+                    .fill(if checked { Tone::Selection } else { Tone::Chrome })
+                    .border(Edge::Line)
+                    .width(Fill),
+                )
+                .on_press(Msg::NewChatToggleMember(cid))
+                .into()
+            })
+            .collect();
+        column![
+            text_field(group_name)
+                .placeholder("Group name…")
+                .on_change(Msg::NewChatGroupNameChanged)
+                .on_submit(Msg::NewChatSubmit)
+                .on_escape(Msg::CloseOverlay)
+                .id("new-chat-group-input")
+                .width(Fill),
+            caption(format!("Select members ({} selected)", selected_member_ids.len())),
+            scroll(column(member_rows).spacing(4.0)).height(210.0).width(Fill),
+        ]
+        .spacing(8.0)
+        .width(Fill)
+        .into()
+    };
+
+    let submit_label = if creating {
+        "Working…"
+    } else if tab == 0 {
+        "Start Chat"
+    } else {
+        "Create Group"
+    };
+    let can_submit = !creating
+        && if tab == 0 {
+            !dm_query.trim().is_empty()
+        } else {
+            !group_name.trim().is_empty() && !selected_member_ids.is_empty()
+        };
+
+    container(
+        column![
+            row![
+                icon(Icon::SquarePen).size(15.0).role(Role::Accent),
+                text("New Conversation").size(14.5).semibold(),
+                spacer(),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(8.0),
+            tabs,
+            err_banner,
+            body,
+            divider(),
+            row![
+                button("Cancel").cancel().on_press(Msg::CloseOverlay),
+                spacer(),
+                button(submit_label)
+                    .primary()
+                    .enabled(can_submit)
+                    .on_press(Msg::NewChatSubmit),
+            ]
+            .spacing(8.0),
+        ]
+        .spacing(10.0)
+        .width(460.0),
+    )
+    .padding(16.0)
+    .floating()
+    .into()
+}
+
+fn view_forward_overlay(state: &AizuState, message_id: &str, query: &str) -> Element<Msg> {
+    let matches = state.quick_switcher_matches(query);
+    let rows: Vec<Element<Msg>> = if matches.is_empty() {
+        vec![container(text("No matching chats").role(Role::Text3)).padding(14.0).center().width(Fill).into()]
+    } else {
+        matches
+            .into_iter()
+            .map(|c| {
+                let mid = message_id.to_owned();
+                let target = c.id.clone();
+                mouse_area(
+                    container(
+                        row![
+                            avatar_tile(state, c, 26.0),
+                            text(c.title.clone()).size(13.0).semibold().width(Fill),
+                            icon(Icon::Forward).size(13.0).role(Role::Accent),
+                        ]
+                        .spacing(8.0)
+                        .align(Align::Center),
+                    )
+                    .padding([6.0, 10.0])
+                    .fill(Tone::Chrome)
+                    .border(Edge::Line)
+                    .width(Fill),
+                )
+                .on_press(Msg::ConfirmForwardMessage {
+                    message_id: mid,
+                    target_conversation_id: target,
+                })
+                .into()
+            })
+            .collect()
+    };
+
+    container(
+        column![
+            row![
+                icon(Icon::Forward).size(15.0).role(Role::Accent),
+                text("Forward Message").size(14.5).semibold(),
+                spacer(),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(8.0),
+            text_field(query)
+                .placeholder("Filter destination chats…")
+                .on_change(Msg::ForwardQueryChanged)
+                .on_escape(Msg::CloseOverlay)
+                .id("forward-search-input")
+                .width(Fill),
+            scroll(column(rows).spacing(4.0)).height(280.0).width(Fill),
+        ]
+        .spacing(10.0)
+        .width(440.0),
+    )
+    .padding(16.0)
+    .floating()
+    .into()
+}
+
+fn view_call_devices_overlay(devices: &MediaDevicesSnapshot) -> Element<Msg> {
+    let build_section = |title: &str,
+                         kind: MediaDeviceKind,
+                         list: &[aizu_protocol::MediaDeviceInfo],
+                         selected: Option<&str>|
+     -> Element<Msg> {
+        let mut rows: Vec<Element<Msg>> = vec![
+            mouse_area(
+                container(
+                    row![
+                        icon(if selected.is_none() { Icon::Check } else { Icon::SlidersHorizontal })
+                            .size(13.0)
+                            .role(if selected.is_none() { Role::Accent } else { Role::Text3 }),
+                        text("System Default").size(12.5).width(Fill),
+                    ]
+                    .spacing(8.0),
+                )
+                .padding([6.0, 10.0])
+                .fill(if selected.is_none() { Tone::Selection } else { Tone::Chrome })
+                .border(Edge::Line)
+                .width(Fill),
+            )
+            .on_press(Msg::SelectMediaDevice { kind, device_id: None })
+            .into(),
+        ];
+        for dev in list {
+            let is_sel = selected == Some(dev.id.as_str());
+            let id = dev.id.clone();
+            rows.push(
+                mouse_area(
+                    container(
+                        row![
+                            icon(if is_sel { Icon::Check } else { Icon::SlidersHorizontal })
+                                .size(13.0)
+                                .role(if is_sel { Role::Accent } else { Role::Text3 }),
+                            text(dev.name.clone()).size(12.5).width(Fill),
+                        ]
+                        .spacing(8.0),
+                    )
+                    .padding([6.0, 10.0])
+                    .fill(if is_sel { Tone::Selection } else { Tone::Chrome })
+                    .border(Edge::Line)
+                    .width(Fill),
+                )
+                .on_press(Msg::SelectMediaDevice { kind, device_id: Some(id) })
+                .into(),
+            );
+        }
+        column![caption(title), column(rows).spacing(4.0)].spacing(6.0).width(Fill).into()
+    };
+
+    container(
+        column![
+            row![
+                icon(Icon::SlidersHorizontal).size(15.0).role(Role::Accent),
+                text("Call Audio & Video Devices").size(14.5).semibold(),
+                spacer(),
+                icon_button(Icon::X).compact().plain().on_press(Msg::CloseOverlay),
+            ]
+            .spacing(8.0),
+            divider(),
+            scroll(
+                column![
+                    build_section(
+                        "Microphone (PipeWire Input)",
+                        MediaDeviceKind::AudioInput,
+                        &devices.audio_inputs,
+                        devices.selected_audio_input.as_deref(),
+                    ),
+                    build_section(
+                        "Speaker / Headphones (PipeWire Output)",
+                        MediaDeviceKind::AudioOutput,
+                        &devices.audio_outputs,
+                        devices.selected_audio_output.as_deref(),
+                    ),
+                    build_section(
+                        "Camera (V4L2 Video)",
+                        MediaDeviceKind::VideoInput,
+                        &devices.video_inputs,
+                        devices.selected_video_input.as_deref(),
+                    ),
+                ]
+                .spacing(12.0)
+            )
+            .height(320.0)
+            .width(Fill),
+            divider(),
+            row![spacer(), button("Done").primary().on_press(Msg::CloseOverlay)],
+        ]
+        .spacing(10.0)
+        .width(480.0),
+    )
+    .padding(16.0)
     .floating()
     .into()
 }

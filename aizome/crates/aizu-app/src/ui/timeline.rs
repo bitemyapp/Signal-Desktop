@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 
 use aizome_kit::{column, prelude::*, row, stack};
-use aizu_protocol::{ConversationKind, MessageStatus, WireAttachment, WireConversation, WireMessage};
+use aizu_protocol::{
+    BodyRangeKind, ConversationKind, MessageStatus, WireAttachment, WireConversation, WireMessage,
+};
 
 use crate::format::{
     day_key, format_bytes, format_date_divider, format_duration_ms, format_expire_timer, format_message_time,
@@ -52,12 +54,52 @@ pub fn view_conversation_pane(state: &AizuState) -> Element<Msg> {
     } else {
         space(0.0)
     };
+    let msg_req_banner: Element<Msg> = if convo.is_message_request {
+        container(
+            row![
+                icon(Icon::Shield).size(14.0).role(Role::Warning),
+                text("Message request — accept to share your profile and reply").size(12.5).width(Fill),
+                button("Accept")
+                    .primary()
+                    .compact()
+                    .on_press(Msg::RespondMessageRequest {
+                        conversation_id: convo.id.clone(),
+                        action: "accept".into(),
+                    }),
+                button("Delete")
+                    .compact()
+                    .on_press(Msg::RespondMessageRequest {
+                        conversation_id: convo.id.clone(),
+                        action: "delete".into(),
+                    }),
+                button("Block")
+                    .destructive()
+                    .compact()
+                    .on_press(Msg::RespondMessageRequest {
+                        conversation_id: convo.id.clone(),
+                        action: "block".into(),
+                    }),
+            ]
+            .spacing(8.0)
+            .align(Align::Center),
+        )
+        .padding([8.0, 14.0])
+        .fill(Tone::Chrome)
+        .edges(Edge::Line, Sides::BOTTOM)
+        .left_bar(Edge::Color(Color::rgb(0.88, 0.64, 0.20)), 3.0)
+        .width(Fill)
+        .into()
+    } else {
+        space(0.0)
+    };
     let search_bar: Element<Msg> = if state.in_chat_search_open { view_in_chat_search(state) } else { space(0.0) };
 
     let timeline_stage = view_timeline_stage(state, convo);
     let composer = view_composer(state, convo);
 
-    let pane = column![header, group_call_banner, search_bar, timeline_stage, composer].width(Fill).height(Fill);
+    let pane = column![header, group_call_banner, msg_req_banner, search_bar, timeline_stage, composer]
+        .width(Fill)
+        .height(Fill);
 
     // Drag files anywhere onto the active conversation to attach them immediately!
     mouse_area(pane)
@@ -464,7 +506,7 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
             .into(),
         );
     } else if !msg.body.is_empty() {
-        content.push(text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into());
+        content.push(view_rich_message_body(state, msg));
     }
 
     // Link preview cards
@@ -644,33 +686,78 @@ fn view_attachment_card(state: &AizuState, msg: &WireMessage, att: &WireAttachme
     }
 
     if att.is_audio() {
-        let dur = att.duration_ms.map(format_duration_ms).unwrap_or_else(|| "Audio".to_owned());
-        return mouse_area(
-            container(
-                row![
-                    icon(Icon::Volume2).size(16.0).role(Role::Accent),
-                    column![
-                        text(if att.is_voice_note {
-                            "Voice message"
-                        } else {
-                            att.file_name.as_deref().unwrap_or("Audio")
-                        })
-                        .size(12.5)
-                        .semibold(),
-                        text(format!("{dur} · {}", format_bytes(att.size))).size(11.0).mono().role(Role::Text3),
-                    ]
-                    .spacing(1.0)
-                    .width(Fill),
-                    icon(Icon::ExternalLink).size(13.0).role(Role::Text3),
+        let active_play = state
+            .voice_playback
+            .as_ref()
+            .filter(|vp| vp.message_id == msg.id && vp.attachment_index == att.index);
+        let is_playing = active_play.is_some_and(|vp| vp.playing);
+        let pos_ms = active_play.map(|vp| vp.position_ms).unwrap_or(0);
+        let total_ms = active_play
+            .map(|vp| vp.duration_ms)
+            .filter(|&d| d > 0)
+            .or(att.duration_ms)
+            .unwrap_or(0);
+        let dur_label = if total_ms > 0 {
+            if active_play.is_some() {
+                format!("{} / {}", format_duration_ms(pos_ms), format_duration_ms(total_ms))
+            } else {
+                format_duration_ms(total_ms)
+            }
+        } else {
+            "Audio".to_owned()
+        };
+        let frac = if total_ms > 0 { (pos_ms as f64 / total_ms as f64).clamp(0.0, 1.0) } else { 0.0 };
+        let bar_w = (120.0 * frac).max(if active_play.is_some() { 4.0 } else { 0.0 });
+        return container(
+            row![
+                icon_button(if is_playing { Icon::Pause } else { Icon::Play })
+                    .compact()
+                    .tooltip(if is_playing { "Pause voice message" } else { "Play voice message" })
+                    .on_press(Msg::ToggleVoicePlayback {
+                        message_id: msg.id.clone(),
+                        attachment_index: att.index,
+                    }),
+                column![
+                    text(if att.is_voice_note {
+                        "Voice message"
+                    } else {
+                        att.file_name.as_deref().unwrap_or("Audio")
+                    })
+                    .size(12.5)
+                    .semibold(),
+                    container(
+                        container(space(bar_w))
+                            .width(bar_w)
+                            .height(4.0)
+                            .fill(Tone::Selection)
+                    )
+                    .width(120.0)
+                    .height(4.0)
+                    .fill(Tone::Chrome),
+                    text(format!("{dur_label} · {}", format_bytes(att.size)))
+                        .size(10.5)
+                        .mono()
+                        .tabular()
+                        .role(Role::Text3),
                 ]
-                .spacing(10.0),
-            )
-            .padding([8.0, 10.0])
-            .fill(Tone::Sunk)
-            .border(Edge::Line)
-            .min_width(220.0),
+                .spacing(3.0)
+                .width(Fill),
+                icon_button(Icon::ExternalLink)
+                    .compact()
+                    .plain()
+                    .tooltip("Open in external player")
+                    .on_press(Msg::OpenAttachment {
+                        message_id: msg.id.clone(),
+                        attachment_index: att.index,
+                    }),
+            ]
+            .spacing(8.0)
+            .align(Align::Center),
         )
-        .on_press(Msg::OpenAttachment { message_id: msg.id.clone(), attachment_index: att.index })
+        .padding([8.0, 10.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line)
+        .min_width(230.0)
         .into();
     }
 
@@ -716,6 +803,120 @@ fn fit_dimensions(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
     ((w * scale).round().max(80.0), (h * scale).round().max(60.0))
 }
 
+/// Render message body with Signal `BodyRange` rich formatting (Bold, Italic, Strikethrough,
+/// Monospace, clickable Spoiler reveal) and `@Name` mention resolution using UTF-16 offsets.
+fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> {
+    if msg.body_ranges.is_empty() {
+        return text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into();
+    }
+
+    let revealed = state.revealed_spoilers.contains(&msg.id);
+    let has_spoiler = msg.body_ranges.iter().any(|r| r.kind == BodyRangeKind::Spoiler);
+
+    // Map UTF-16 code-unit offsets to UTF-8 byte indices safely.
+    let mut u16_to_byte: Vec<(u32, usize)> = Vec::new();
+    let mut u16_off = 0u32;
+    for (byte_idx, ch) in msg.body.char_indices() {
+        u16_to_byte.push((u16_off, byte_idx));
+        u16_off += ch.len_utf16() as u32;
+    }
+    u16_to_byte.push((u16_off, msg.body.len()));
+
+    let resolve_byte = |target_u16: u32| -> usize {
+        match u16_to_byte.binary_search_by_key(&target_u16, |(u, _)| *u) {
+            Ok(i) => u16_to_byte[i].1,
+            Err(i) => u16_to_byte.get(i.min(u16_to_byte.len() - 1)).map_or(msg.body.len(), |(_, b)| *b),
+        }
+    };
+
+    // Collect sorted split boundaries.
+    let mut cuts: Vec<usize> = vec![0, msg.body.len()];
+    let mut mapped_ranges: Vec<(usize, usize, &aizu_protocol::WireBodyRange)> = Vec::new();
+    for r in &msg.body_ranges {
+        let s = resolve_byte(r.start);
+        let e = resolve_byte(r.start.saturating_add(r.length));
+        if s < e && e <= msg.body.len() {
+            cuts.push(s);
+            cuts.push(e);
+            mapped_ranges.push((s, e, r));
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut spans: Vec<Span> = Vec::new();
+    for win in cuts.windows(2) {
+        let (s, e) = (win[0], win[1]);
+        if s >= e {
+            continue;
+        }
+        let slice = &msg.body[s..e];
+        let mut is_bold = false;
+        let mut is_italic = false;
+        let mut is_strike = false;
+        let mut is_mono = false;
+        let mut is_spoiler = false;
+        let mut mention_display: Option<&str> = None;
+
+        for &(rs, re, r) in &mapped_ranges {
+            if rs <= s && e <= re {
+                match r.kind {
+                    BodyRangeKind::Bold => is_bold = true,
+                    BodyRangeKind::Italic => is_italic = true,
+                    BodyRangeKind::Strikethrough => is_strike = true,
+                    BodyRangeKind::Monospace => is_mono = true,
+                    BodyRangeKind::Spoiler => is_spoiler = true,
+                    BodyRangeKind::Mention => {
+                        mention_display = r.mention_name.as_deref().or(r.mention_aci.as_deref());
+                    }
+                }
+            }
+        }
+
+        if let Some(name) = mention_display {
+            spans.push(
+                Span::new(format!("@{name}"))
+                    .bold()
+                    .role(Role::Accent)
+                    .background(Color::rgba(0.24, 0.48, 0.92, 0.16)),
+            );
+            continue;
+        }
+
+        let mut sp = if is_spoiler && !revealed {
+            let mask: String = slice
+                .chars()
+                .map(|c| if c.is_whitespace() { c } else { '█' })
+                .collect();
+            Span::new(mask)
+                .role(Role::Text3)
+                .background(Color::rgba(0.45, 0.48, 0.56, 0.35))
+        } else {
+            Span::new(slice)
+        };
+        if is_bold {
+            sp = sp.bold();
+        }
+        if is_italic {
+            sp = sp.italic();
+        }
+        if is_strike {
+            sp = sp.strikethrough();
+        }
+        if is_mono {
+            sp = sp.mono().background(Color::rgba(0.5, 0.5, 0.55, 0.14));
+        }
+        spans.push(sp);
+    }
+
+    let rt = rich_text(spans).font(FontSpec::ui(13.5)).wrap().width(Shrink);
+    if has_spoiler && !revealed {
+        mouse_area(rt).on_press(Msg::RevealSpoiler(msg.id.clone())).into()
+    } else {
+        rt.into()
+    }
+}
+
 fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
     let mut items = Vec::new();
     let quick: Vec<MenuItem<Msg>> = QUICK_REACTIONS
@@ -732,6 +933,9 @@ fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
     items.push(MenuItem::new("More Reactions…", Msg::OpenReactionPicker(msg.id.clone())));
     items.push(MenuItem::separator());
     items.push(MenuItem::new("Reply", Msg::StartReply(msg.id.clone())));
+    if !msg.is_deleted && !msg.is_view_once {
+        items.push(MenuItem::new("Forward…", Msg::OpenForwardMessage(msg.id.clone())));
+    }
     if !msg.body.is_empty() {
         items.push(MenuItem::new("Copy Text", Msg::CopyMessageText(msg.body.clone())));
     }

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
-    ConversationKind, CoreError, MediaGalleryItem, MessageKind, MessageStatus, WireAttachment,
-    WireConversation, WireGroupMember, WireLinkPreview, WireMessage, WireQuote, WireReaction,
-    WireSearchResult,
+    BodyRangeKind, ConversationKind, CoreError, MediaGalleryItem, MessageKind, MessageStatus,
+    WireAttachment, WireBodyRange, WireConversation, WireGroupMember, WireLinkPreview,
+    WireMessage, WireQuote, WireReaction, WireSearchResult,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -303,6 +303,14 @@ impl SignalDb {
         Ok(())
     }
 
+    pub fn get_setting_bool(&self, id: &str, default: bool) -> bool {
+        self.get_item(id).and_then(|v| v.as_bool()).unwrap_or(default)
+    }
+
+    pub fn set_setting_bool(&self, id: &str, value: bool) -> Result<(), CoreError> {
+        self.put_item(id, &Value::Bool(value))
+    }
+
     pub fn our_aci(&self) -> Option<String> {
         let uuid_id = self.get_item("uuid_id")?.as_str()?.to_owned();
         let (aci, _) = split_encoded_id(&uuid_id);
@@ -480,6 +488,233 @@ impl SignalDb {
         idx.by_group_id.get(group_id_b64).cloned()
     }
 
+    pub fn find_conversation_id_by_e164(&self, e164: &str) -> Option<String> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref()).ok()?;
+        let target = e164.trim();
+        idx.by_id.iter().find_map(|(id, v)| {
+            v.get("e164")
+                .and_then(Value::as_str)
+                .filter(|e| *e == target)
+                .map(|_| id.clone())
+        })
+    }
+
+    pub fn find_conversation_id_by_username(&self, username: &str) -> Option<String> {
+        let our_aci = self.our_aci();
+        let idx = ConvoIndex::load(&self.conn, our_aci.as_deref()).ok()?;
+        let target = username.trim().trim_start_matches('@').to_lowercase();
+        idx.by_id.iter().find_map(|(id, v)| {
+            v.get("username")
+                .and_then(Value::as_str)
+                .filter(|u| u.trim_start_matches('@').eq_ignore_ascii_case(&target))
+                .map(|_| id.clone())
+        })
+    }
+
+    /// Upsert a contact received from `SyncMessage::Contacts` (`ContactDetails`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_contact_from_sync(
+        &self,
+        aci: Option<&str>,
+        e164: Option<&str>,
+        name: Option<&str>,
+        expire_timer: Option<u32>,
+        inbox_position: Option<u32>,
+        avatar_rel_path: Option<&str>,
+        avatar_local_key: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let existing_id = aci
+            .and_then(|a| self.find_conversation_id_by_service_id(a))
+            .or_else(|| e164.and_then(|e| self.find_conversation_id_by_e164(e)));
+
+        if existing_id.is_none() && aci.is_none() && e164.is_none() {
+            return Ok(None);
+        }
+
+        let (cid, mut obj) = if let Some(id) = existing_id {
+            let v = self.get_conversation_raw(&id).unwrap_or_else(|| json!({ "id": id, "type": "private" }));
+            (id, v)
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let now = now_ms();
+            let v = json!({
+                "id": id,
+                "type": "private",
+                "active_at": now,
+                "timestamp": now,
+                "color": "ultramarine",
+                "unreadCount": 0,
+            });
+            (id, v)
+        };
+
+        if let Some(m) = obj.as_object_mut() {
+            if let Some(a) = aci
+                && !a.is_empty()
+            {
+                m.insert("serviceId".into(), Value::String(a.to_lowercase()));
+            }
+            if let Some(e) = e164
+                && !e.is_empty()
+            {
+                m.insert("e164".into(), Value::String(e.to_owned()));
+            }
+            if let Some(n) = name
+                && !n.is_empty()
+            {
+                m.insert("name".into(), Value::String(n.to_owned()));
+            }
+            if let Some(t) = expire_timer {
+                m.insert("expireTimer".into(), json!(t));
+            }
+            if let Some(pos) = inbox_position {
+                if pos > 0 {
+                    m.insert("inbox_position".into(), json!(pos));
+                } else {
+                    m.remove("inbox_position");
+                }
+            }
+            if let Some(path) = avatar_rel_path {
+                let mut av = json!({ "path": path, "version": 2 });
+                if let Some(lk) = avatar_local_key {
+                    av["localKey"] = Value::String(lk.to_owned());
+                }
+                m.insert("avatar".into(), av);
+            }
+        }
+        self.upsert_conversation_raw(&cid, &obj)?;
+        Ok(Some(cid))
+    }
+
+    pub fn set_blocked_status(&self, conversation_id: &str, blocked: bool) -> Result<Option<WireConversation>, CoreError> {
+        let Some(mut convo) = self.get_conversation_raw(conversation_id) else {
+            return Ok(None);
+        };
+        if let Some(obj) = convo.as_object_mut() {
+            obj.insert("isBlocked".into(), json!(blocked));
+        }
+        self.upsert_conversation_raw(conversation_id, &convo)?;
+        Ok(self.get_conversation(conversation_id, false).ok())
+    }
+
+    pub fn apply_message_request_action(
+        &self,
+        conversation_id: &str,
+        action: &str,
+    ) -> Result<Option<WireConversation>, CoreError> {
+        let Some(mut convo) = self.get_conversation_raw(conversation_id) else {
+            return Ok(None);
+        };
+        if let Some(obj) = convo.as_object_mut() {
+            match action {
+                "accept" => {
+                    obj.insert("messageRequest".into(), json!(false));
+                    obj.insert("profileSharing".into(), json!(true));
+                }
+                "block" | "spam" => {
+                    obj.insert("messageRequest".into(), json!(false));
+                    obj.insert("isBlocked".into(), json!(true));
+                }
+                "delete" => {
+                    obj.insert("messageRequest".into(), json!(false));
+                    obj.insert("isArchived".into(), json!(true));
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM messages WHERE conversationId = ?1", [conversation_id]);
+                }
+                "block_and_delete" | "block_and_spam" => {
+                    obj.insert("messageRequest".into(), json!(false));
+                    obj.insert("isBlocked".into(), json!(true));
+                    obj.insert("isArchived".into(), json!(true));
+                    let _ = self
+                        .conn
+                        .execute("DELETE FROM messages WHERE conversationId = ?1", [conversation_id]);
+                }
+                _ => {}
+            }
+        }
+        self.upsert_conversation_raw(conversation_id, &convo)?;
+        Ok(self.get_conversation(conversation_id, false).ok())
+    }
+
+    /// Create a local Group v2 conversation entry with title, master key, and initial member ACIs.
+    pub fn create_group_v2_conversation(
+        &self,
+        group_id_b64: &str,
+        master_key_b64: &str,
+        title: &str,
+        member_acis: &[String],
+    ) -> Result<String, CoreError> {
+        if let Some(id) = self.find_conversation_id_by_group_id(group_id_b64) {
+            return Ok(id);
+        }
+        let cid = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        let members_v2: Vec<Value> = member_acis
+            .iter()
+            .enumerate()
+            .map(|(i, aci)| {
+                json!({
+                    "aci": aci.to_lowercase(),
+                    "role": if i == 0 { 2 } else { 1 },
+                })
+            })
+            .collect();
+        let obj = json!({
+            "id": cid,
+            "type": "group",
+            "groupId": group_id_b64,
+            "groupVersion": 2,
+            "revision": 0,
+            "masterKey": master_key_b64,
+            "name": title,
+            "membersV2": members_v2,
+            "active_at": now,
+            "timestamp": now,
+            "color": "ultramarine",
+            "unreadCount": 0,
+        });
+        self.upsert_conversation_raw(&cid, &obj)?;
+        Ok(cid)
+    }
+
+    pub fn update_group_name(&self, conversation_id: &str, title: &str) -> Result<WireConversation, CoreError> {
+        let mut convo = self
+            .get_conversation_raw(conversation_id)
+            .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
+        if let Some(obj) = convo.as_object_mut() {
+            obj.insert("name".into(), Value::String(title.trim().to_owned()));
+            let rev = obj.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            obj.insert("revision".into(), json!(rev + 1));
+        }
+        self.upsert_conversation_raw(conversation_id, &convo)?;
+        self.get_conversation(conversation_id, true)
+    }
+
+    pub fn leave_group_conversation(
+        &self,
+        conversation_id: &str,
+        our_aci: &str,
+    ) -> Result<WireConversation, CoreError> {
+        let mut convo = self
+            .get_conversation_raw(conversation_id)
+            .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
+        if let Some(obj) = convo.as_object_mut() {
+            obj.insert("left".into(), json!(true));
+            obj.insert("isArchived".into(), json!(true));
+            if let Some(arr) = obj.get_mut("membersV2").and_then(Value::as_array_mut) {
+                arr.retain(|m| {
+                    !m.get("aci")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| a.eq_ignore_ascii_case(our_aci))
+                });
+            }
+        }
+        self.upsert_conversation_raw(conversation_id, &convo)?;
+        self.get_conversation(conversation_id, true)
+    }
+
     pub fn ensure_direct_conversation(&self, service_id: &str, e164: Option<&str>) -> Result<String, CoreError> {
         if let Some(id) = self.find_conversation_id_by_service_id(service_id) {
             return Ok(id);
@@ -653,7 +888,97 @@ impl SignalDb {
             self.upsert_conversation_raw(conversation_id, &convo)?;
         }
 
+        // Start disappearing-message countdowns for any read incoming messages with expireTimer > 0.
+        self.start_expiring_in_conversation(conversation_id, now_ms());
+
         Ok(newly_read)
+    }
+
+    /// Sets `expirationStartTimestamp = now` for any message in `conversation_id` that has
+    /// `expireTimer > 0` and hasn't started its countdown yet.
+    pub fn start_expiring_in_conversation(&self, conversation_id: &str, now: u64) {
+        if !self.message_cols.contains("expireTimer")
+            || !self.message_cols.contains("expirationStartTimestamp")
+        {
+            return;
+        }
+        let mut ids = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id FROM messages
+             WHERE conversationId = ?1 AND expireTimer > 0
+               AND (expirationStartTimestamp IS NULL OR expirationStartTimestamp = 0)",
+        ) && let Ok(rows) = stmt.query_map([conversation_id], |r| r.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                ids.push(id);
+            }
+        }
+        for id in ids {
+            if let Some(mut raw) = self.get_message_raw(&id)
+                && let Some(obj) = raw.as_object_mut()
+            {
+                obj.insert("expirationStartTimestamp".into(), json!(now));
+                let _ = self.update_message_json(&id, &raw, false);
+            }
+        }
+    }
+
+    /// Deletes all locally expired disappearing messages (`expireTimer > 0` and
+    /// `expirationStartTimestamp + expireTimer * 1000 <= now`).
+    /// Returns `(message_id, conversation_id)` for every purged message.
+    pub fn purge_expired_messages(&self, now: u64) -> Result<Vec<(String, String)>, CoreError> {
+        if !self.message_cols.contains("expireTimer")
+            || !self.message_cols.contains("expirationStartTimestamp")
+        {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, conversationId FROM messages
+                 WHERE expireTimer > 0
+                   AND expirationStartTimestamp IS NOT NULL
+                   AND expirationStartTimestamp > 0
+                   AND (expirationStartTimestamp + (expireTimer * 1000)) <= ?1",
+            )
+            .map_err(|e| core_err(format!("query expired messages: {e}")))?;
+        let expired: Vec<(String, String)> = stmt
+            .query_map([now as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| core_err(format!("iter expired messages: {e}")))?
+            .flatten()
+            .collect();
+
+        if expired.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut touched_convos = HashSet::new();
+        for (mid, cid) in &expired {
+            let _ = self.conn.execute("DELETE FROM messages WHERE id = ?1", [mid]);
+            touched_convos.insert(cid.clone());
+        }
+
+        // Refresh lastMessage preview on touched conversations so deleted disappearing texts don't linger.
+        for cid in touched_convos {
+            if let Some(mut convo) = self.get_conversation_raw(&cid)
+                && let Some(obj) = convo.as_object_mut()
+            {
+                let latest_body: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT body FROM messages WHERE conversationId = ?1 ORDER BY received_at DESC LIMIT 1",
+                        [&cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                obj.insert("lastMessage".into(), Value::String(latest_body.unwrap_or_default()));
+                let _ = self.upsert_conversation_raw(&cid, &convo);
+            }
+        }
+
+        Ok(expired)
     }
 
     // -------------------------------------------------------------------------
@@ -1367,6 +1692,93 @@ impl SignalDb {
             let _ = self.upsert_conversation_raw(&cid, &c);
         }
         Ok(now_verified)
+    }
+
+    /// Set explicit verified state from `SyncMessage::Verified` (0=Default, 1=Verified, 2=Unverified).
+    pub fn set_verified_state(
+        &self,
+        service_id: &str,
+        identity_key: Option<&[u8]>,
+        state: i32,
+    ) -> Result<Option<String>, CoreError> {
+        let sid = service_id.to_lowercase();
+        let existing = self.load_identity_key(&sid);
+        let pub_bytes = identity_key
+            .filter(|b| !b.is_empty())
+            .map(|b| b.to_vec())
+            .or_else(|| existing.as_ref().map(|r| r.public_key.clone()));
+        let Some(pub_bytes) = pub_bytes else {
+            return Ok(None);
+        };
+        let verified_num = match state {
+            1 => 1, // Verified
+            2 => 2, // Unverified
+            _ => 0, // Default
+        };
+        let val = json!({
+            "id": sid,
+            "publicKey": B64.encode(&pub_bytes),
+            "firstUse": existing.as_ref().is_some_and(|r| r.first_use),
+            "timestamp": existing.as_ref().map(|r| r.timestamp.max(1)).unwrap_or_else(|| now_ms() as i64),
+            "verified": verified_num,
+            "nonblockingApproval": existing.as_ref().is_none_or(|r| r.nonblocking_approval),
+        });
+        let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO identityKeys (id, json) VALUES (?1, ?2)", params![sid, raw])
+            .map_err(|e| core_err(format!("set_verified_state: {e}")))?;
+        let cid = self.find_conversation_id_by_service_id(&sid);
+        if let Some(ref cid) = cid
+            && let Some(mut c) = self.get_conversation_raw(cid)
+            && let Some(obj) = c.as_object_mut()
+        {
+            // Signal Desktop stores verified=2 for Verified on conversations JSON.
+            obj.insert("verified".into(), json!(if verified_num == 1 { 2 } else { 0 }));
+            let _ = self.upsert_conversation_raw(cid, &c);
+        }
+        Ok(cid)
+    }
+
+    pub fn max_pre_key_id(&self, our_sid: &str) -> u32 {
+        let prefix = format!("{}:", our_sid.to_lowercase());
+        let mut max_id = 0u32;
+        if let Ok(mut stmt) = self.conn.prepare("SELECT id FROM preKeys")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                let tail = id.to_lowercase();
+                let num = tail
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&tail)
+                    .parse::<u32>()
+                    .ok();
+                if let Some(n) = num {
+                    max_id = max_id.max(n);
+                }
+            }
+        }
+        max_id
+    }
+
+    pub fn max_kyber_pre_key_id(&self, our_sid: &str) -> u32 {
+        let prefix = format!("{}:", our_sid.to_lowercase());
+        let mut max_id = 0u32;
+        if let Ok(mut stmt) = self.conn.prepare("SELECT id FROM kyberPreKeys")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                let tail = id.to_lowercase();
+                let num = tail
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&tail)
+                    .parse::<u32>()
+                    .ok();
+                if let Some(n) = num {
+                    max_id = max_id.max(n);
+                }
+            }
+        }
+        max_id
     }
 
     pub fn load_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -2229,6 +2641,59 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         .unwrap_or(0);
     let received_at = to_u64(msg.get("received_at")).unwrap_or(timestamp);
 
+    let body_ranges: Vec<WireBodyRange> = msg
+        .get("bodyRanges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let start = to_u32(r.get("start"))?;
+            let length = to_u32(r.get("length"))?;
+            if let Some(aci) = r.get("mentionAci").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let name = if idx.is_self_id(aci) {
+                    "You".to_owned()
+                } else {
+                    idx.lookup(aci)
+                        .map(resolve_conversation_title)
+                        .unwrap_or_else(|| aci.to_owned())
+                };
+                return Some(WireBodyRange {
+                    start,
+                    length,
+                    kind: BodyRangeKind::Mention,
+                    mention_aci: Some(aci.to_lowercase()),
+                    mention_name: Some(name),
+                });
+            }
+            let style_kind = match r.get("style") {
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(1) => Some(BodyRangeKind::Bold),
+                    Some(2) => Some(BodyRangeKind::Italic),
+                    Some(3) => Some(BodyRangeKind::Spoiler),
+                    Some(4) => Some(BodyRangeKind::Strikethrough),
+                    Some(5) => Some(BodyRangeKind::Monospace),
+                    _ => None,
+                },
+                Some(Value::String(s)) => match s.to_ascii_uppercase().as_str() {
+                    "BOLD" => Some(BodyRangeKind::Bold),
+                    "ITALIC" => Some(BodyRangeKind::Italic),
+                    "SPOILER" => Some(BodyRangeKind::Spoiler),
+                    "STRIKETHROUGH" => Some(BodyRangeKind::Strikethrough),
+                    "MONOSPACE" => Some(BodyRangeKind::Monospace),
+                    _ => None,
+                },
+                _ => None,
+            }?;
+            Some(WireBodyRange {
+                start,
+                length,
+                kind: style_kind,
+                mention_aci: None,
+                mention_name: None,
+            })
+        })
+        .collect();
+
     WireMessage {
         id,
         conversation_id: cid,
@@ -2240,6 +2705,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         author_name,
         author_color,
         body,
+        body_ranges,
         is_edited: msg.get("editHistory").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
         is_deleted,
         is_view_once: msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false),
@@ -2422,4 +2888,68 @@ fn opt_i64_val(n: Option<i64>) -> rusqlite::types::Value {
 
 pub fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disappearing_messages_sweeper_contacts_sync_and_message_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("ab".repeat(32)).expect("hex key");
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
+
+        // 1. Contact sync upsert
+        let cid = db
+            .upsert_contact_from_sync(
+                Some("11111111-1111-4111-8111-111111111111"),
+                Some("+15551234567"),
+                Some("Alice Sync"),
+                Some(30),
+                Some(1),
+                None,
+                None,
+            )
+            .expect("upsert contact")
+            .expect("cid");
+        let convo = db.get_conversation(&cid, false).expect("get convo");
+        assert_eq!(convo.title, "Alice Sync");
+        assert_eq!(convo.expire_timer, 30);
+        assert!(convo.is_pinned);
+
+        // 2. Disappearing message starts countdown on mark_read and is purged once elapsed
+        let msg = json!({
+            "id": "exp-msg-1",
+            "conversationId": cid,
+            "type": "incoming",
+            "body": "burn after reading",
+            "sent_at": 1_000_000u64,
+            "received_at": 1_000_000u64,
+            "sourceServiceId": "11111111-1111-4111-8111-111111111111",
+            "expireTimer": 30u64,
+            "expirationStartTimestamp": 1_000_000u64,
+        });
+        db.save_message(&msg, true).expect("save expiring msg");
+        assert!(db.purge_expired_messages(1_020_000).expect("not yet expired").is_empty());
+        let purged = db.purge_expired_messages(1_035_000).expect("purge expired");
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0].0, "exp-msg-1");
+        assert!(db.get_message_by_id("exp-msg-1").expect("lookup").is_none());
+
+        // 3. Message request accept / block actions
+        let mut raw = db.get_conversation_raw(&cid).expect("raw");
+        raw["messageRequest"] = json!(true);
+        db.upsert_conversation_raw(&cid, &raw).expect("mark request");
+        let accepted = db
+            .apply_message_request_action(&cid, "accept")
+            .expect("accept")
+            .expect("convo");
+        assert!(!accepted.is_message_request);
+        let blocked = db
+            .apply_message_request_action(&cid, "block")
+            .expect("block")
+            .expect("convo");
+        assert!(blocked.is_blocked);
+    }
 }

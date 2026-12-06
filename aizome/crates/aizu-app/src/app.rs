@@ -452,6 +452,7 @@ impl Program for AizuApp {
             .item(MenuItem::new("Search All Messages…", Msg::OpenGlobalSearch).shortcut(Shortcut::cmd('F').shift()));
 
         let convo_menu = Menu::new("Conversation")
+            .item(MenuItem::new("New Conversation…", Msg::OpenNewChat).shortcut(Shortcut::cmd('N')))
             .item(MenuItem::new("Quick Switcher…", Msg::OpenQuickSwitcher).shortcut(Shortcut::cmd('K')))
             .separator()
             .item(
@@ -812,6 +813,12 @@ impl Program for AizuApp {
                         self.state.active_group_calls.remove(&conversation_id);
                     }
                 }
+                CoreEvent::VoiceRecordingState(st) => {
+                    self.state.voice_recording = st;
+                }
+                CoreEvent::VoicePlaybackState(st) => {
+                    self.state.voice_playback = st;
+                }
                 CoreEvent::CoreError(err) => {
                     self.state.status_banner = Some((format!("Signal core notice: {err}"), true));
                 }
@@ -1137,6 +1144,49 @@ impl Program for AizuApp {
                                     blur_hash: None,
                                 })
                                 .collect();
+                            let mentions = std::mem::take(&mut self.state.active_mentions);
+                            let (wire_body, proto_ranges, _) =
+                                aizu_core::rich_text::encode_outbound_rich_text(&trimmed, &mentions);
+                            let demo_ranges: Vec<aizu_protocol::WireBodyRange> = proto_ranges
+                                .into_iter()
+                                .filter_map(|r| {
+                                    let start = r.start?;
+                                    let length = r.length?;
+                                    match r.associated_value? {
+                                        aizu_core::proto::signalservice::body_range::AssociatedValue::MentionAci(aci) => {
+                                            let name = mentions
+                                                .iter()
+                                                .find(|(_, a)| a.eq_ignore_ascii_case(&aci))
+                                                .map(|(n, _)| n.clone());
+                                            Some(aizu_protocol::WireBodyRange {
+                                                start,
+                                                length,
+                                                kind: aizu_protocol::BodyRangeKind::Mention,
+                                                mention_aci: Some(aci),
+                                                mention_name: name,
+                                            })
+                                        }
+                                        aizu_core::proto::signalservice::body_range::AssociatedValue::Style(s) => {
+                                            let kind = match s {
+                                                1 => aizu_protocol::BodyRangeKind::Bold,
+                                                2 => aizu_protocol::BodyRangeKind::Italic,
+                                                3 => aizu_protocol::BodyRangeKind::Spoiler,
+                                                4 => aizu_protocol::BodyRangeKind::Strikethrough,
+                                                5 => aizu_protocol::BodyRangeKind::Monospace,
+                                                _ => return None,
+                                            };
+                                            Some(aizu_protocol::WireBodyRange {
+                                                start,
+                                                length,
+                                                kind,
+                                                mention_aci: None,
+                                                mention_name: None,
+                                            })
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                                .collect();
                             let msg = WireMessage {
                                 id: format!("demo-sent-{}", self.state.demo_next_msg_id),
                                 conversation_id: cid.clone(),
@@ -1147,7 +1197,8 @@ impl Program for AizuApp {
                                 author_id: "demo-self".into(),
                                 author_name: "You".into(),
                                 author_color: "ultramarine".into(),
-                                body: trimmed.clone(),
+                                body: wire_body,
+                                body_ranges: demo_ranges,
                                 is_edited: false,
                                 is_deleted: false,
                                 is_view_once: false,
@@ -1174,10 +1225,17 @@ impl Program for AizuApp {
                             let paths: Vec<PathBuf> = staged.iter().map(|s| s.path.clone()).collect();
                             let temp_paths: Vec<PathBuf> =
                                 staged.into_iter().filter(|s| s.is_temp).map(|s| s.path).collect();
+                            let mentions = std::mem::take(&mut self.state.active_mentions);
                             let cid_clone = cid.clone();
                             cx.spawn(move || {
                                 let res = core
-                                    .send_message(&cid_clone, &trimmed, quote_id.as_deref(), &paths)
+                                    .send_message_with_mentions(
+                                        &cid_clone,
+                                        &trimmed,
+                                        quote_id.as_deref(),
+                                        &paths,
+                                        &mentions,
+                                    )
                                     .map_err(|e| e.to_string());
                                 for tp in temp_paths {
                                     let _ = fs::remove_file(tp);
@@ -1394,10 +1452,12 @@ impl Program for AizuApp {
                 if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
                     c.expire_timer = secs;
                 }
-                if let Some(core) = self.state.core.clone() {
+                if !self.state.options.demo
+                    && let Some(core) = self.state.core.clone()
+                {
                     cx.spawn(move || {
                         Msg::ConversationDetailLoaded(
-                            core.set_conversation_state(&conversation_id, json!({ "expireTimer": secs }))
+                            core.set_expire_timer(&conversation_id, secs as u32)
                                 .map_err(|e| e.to_string()),
                         )
                     });
@@ -1625,6 +1685,7 @@ impl Program for AizuApp {
                         local_video_enabled: with_video,
                         remote_video_enabled: is_group && with_video,
                         camera_available: true,
+                        screen_sharing: false,
                         connected_at_ms: None,
                         local_level: 0,
                         remote_level: 0,
@@ -1776,7 +1837,8 @@ impl Program for AizuApp {
             }
             Msg::ToggleCallVideo => {
                 if let Some(call) = &mut self.state.active_call {
-                    let next = !call.local_video_enabled;
+                    let next = !(call.local_video_enabled && !call.screen_sharing);
+                    call.screen_sharing = false;
                     call.local_video_enabled = next;
                     if next {
                         call.is_video_call = true;
@@ -1795,8 +1857,562 @@ impl Program for AizuApp {
                     }
                 }
             }
+            Msg::ToggleCallScreenShare => {
+                if let Some(call) = &mut self.state.active_call {
+                    let next = !call.screen_sharing;
+                    if self.state.options.demo {
+                        call.screen_sharing = next;
+                        call.local_video_enabled = next;
+                        if next {
+                            call.is_video_call = true;
+                            call.status_detail = Some("Sharing screen (demo)".into());
+                            self.state.local_video_frame = Some(generate_demo_photo(640, 360, 3));
+                        } else {
+                            call.status_detail = None;
+                            self.state.local_video_frame = None;
+                        }
+                    } else if let Some(core) = self.state.core.clone() {
+                        call.status_detail = Some(
+                            if next { "Choose screen to share…" } else { "Stopping screen share…" }.into(),
+                        );
+                        cx.spawn(move || {
+                            Msg::ActionCompleted(core.set_call_screen_sharing(next).map_err(|e| e.to_string()))
+                        });
+                    }
+                }
+            }
+            Msg::OpenCallDevices => {
+                if self.state.options.demo {
+                    let snap = self.state.media_devices.clone().unwrap_or_else(|| {
+                        aizu_protocol::MediaDevicesSnapshot {
+                            audio_inputs: vec![aizu_protocol::MediaDeviceInfo {
+                                id: "demo-mic-1".into(),
+                                name: "Built-in Microphone".into(),
+                                kind: aizu_protocol::MediaDeviceKind::AudioInput,
+                            }],
+                            audio_outputs: vec![aizu_protocol::MediaDeviceInfo {
+                                id: "demo-spk-1".into(),
+                                name: "Headphones".into(),
+                                kind: aizu_protocol::MediaDeviceKind::AudioOutput,
+                            }],
+                            video_inputs: vec![aizu_protocol::MediaDeviceInfo {
+                                id: "/dev/video0".into(),
+                                name: "Integrated Webcam (/dev/video0)".into(),
+                                kind: aizu_protocol::MediaDeviceKind::VideoInput,
+                            }],
+                            ..Default::default()
+                        }
+                    });
+                    self.state.media_devices = Some(snap.clone());
+                    self.state.overlay = Overlay::CallDevices { devices: snap };
+                } else if let Some(core) = self.state.core.clone() {
+                    let initial = self.state.media_devices.clone().unwrap_or_default();
+                    self.state.overlay = Overlay::CallDevices { devices: initial };
+                    cx.spawn(move || {
+                        Msg::MediaDevicesLoaded(core.list_media_devices().map_err(|e| e.to_string()))
+                    });
+                }
+            }
+            Msg::MediaDevicesLoaded(Ok(snap)) => {
+                self.state.media_devices = Some(snap.clone());
+                if matches!(self.state.overlay, Overlay::CallDevices { .. }) {
+                    self.state.overlay = Overlay::CallDevices { devices: snap };
+                }
+            }
+            Msg::MediaDevicesLoaded(Err(e)) => {
+                self.state.status_banner = Some((format!("Could not list devices: {e}"), true));
+            }
+            Msg::SelectMediaDevice { kind, device_id } => {
+                if self.state.options.demo {
+                    let mut snap = self.state.media_devices.clone().unwrap_or_default();
+                    match kind {
+                        aizu_protocol::MediaDeviceKind::AudioInput => snap.selected_audio_input = device_id,
+                        aizu_protocol::MediaDeviceKind::AudioOutput => snap.selected_audio_output = device_id,
+                        aizu_protocol::MediaDeviceKind::VideoInput => snap.selected_video_input = device_id,
+                    }
+                    self.state.media_devices = Some(snap.clone());
+                    self.state.overlay = Overlay::CallDevices { devices: snap };
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::MediaDevicesLoaded(
+                            core.select_media_device(kind, device_id).map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
             Msg::ToggleVideoCallExpanded => {
                 self.state.video_call_expanded = !self.state.video_call_expanded;
+            }
+
+            // New Chat, Group Management, Mentions, Spoilers, Forwarding, Message Requests, Voice Notes
+            Msg::OpenNewChat => {
+                self.state.overlay = Overlay::NewChat {
+                    tab: 0,
+                    dm_query: String::new(),
+                    group_name: String::new(),
+                    selected_member_ids: Vec::new(),
+                    creating: false,
+                    error: None,
+                };
+                cx.focus("new-chat-dm-input");
+            }
+            Msg::NewChatTab(t) => {
+                if let Overlay::NewChat { tab, error, .. } = &mut self.state.overlay {
+                    *tab = t;
+                    *error = None;
+                }
+                cx.focus(if t == 0 { "new-chat-dm-input" } else { "new-chat-group-input" });
+            }
+            Msg::NewChatDmQueryChanged(q) => {
+                if let Overlay::NewChat { dm_query, error, .. } = &mut self.state.overlay {
+                    *dm_query = q;
+                    *error = None;
+                }
+            }
+            Msg::NewChatGroupNameChanged(name) => {
+                if let Overlay::NewChat { group_name, error, .. } = &mut self.state.overlay {
+                    *group_name = name;
+                    *error = None;
+                }
+            }
+            Msg::NewChatToggleMember(cid) => {
+                if let Overlay::NewChat { selected_member_ids, error, .. } = &mut self.state.overlay {
+                    if let Some(pos) = selected_member_ids.iter().position(|id| id == &cid) {
+                        selected_member_ids.remove(pos);
+                    } else {
+                        selected_member_ids.push(cid);
+                    }
+                    *error = None;
+                }
+            }
+            Msg::NewChatSubmit => {
+                let params = if let Overlay::NewChat {
+                    tab,
+                    dm_query,
+                    group_name,
+                    selected_member_ids,
+                    creating,
+                    error,
+                } = &mut self.state.overlay
+                {
+                    if *creating {
+                        None
+                    } else {
+                        *creating = true;
+                        *error = None;
+                        Some((*tab, dm_query.clone(), group_name.clone(), selected_member_ids.clone()))
+                    }
+                } else {
+                    None
+                };
+                if let Some((tab, dm_query, group_name, selected_members)) = params {
+                    if self.state.options.demo {
+                        self.state.demo_next_msg_id += 1;
+                        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        let convo = if tab == 0 {
+                            let label = dm_query.trim().trim_start_matches('@').to_owned();
+                            aizu_protocol::WireConversation {
+                                id: format!("demo-dm-{}", self.state.demo_next_msg_id),
+                                kind: aizu_protocol::ConversationKind::Private,
+                                title: label.clone(),
+                                profile_name: Some(label.clone()),
+                                username: label.contains('.').then_some(label),
+                                e164: None,
+                                aci: Some(format!("demo-aci-{}", self.state.demo_next_msg_id)),
+                                color: "ultramarine".into(),
+                                avatar_path: None,
+                                avatar_key: None,
+                                avatar_size: None,
+                                avatar_version: None,
+                                unread_count: 0,
+                                marked_unread: false,
+                                is_pinned: false,
+                                is_archived: false,
+                                is_muted: false,
+                                mute_expires_at: None,
+                                is_blocked: false,
+                                is_verified: false,
+                                is_note_to_self: false,
+                                is_message_request: false,
+                                expire_timer: 0,
+                                last_message: None,
+                                last_message_timestamp: Some(now_ms),
+                                last_message_status: None,
+                                last_message_author: None,
+                                draft: None,
+                                draft_timestamp: None,
+                                active_at: Some(now_ms),
+                                member_count: 0,
+                                about: None,
+                                about_emoji: None,
+                                members: None,
+                                typing_users: vec![],
+                            }
+                        } else {
+                            let mut members = vec![aizu_protocol::WireGroupMember {
+                                id: "demo-self".into(),
+                                name: "You".into(),
+                                role: "admin".into(),
+                                aci: Some("demo-self".into()),
+                                e164: None,
+                                color: "ultramarine".into(),
+                                avatar_path: None,
+                            }];
+                            for mid in &selected_members {
+                                if let Some(c) = self.state.conversations.iter().find(|c| &c.id == mid) {
+                                    members.push(aizu_protocol::WireGroupMember {
+                                        id: c.id.clone(),
+                                        name: c.title.clone(),
+                                        role: "member".into(),
+                                        aci: c.aci.clone(),
+                                        e164: c.e164.clone(),
+                                        color: c.color.clone(),
+                                        avatar_path: c.avatar_path.clone(),
+                                    });
+                                }
+                            }
+                            let count = members.len() as u32;
+                            aizu_protocol::WireConversation {
+                                id: format!("demo-grp-{}", self.state.demo_next_msg_id),
+                                kind: aizu_protocol::ConversationKind::Group,
+                                title: group_name.trim().to_owned(),
+                                profile_name: None,
+                                username: None,
+                                e164: None,
+                                aci: None,
+                                color: "teal".into(),
+                                avatar_path: None,
+                                avatar_key: None,
+                                avatar_size: None,
+                                avatar_version: None,
+                                unread_count: 0,
+                                marked_unread: false,
+                                is_pinned: false,
+                                is_archived: false,
+                                is_muted: false,
+                                mute_expires_at: None,
+                                is_blocked: false,
+                                is_verified: false,
+                                is_note_to_self: false,
+                                is_message_request: false,
+                                expire_timer: 0,
+                                last_message: None,
+                                last_message_timestamp: Some(now_ms),
+                                last_message_status: None,
+                                last_message_author: None,
+                                draft: None,
+                                draft_timestamp: None,
+                                active_at: Some(now_ms),
+                                member_count: count,
+                                about: None,
+                                about_emoji: None,
+                                members: Some(members),
+                                typing_users: vec![],
+                            }
+                        };
+                        cx.send(Msg::NewChatCreated(Ok(convo)));
+                    } else if let Some(core) = self.state.core.clone() {
+                        cx.spawn(move || {
+                            let res = if tab == 0 {
+                                core.start_dm_conversation(&dm_query)
+                            } else {
+                                core.create_group_conversation(&group_name, &selected_members)
+                            };
+                            Msg::NewChatCreated(res.map_err(|e| e.to_string()))
+                        });
+                    }
+                }
+            }
+            Msg::NewChatCreated(Ok(convo)) => {
+                let id = convo.id.clone();
+                self.upsert_conversation(convo);
+                self.state.overlay = Overlay::None;
+                self.select_conversation(id, cx);
+                self.update_window_title(cx);
+            }
+            Msg::NewChatCreated(Err(e)) => {
+                if let Overlay::NewChat { creating, error, .. } = &mut self.state.overlay {
+                    *creating = false;
+                    *error = Some(e);
+                } else {
+                    self.state.status_banner = Some((format!("Could not start conversation: {e}"), true));
+                }
+            }
+            Msg::OpenForwardMessage(message_id) => {
+                self.state.overlay = Overlay::ForwardMessage {
+                    message_id,
+                    query: String::new(),
+                };
+                cx.focus("forward-search-input");
+            }
+            Msg::ForwardQueryChanged(q) => {
+                if let Overlay::ForwardMessage { query, .. } = &mut self.state.overlay {
+                    *query = q;
+                }
+            }
+            Msg::ConfirmForwardMessage { message_id, target_conversation_id } => {
+                self.state.overlay = Overlay::None;
+                if self.state.options.demo {
+                    let src_body = self
+                        .state
+                        .messages
+                        .values()
+                        .flatten()
+                        .find(|m| m.id == message_id)
+                        .map(|m| m.body.clone())
+                        .unwrap_or_default();
+                    self.state.demo_next_msg_id += 1;
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let fwd = WireMessage {
+                        id: format!("demo-fwd-{}", self.state.demo_next_msg_id),
+                        conversation_id: target_conversation_id.clone(),
+                        timestamp: now_ms,
+                        received_at: now_ms,
+                        server_timestamp: Some(now_ms),
+                        kind: MessageKind::Outgoing,
+                        author_id: "demo-self".into(),
+                        author_name: "You".into(),
+                        author_color: "ultramarine".into(),
+                        body: src_body.clone(),
+                        body_ranges: vec![],
+                        is_edited: false,
+                        is_deleted: false,
+                        is_view_once: false,
+                        expire_timer: 0,
+                        expiration_start_timestamp: None,
+                        status: Some(MessageStatus::Delivered),
+                        error_text: None,
+                        quote: None,
+                        reactions: vec![],
+                        attachments: vec![],
+                        link_previews: vec![],
+                        sticker_emoji: None,
+                        is_sticker: false,
+                        has_story_reply: false,
+                    };
+                    self.upsert_message(fwd, cx);
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == target_conversation_id) {
+                        c.last_message = Some(src_body);
+                        c.last_message_timestamp = Some(now_ms);
+                        c.active_at = Some(now_ms);
+                    }
+                    self.select_conversation(target_conversation_id, cx);
+                } else if let Some(core) = self.state.core.clone() {
+                    let target = target_conversation_id.clone();
+                    cx.spawn(move || {
+                        let res = core
+                            .forward_message(&message_id, &target)
+                            .map_err(|e| e.to_string());
+                        Msg::MessageSent { conversation_id: target, result: res }
+                    });
+                    self.select_conversation(target_conversation_id, cx);
+                }
+            }
+            Msg::InsertMention { display_name, aci } => {
+                let current = self.state.composer.text().to_owned();
+                let next = if let Some(at_idx) = current.rfind('@') {
+                    format!("{}@{display_name} ", &current[..at_idx])
+                } else {
+                    format!("{current}@{display_name} ")
+                };
+                self.state.composer.set_text(&next);
+                if !self.state.active_mentions.iter().any(|(n, a)| n == &display_name && a == &aci) {
+                    self.state.active_mentions.push((display_name, aci));
+                }
+                cx.focus("composer-input");
+            }
+            Msg::RevealSpoiler(message_id) => {
+                self.state.revealed_spoilers.insert(message_id);
+            }
+            Msg::RespondMessageRequest { conversation_id, action } => {
+                if self.state.options.demo {
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
+                        c.is_message_request = false;
+                        if action == "block" || action == "block_and_delete" {
+                            c.is_blocked = true;
+                        }
+                        if action == "delete" || action == "block_and_delete" {
+                            c.is_archived = true;
+                        }
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.respond_message_request(&conversation_id, &action)
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::StartGroupRename => {
+                if let Some(convo) = self.state.active_conversation() {
+                    self.state.group_rename_draft = Some(convo.title.clone());
+                }
+            }
+            Msg::GroupRenameChanged(name) => {
+                self.state.group_rename_draft = Some(name);
+            }
+            Msg::CancelGroupRename => {
+                self.state.group_rename_draft = None;
+            }
+            Msg::CommitGroupRename(conversation_id) => {
+                let title = self.state.group_rename_draft.take().unwrap_or_default();
+                if title.trim().is_empty() {
+                    return;
+                }
+                if self.state.options.demo {
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
+                        c.title = title.trim().to_owned();
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.update_group_name(&conversation_id, &title)
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::LeaveGroup(conversation_id) => {
+                self.state.group_rename_draft = None;
+                if self.state.options.demo {
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == conversation_id) {
+                        c.is_archived = true;
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ConversationDetailLoaded(
+                            core.leave_group(&conversation_id).map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::StartVoiceRecording => {
+                if self.state.options.demo {
+                    self.state.voice_recording = aizu_protocol::VoiceRecordingState {
+                        active: true,
+                        duration_ms: 1400,
+                        levels: vec![18, 42, 65, 50, 74, 30, 58],
+                    };
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ActionCompleted(core.start_voice_recording().map(|_| ()).map_err(|e| e.to_string()))
+                    });
+                }
+            }
+            Msg::FinishVoiceRecording => {
+                let Some(cid) = self.state.active_conversation_id.clone() else {
+                    self.state.voice_recording = Default::default();
+                    return;
+                };
+                if self.state.options.demo {
+                    let dur = self.state.voice_recording.duration_ms.max(1200);
+                    self.state.voice_recording = Default::default();
+                    self.state.demo_next_msg_id += 1;
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let msg = WireMessage {
+                        id: format!("demo-vn-{}", self.state.demo_next_msg_id),
+                        conversation_id: cid.clone(),
+                        timestamp: now_ms,
+                        received_at: now_ms,
+                        server_timestamp: Some(now_ms),
+                        kind: MessageKind::Outgoing,
+                        author_id: "demo-self".into(),
+                        author_name: "You".into(),
+                        author_color: "ultramarine".into(),
+                        body: String::new(),
+                        body_ranges: vec![],
+                        is_edited: false,
+                        is_deleted: false,
+                        is_view_once: false,
+                        expire_timer: 0,
+                        expiration_start_timestamp: None,
+                        status: Some(MessageStatus::Delivered),
+                        error_text: None,
+                        quote: None,
+                        reactions: vec![],
+                        attachments: vec![WireAttachment {
+                            index: 0,
+                            content_type: "audio/ogg; codecs=opus".into(),
+                            file_name: Some("voice-note.ogg".into()),
+                            size: 12_400,
+                            width: None,
+                            height: None,
+                            caption: None,
+                            is_voice_note: true,
+                            duration_ms: Some(dur),
+                            path: None,
+                            thumbnail_path: None,
+                            local_key: None,
+                            version: Some(2),
+                            pending: false,
+                            blur_hash: None,
+                        }],
+                        link_previews: vec![],
+                        sticker_emoji: None,
+                        is_sticker: false,
+                        has_story_reply: false,
+                    };
+                    self.upsert_message(msg, cx);
+                } else if let Some(core) = self.state.core.clone() {
+                    self.state.voice_recording = Default::default();
+                    cx.spawn(move || {
+                        let res = core
+                            .finish_voice_recording_and_send(&cid)
+                            .map_err(|e| e.to_string());
+                        Msg::MessageSent { conversation_id: cid, result: res }
+                    });
+                }
+            }
+            Msg::CancelVoiceRecording => {
+                self.state.voice_recording = Default::default();
+                if !self.state.options.demo
+                    && let Some(core) = self.state.core.clone()
+                {
+                    cx.spawn(move || {
+                        core.cancel_voice_recording();
+                        Msg::ActionCompleted(Ok(()))
+                    });
+                }
+            }
+            Msg::ToggleVoicePlayback { message_id, attachment_index } => {
+                if self.state.options.demo {
+                    let toggle_pause = self.state.voice_playback.as_ref().is_some_and(|vp| {
+                        vp.message_id == message_id && vp.attachment_index == attachment_index
+                    });
+                    if toggle_pause {
+                        if let Some(vp) = &mut self.state.voice_playback {
+                            vp.playing = !vp.playing;
+                        }
+                    } else {
+                        self.state.voice_playback = Some(aizu_protocol::VoicePlaybackState {
+                            message_id,
+                            attachment_index,
+                            playing: true,
+                            position_ms: 400,
+                            duration_ms: 4200,
+                        });
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || {
+                        Msg::ActionCompleted(
+                            core.toggle_voice_playback(&message_id, attachment_index)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Msg::StopVoicePlayback => {
+                self.state.voice_playback = None;
+                if !self.state.options.demo
+                    && let Some(core) = self.state.core.clone()
+                {
+                    cx.spawn(move || {
+                        core.stop_voice_playback();
+                        Msg::ActionCompleted(Ok(()))
+                    });
+                }
             }
 
             // Overlays & Global Actions

@@ -416,7 +416,90 @@ fn group_call_multi_participant_stage_and_active_banner() {
     assert!(h.program().state.video_call_expanded);
     h.send(Msg::ToggleCallMute);
     assert!(h.program().state.active_call.as_ref().unwrap().muted);
+
+    // Screen sharing toggle & Call Devices picker work cleanly on active calls.
+    h.send(Msg::ToggleCallScreenShare);
+    assert!(h.program().state.active_call.as_ref().unwrap().screen_sharing);
+    h.send(Msg::OpenCallDevices);
+    assert!(matches!(h.program().state.overlay, Overlay::CallDevices { .. }));
+    h.send(Msg::SelectMediaDevice {
+        kind: aizu_protocol::MediaDeviceKind::AudioInput,
+        device_id: Some("demo-mic-1".into()),
+    });
+    assert_eq!(
+        h.program().state.media_devices.as_ref().unwrap().selected_audio_input.as_deref(),
+        Some("demo-mic-1")
+    );
+    h.send(Msg::CloseOverlay);
+
     h.send(Msg::HangupCall(call_id));
     assert!(h.program().state.active_call.is_none());
     assert!(h.program().state.participant_video_frames.is_empty());
+}
+
+#[test]
+fn new_chat_rich_text_mentions_forwarding_and_voice_notes() {
+    let (mut h, w) = demo_harness();
+
+    // 1. Create a new Group via New Chat modal
+    let first_dm = h
+        .program()
+        .state
+        .conversations
+        .iter()
+        .find(|c| c.kind == aizu_protocol::ConversationKind::Private && !c.is_note_to_self)
+        .expect("demo private chat")
+        .id
+        .clone();
+    h.send(Msg::OpenNewChat);
+    h.send(Msg::NewChatTab(1));
+    h.send(Msg::NewChatGroupNameChanged("Field Ops".into()));
+    h.send(Msg::NewChatToggleMember(first_dm.clone()));
+    h.send(Msg::NewChatSubmit);
+    let grp_id = h.program().state.active_conversation_id.clone().expect("active group");
+    assert_eq!(h.program().state.active_conversation().unwrap().title, "Field Ops");
+
+    // 2. Rename group in Inspector
+    h.send(Msg::StartGroupRename);
+    h.send(Msg::GroupRenameChanged("Field Ops Alpha".into()));
+    h.send(Msg::CommitGroupRename(grp_id));
+    assert_eq!(h.program().state.active_conversation().unwrap().title, "Field Ops Alpha");
+
+    // 3. Send message with @mention + bold + spoiler, then click to reveal spoiler
+    h.send(Msg::InsertMention {
+        display_name: "Elena Rostova".into(),
+        aci: "demo-aci-elena".into(),
+    });
+    let current = h.program().state.composer.text().to_owned();
+    h.program_mut()
+        .state
+        .composer
+        .set_text(&format!("{current}**urgent** ||topsecret||"));
+    h.send(Msg::ComposerSubmit);
+    let sent = h.program().state.active_messages().last().expect("sent rich msg").clone();
+    assert_eq!(sent.body_ranges.len(), 3);
+    assert!(h.texts(w).iter().any(|t| t.contains("@Elena Rostova")));
+    h.send(Msg::RevealSpoiler(sent.id.clone()));
+    assert!(h.program().state.revealed_spoilers.contains(&sent.id));
+
+    // 4. Forward message to another conversation
+    h.send(Msg::OpenForwardMessage(sent.id.clone()));
+    assert!(matches!(h.program().state.overlay, Overlay::ForwardMessage { .. }));
+    h.send(Msg::ConfirmForwardMessage {
+        message_id: sent.id,
+        target_conversation_id: first_dm.clone(),
+    });
+    assert_eq!(h.program().state.active_conversation_id.as_deref(), Some(first_dm.as_str()));
+
+    // 5. Record and send a voice note, then toggle inline playback
+    h.send(Msg::StartVoiceRecording);
+    assert!(h.program().state.voice_recording.active);
+    h.send(Msg::FinishVoiceRecording);
+    assert!(!h.program().state.voice_recording.active);
+    let vn = h.program().state.active_messages().last().expect("voice note msg").clone();
+    assert!(vn.attachments.first().is_some_and(|a| a.is_voice_note));
+    h.send(Msg::ToggleVoicePlayback { message_id: vn.id.clone(), attachment_index: 0 });
+    assert!(h.program().state.voice_playback.as_ref().is_some_and(|p| p.playing));
+    h.send(Msg::ToggleVoicePlayback { message_id: vn.id, attachment_index: 0 });
+    assert!(h.program().state.voice_playback.as_ref().is_some_and(|p| !p.playing));
 }

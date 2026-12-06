@@ -35,6 +35,8 @@ use tokio::sync::mpsc;
 use crate::call::audio::{
     OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder, PipeWireCallAudio,
 };
+use crate::call::devices::SelectedMediaDevices;
+use crate::call::screencast::ScreenCastCapture;
 use crate::call::ice::{
     CandidateKind, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE, build_ice_binding_request,
     build_ice_binding_response, compute_priority, is_stun_packet, parse_stun_message,
@@ -391,6 +393,8 @@ pub enum GroupCallCmd {
     RemoteLeaving {
         demux_id: u32,
     },
+    SetScreenSharing(bool),
+    SwitchDevices(SelectedMediaDevices),
     Leave,
 }
 
@@ -445,6 +449,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
         args.mgr.emit_core_error(msg);
     };
 
+    let screen_sharing_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let screen_sharing_snap = Arc::clone(&screen_sharing_flag);
+
     let emit_snapshot = |phase: CallPhase,
                          muted: bool,
                          local_video_enabled: bool,
@@ -498,6 +505,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
             local_video_enabled,
             remote_video_enabled: remote_map.values().any(|r| r.video_enabled),
             camera_available,
+            screen_sharing: screen_sharing_snap.load(std::sync::atomic::Ordering::Relaxed),
             connected_at_ms,
             local_level,
             remote_level,
@@ -649,14 +657,21 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     .await;
     broadcast_group_call_update(&args.net, &args.creds, &args.group, &era_id).await;
 
-    // Local audio + optional camera capture
+    // Local audio + optional camera / Wayland screencast capture
+    let mut selected_devices = args.mgr.selected_devices();
     let mut muted = false;
     let mut local_video_enabled = false;
     let mut camera_available = true;
     let mut camera: Option<CameraCapture> = None;
+    let mut screencast: Option<ScreenCastCapture> = None;
     let mut vp8_enc: Option<Vp8Encoder> = None;
     if args.start_with_video {
-        if let Some(cam) = CameraCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS) {
+        if let Some(cam) = CameraCapture::start_device(
+            selected_devices.video_input.as_deref(),
+            DEFAULT_VIDEO_WIDTH,
+            DEFAULT_VIDEO_HEIGHT,
+            DEFAULT_VIDEO_FPS,
+        ) {
             vp8_enc = Vp8Encoder::new(cam.width, cam.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
             camera = Some(cam);
             local_video_enabled = true;
@@ -724,9 +739,18 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                 }
                 Some(GroupCallCmd::SetVideoEnabled(enabled)) => {
+                    if let Some(mut sc) = screencast.take() {
+                        sc.stop();
+                    }
+                    screen_sharing_flag.store(false, std::sync::atomic::Ordering::Relaxed);
                     if enabled {
                         if camera.is_none() {
-                            if let Some(cam) = CameraCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS) {
+                            if let Some(cam) = CameraCapture::start_device(
+                                selected_devices.video_input.as_deref(),
+                                DEFAULT_VIDEO_WIDTH,
+                                DEFAULT_VIDEO_HEIGHT,
+                                DEFAULT_VIDEO_FPS,
+                            ) {
                                 camera_available = true;
                                 vp8_enc = Vp8Encoder::new(cam.width, cam.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
                                 camera = Some(cam);
@@ -757,6 +781,81 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         Some(&era_id), local_demux_id, &remotes,
                         if enabled && !camera_available { Some("No camera detected".into()) } else { None },
                     );
+                }
+                Some(GroupCallCmd::SetScreenSharing(enabled)) => {
+                    let detail = if enabled {
+                        if let Some(mut cam) = camera.take() {
+                            cam.stop();
+                        }
+                        if let Some(mut sc) = screencast.take() {
+                            sc.stop();
+                        }
+                        match ScreenCastCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS).await {
+                            Ok(sc) => {
+                                vp8_enc = Vp8Encoder::new(sc.width, sc.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                                screencast = Some(sc);
+                                screen_sharing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                local_video_enabled = true;
+                                force_keyframe = true;
+                                Some("Sharing screen".into())
+                            }
+                            Err(e) => {
+                                screen_sharing_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                                Some(e)
+                            }
+                        }
+                    } else {
+                        if let Some(mut sc) = screencast.take() {
+                            sc.stop();
+                        }
+                        screen_sharing_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                        if camera.is_none() {
+                            local_video_enabled = false;
+                        }
+                        None
+                    };
+                    if let Some(addr) = sfu_addr {
+                        send_d2d_heartbeat(
+                            &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
+                            local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                        ).await;
+                    }
+                    emit_snapshot(
+                        phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
+                        Some(&era_id), local_demux_id, &remotes, detail,
+                    );
+                }
+                Some(GroupCallCmd::SwitchDevices(devs)) => {
+                    let audio_changed = devs.audio_input != selected_devices.audio_input
+                        || devs.audio_output != selected_devices.audio_output;
+                    let cam_changed = devs.video_input != selected_devices.video_input;
+                    selected_devices = devs;
+                    if audio_changed && audio_io.is_some() {
+                        if let Some(mut old) = audio_io.take() {
+                            old.stop();
+                        }
+                        let io = PipeWireCallAudio::start_with_devices(
+                            &args.group.group_name,
+                            selected_devices.audio_input.as_deref(),
+                            selected_devices.audio_output.as_deref(),
+                        );
+                        io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
+                        audio_io = Some(io);
+                    }
+                    if cam_changed && camera.is_some() && screencast.is_none() {
+                        if let Some(mut old) = camera.take() {
+                            old.stop();
+                        }
+                        if let Some(cam) = CameraCapture::start_device(
+                            selected_devices.video_input.as_deref(),
+                            DEFAULT_VIDEO_WIDTH,
+                            DEFAULT_VIDEO_HEIGHT,
+                            DEFAULT_VIDEO_FPS,
+                        ) {
+                            camera = Some(cam);
+                            force_keyframe = true;
+                        }
+                    }
                 }
                 Some(GroupCallCmd::RemoteMediaKey { sender_sid, demux_id, ratchet_counter, secret }) => {
                     frame_crypto.add_receive_secret(demux_id, ratchet_counter, secret);
@@ -859,9 +958,14 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     }
                 }
 
-                // 3. Local self-view camera + E2EE VP8 video publish to SFU.
+                // 3. Local self-view camera / Wayland screencast + E2EE VP8 video publish to SFU.
+                let captured_opt = if let Some(sc) = screencast.as_ref() {
+                    sc.take_latest()
+                } else {
+                    camera.as_ref().and_then(CameraCapture::take_latest)
+                };
                 if local_video_enabled
-                    && let Some(captured) = camera.as_ref().and_then(CameraCapture::take_latest)
+                    && let Some(captured) = captured_opt
                 {
                     args.mgr.emit_video_frame(WireVideoFrame {
                         call_id: args.call_id,
@@ -972,7 +1076,11 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     phase = CallPhase::Connected;
                                     connected_at_ms.get_or_insert_with(now_ms);
                                     if audio_io.is_none() {
-                                        let io = PipeWireCallAudio::start(&args.group.group_name);
+                                        let io = PipeWireCallAudio::start_with_devices(
+                                            &args.group.group_name,
+                                            selected_devices.audio_input.as_deref(),
+                                            selected_devices.audio_output.as_deref(),
+                                        );
                                         io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                                         audio_io = Some(io);
                                     }
