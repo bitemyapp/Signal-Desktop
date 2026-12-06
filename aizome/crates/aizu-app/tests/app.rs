@@ -502,4 +502,53 @@ fn new_chat_rich_text_mentions_forwarding_and_voice_notes() {
     assert!(h.program().state.voice_playback.as_ref().is_some_and(|p| p.playing));
     h.send(Msg::ToggleVoicePlayback { message_id: vn.id, attachment_index: 0 });
     assert!(h.program().state.voice_playback.as_ref().is_some_and(|p| !p.playing));
+
+    // 6. Conversation switch clears composer mentions & group rename draft, while
+    // an in-progress voice recording still delivers to the chat where it started.
+    let other_cid = h
+        .program()
+        .state
+        .conversations
+        .iter()
+        .find(|c| c.id != first_dm)
+        .expect("second demo chat")
+        .id
+        .clone();
+    h.send(Msg::InsertMention {
+        display_name: "Elena Rostova".into(),
+        aci: "demo-aci-elena".into(),
+    });
+    h.send(Msg::StartGroupRename);
+    h.send(Msg::StartVoiceRecording);
+    assert!(!h.program().state.active_mentions.is_empty());
+    assert!(h.program().state.group_rename_draft.is_some());
+
+    h.send(Msg::SelectConversation(other_cid.clone()));
+    assert!(h.program().state.active_mentions.is_empty());
+    assert!(h.program().state.group_rename_draft.is_none());
+
+    let before_first = h.program().state.messages.get(&first_dm).map_or(0, Vec::len);
+    let before_other = h.program().state.messages.get(&other_cid).map_or(0, Vec::len);
+    h.send(Msg::FinishVoiceRecording);
+    assert_eq!(h.program().state.messages.get(&first_dm).map_or(0, Vec::len), before_first + 1);
+    assert_eq!(h.program().state.messages.get(&other_cid).map_or(0, Vec::len), before_other);
+
+    // 7. A spoiler covering an @mention produces both Mention + Spoiler ranges and renders cleanly!
+    h.send(Msg::InsertMention {
+        display_name: "SecretPerson".into(),
+        aci: "demo-aci-secret".into(),
+    });
+    h.program_mut()
+        .state
+        .composer
+        .set_text("||@SecretPerson||");
+    h.send(Msg::ComposerSubmit);
+    let spoiler_mention = h.program().state.active_messages().last().expect("spoiler mention").clone();
+    assert!(spoiler_mention.body_ranges.iter().any(|r| r.kind == aizu_protocol::BodyRangeKind::Mention));
+    assert!(spoiler_mention.body_ranges.iter().any(|r| r.kind == aizu_protocol::BodyRangeKind::Spoiler));
+    assert!(!h.texts(w).iter().any(|t| t.contains("SecretPerson")));
+    h.render(w, 1.0);
+    h.send(Msg::RevealSpoiler(spoiler_mention.id.clone()));
+    assert!(h.program().state.revealed_spoilers.contains(&spoiler_mention.id));
+    h.render(w, 1.0);
 }

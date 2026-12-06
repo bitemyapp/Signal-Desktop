@@ -257,6 +257,8 @@ impl AizuApp {
         self.state.active_conversation_id = Some(id.clone());
         self.state.composer = EditorContent::new(&next_draft);
         self.state.composer_mode = ComposerMode::Normal;
+        self.state.active_mentions.clear();
+        self.state.group_rename_draft = None;
         self.state.staged_attachments.clear();
         self.state.emoji_popover_open = false;
         self.state.unseen_while_scrolled_up = 0;
@@ -2288,6 +2290,7 @@ impl Program for AizuApp {
                 }
             }
             Msg::StartVoiceRecording => {
+                self.state.voice_recording_conversation_id = self.state.active_conversation_id.clone();
                 if self.state.options.demo {
                     self.state.voice_recording = aizu_protocol::VoiceRecordingState {
                         active: true,
@@ -2301,7 +2304,12 @@ impl Program for AizuApp {
                 }
             }
             Msg::FinishVoiceRecording => {
-                let Some(cid) = self.state.active_conversation_id.clone() else {
+                let Some(cid) = self
+                    .state
+                    .voice_recording_conversation_id
+                    .take()
+                    .or_else(|| self.state.active_conversation_id.clone())
+                else {
                     self.state.voice_recording = Default::default();
                     return;
                 };
@@ -2366,6 +2374,7 @@ impl Program for AizuApp {
             }
             Msg::CancelVoiceRecording => {
                 self.state.voice_recording = Default::default();
+                self.state.voice_recording_conversation_id = None;
                 if !self.state.options.demo
                     && let Some(core) = self.state.core.clone()
                 {

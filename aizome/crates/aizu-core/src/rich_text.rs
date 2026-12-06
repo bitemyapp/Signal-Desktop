@@ -42,7 +42,9 @@ pub fn parse_contacts_sync_stream(bytes: &[u8]) -> Vec<SyncedContactEntry> {
         let Some(len_u64) = read_varint(bytes, &mut pos) else {
             break;
         };
-        let len = len_u64 as usize;
+        let Ok(len) = usize::try_from(len_u64) else {
+            break;
+        };
         if len == 0 || pos.saturating_add(len) > bytes.len() {
             break;
         }
@@ -123,6 +125,47 @@ pub fn proto_body_ranges_to_json(ranges: &[BodyRange]) -> Vec<Value> {
 ///
 /// And replaces each `@DisplayName` matching `mentions` with `U+FFFC` + a `MentionAci` `BodyRange`
 /// using exact UTF-16 code-unit offsets (matching Signal iOS/Android/Desktop).
+/// Append `text` to `out`, substituting `@DisplayName` tokens matching `sorted_mentions`
+/// with `U+FFFC` + `MentionAci` `BodyRange`s using UTF-16 code-unit offsets.
+fn append_text_with_mentions(
+    text: &str,
+    sorted_mentions: &[(&str, &str)],
+    out: &mut String,
+    ranges: &mut Vec<BodyRange>,
+    utf16_pos: &mut u32,
+) {
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with('@') {
+            let after_at = &rest[1..];
+            if let Some((name, aci)) = sorted_mentions.iter().find(|(n, _)| {
+                if !after_at.starts_with(*n) {
+                    return false;
+                }
+                let next_ch = after_at[n.len()..].chars().next();
+                next_ch.is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            }) {
+                out.push(MENTION_PLACEHOLDER);
+                ranges.push(BodyRange {
+                    start: Some(*utf16_pos),
+                    length: Some(1),
+                    associated_value: Some(signalservice::body_range::AssociatedValue::MentionAci(
+                        aci.to_lowercase(),
+                    )),
+                });
+                *utf16_pos += 1;
+                i += 1 + name.len();
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        *utf16_pos += ch.len_utf16() as u32;
+        i += ch.len_utf8();
+    }
+}
+
 pub fn encode_outbound_rich_text(
     input: &str,
     mentions: &[(String, String)],
@@ -170,6 +213,7 @@ pub fn encode_outbound_rich_text(
         }
 
         // 2. Check for inline style delimiters: **, ~~, ||, `, *
+        let prev_char = input[..i].chars().next_back();
         let style_match: Option<(&str, i32)> = if rest.starts_with("**") {
             Some(("**", signalservice::body_range::Style::Bold as i32))
         } else if rest.starts_with("~~") {
@@ -178,7 +222,7 @@ pub fn encode_outbound_rich_text(
             Some(("||", signalservice::body_range::Style::Spoiler as i32))
         } else if rest.starts_with('`') {
             Some(("`", signalservice::body_range::Style::Monospace as i32))
-        } else if rest.starts_with('*') {
+        } else if rest.starts_with('*') && prev_char.is_none_or(|c| !c.is_alphanumeric()) {
             Some(("*", signalservice::body_range::Style::Italic as i32))
         } else {
             None
@@ -191,26 +235,46 @@ pub fn encode_outbound_rich_text(
                 && rel_end > 0
             {
                 let inner = &input[inner_start..inner_start + rel_end];
-                // Avoid accidental spans across double newlines or leading/trailing whitespace for single `*`.
+                let after_close = input[inner_start + rel_end + delim.len()..].chars().next();
+                // Keep delimiter matching conservative so plain expressions like
+                // `2*3 + 4*5` or `a || b || c` are never corrupted.
                 let valid = if delim == "*" {
                     !inner.starts_with(char::is_whitespace)
                         && !inner.ends_with(char::is_whitespace)
                         && !inner.contains('\n')
-                } else {
+                        && after_close.is_none_or(|c| !c.is_alphanumeric())
+                } else if delim == "`" {
                     !inner.contains("\n\n")
+                } else {
+                    !inner.starts_with(char::is_whitespace)
+                        && !inner.ends_with(char::is_whitespace)
+                        && !inner.contains("\n\n")
                 };
                 if valid {
                     let start_u16 = utf16_pos;
-                    let len_u16 = inner.encode_utf16().count() as u32;
-                    out.push_str(inner);
-                    utf16_pos += len_u16;
-                    ranges.push(BodyRange {
-                        start: Some(start_u16),
-                        length: Some(len_u16),
-                        associated_value: Some(signalservice::body_range::AssociatedValue::Style(
-                            style_val,
-                        )),
-                    });
+                    if delim == "`" {
+                        let len_u16 = inner.encode_utf16().count() as u32;
+                        out.push_str(inner);
+                        utf16_pos += len_u16;
+                    } else {
+                        append_text_with_mentions(
+                            inner,
+                            &sorted_mentions,
+                            &mut out,
+                            &mut ranges,
+                            &mut utf16_pos,
+                        );
+                    }
+                    let len_u16 = utf16_pos.saturating_sub(start_u16);
+                    if len_u16 > 0 {
+                        ranges.push(BodyRange {
+                            start: Some(start_u16),
+                            length: Some(len_u16),
+                            associated_value: Some(signalservice::body_range::AssociatedValue::Style(
+                                style_val,
+                            )),
+                        });
+                    }
                     i = inner_start + rel_end + delim.len();
                     continue;
                 }
@@ -249,6 +313,39 @@ mod tests {
         assert_eq!(ranges[2].length, Some(4));
         assert_eq!(ranges[3].start, Some(13)); // "secret"
         assert_eq!(ranges[3].length, Some(6));
+    }
+
+    #[test]
+    fn outbound_rich_text_preserves_math_logical_or_and_mentions_inside_styles() {
+        let (b1, r1, _) = encode_outbound_rich_text("2*3 + 4*5", &[]);
+        assert_eq!(b1, "2*3 + 4*5");
+        assert!(r1.is_empty());
+
+        let (b2, r2, _) = encode_outbound_rich_text("a || b || c", &[]);
+        assert_eq!(b2, "a || b || c");
+        assert!(r2.is_empty());
+
+        let mentions = vec![("Alice".into(), "11111111-1111-4111-8111-111111111111".into())];
+        let (b3, r3, _) = encode_outbound_rich_text("**hello @Alice**", &mentions);
+        assert_eq!(b3, format!("hello {MENTION_PLACEHOLDER}"));
+        assert_eq!(r3.len(), 2);
+        // Mention at UTF-16 offset 6, len 1; Bold covering the entire span [0..7).
+        assert!(r3.iter().any(|r| {
+            r.start == Some(6)
+                && r.length == Some(1)
+                && matches!(
+                    r.associated_value,
+                    Some(signalservice::body_range::AssociatedValue::MentionAci(_))
+                )
+        }));
+        assert!(r3.iter().any(|r| {
+            r.start == Some(0)
+                && r.length == Some(7)
+                && r.associated_value
+                    == Some(signalservice::body_range::AssociatedValue::Style(
+                        signalservice::body_range::Style::Bold as i32,
+                    ))
+        }));
     }
 
     #[test]

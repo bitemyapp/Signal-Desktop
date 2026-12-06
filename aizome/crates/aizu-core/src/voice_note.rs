@@ -21,8 +21,7 @@ type EventCb = Arc<dyn Fn(CoreEvent) + Send + Sync>;
 // RFC 3533 Ogg CRC-32 (polynomial 0x04C11DB7, non-reflected, init 0, no final xor)
 // ---------------------------------------------------------------------------
 
-fn ogg_crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
+fn ogg_crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b) << 24;
         for _ in 0..8 {
@@ -34,6 +33,21 @@ fn ogg_crc32(data: &[u8]) -> u32 {
         }
     }
     crc
+}
+
+fn ogg_crc32(data: &[u8]) -> u32 {
+    ogg_crc32_update(0, data)
+}
+
+fn verify_ogg_page_crc(page: &[u8]) -> bool {
+    if page.len() < 27 {
+        return false;
+    }
+    let expected = u32::from_le_bytes([page[22], page[23], page[24], page[25]]);
+    let crc = ogg_crc32_update(0, &page[..22]);
+    let crc = ogg_crc32_update(crc, &[0, 0, 0, 0]);
+    let crc = ogg_crc32_update(crc, &page[26..]);
+    crc == expected
 }
 
 fn write_ogg_page(
@@ -103,13 +117,17 @@ pub fn encode_ogg_opus(pcm_48k_mono: &[f32]) -> Result<Vec<u8>, String> {
     write_ogg_page(&mut out, 0x00, 0, serial, 1, &[&opus_tags]);
 
     let mut seq = 2u32;
-    let mut granule = u64::from(pre_skip);
+    let mut granule: u64 = 0;
     let total_samples = pcm_48k_mono.len();
+    // RFC 7845 §4.4: append `pre_skip` trailing silent samples so encoder lookahead
+    // flushes the tail cleanly, and set the EOS granule position to `total_samples + pre_skip`.
+    let padded_total = total_samples + usize::from(pre_skip);
+    let eos_granule = padded_total as u64;
     let mut offset = 0usize;
     let mut frame_buf = vec![0.0f32; OPUS_FRAME_SAMPLES];
 
     // Emit at least one frame even for very short recordings.
-    let total_frames = total_samples.div_ceil(OPUS_FRAME_SAMPLES).max(1);
+    let total_frames = padded_total.div_ceil(OPUS_FRAME_SAMPLES).max(1);
     for frame_idx in 0..total_frames {
         frame_buf.fill(0.0);
         let avail = total_samples.saturating_sub(offset).min(OPUS_FRAME_SAMPLES);
@@ -121,7 +139,8 @@ pub fn encode_ogg_opus(pcm_48k_mono: &[f32]) -> Result<Vec<u8>, String> {
         granule += OPUS_FRAME_SAMPLES as u64;
         let is_last = frame_idx + 1 == total_frames;
         let hdr_type = if is_last { 0x04 } else { 0x00 }; // EOS on last page
-        write_ogg_page(&mut out, hdr_type, granule, serial, seq, &[&pkt]);
+        let page_granule = if is_last { eos_granule.min(granule) } else { granule };
+        write_ogg_page(&mut out, hdr_type, page_granule, serial, seq, &[&pkt]);
         seq += 1;
     }
 
@@ -130,6 +149,7 @@ pub fn encode_ogg_opus(pcm_48k_mono: &[f32]) -> Result<Vec<u8>, String> {
 
 /// Decode an RFC 7845 Ogg Opus byte stream into 48 kHz mono `f32` PCM samples and duration in ms.
 pub fn decode_ogg_opus(bytes: &[u8]) -> Result<(Vec<f32>, u64), String> {
+    const MAX_OPUS_PACKET_BYTES: usize = 16_384;
     if bytes.len() < 27 || &bytes[..4] != b"OggS" {
         return Err("Not an Ogg Opus container".into());
     }
@@ -137,25 +157,50 @@ pub fn decode_ogg_opus(bytes: &[u8]) -> Result<(Vec<f32>, u64), String> {
     let mut pcm_out = Vec::new();
     let mut pos = 0usize;
     let mut pre_skip = 0usize;
+    let mut eos_granule: Option<u64> = None;
     let mut cur_pkt = Vec::new();
 
     while pos + 27 <= bytes.len() {
         if &bytes[pos..pos + 4] != b"OggS" {
             break;
         }
+        let header_type = bytes[pos + 5];
+        let granule_pos = u64::from_le_bytes([
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+        ]);
         let n_segs = bytes[pos + 26] as usize;
         let seg_start = pos + 27;
         let data_start = seg_start + n_segs;
         if data_start > bytes.len() {
-            break;
+            return Err("Truncated Ogg page header".into());
         }
         let seg_table = &bytes[seg_start..data_start];
-        let mut cursor = data_start;
+        let body_len: usize = seg_table.iter().map(|&b| usize::from(b)).sum();
+        let page_end = data_start
+            .checked_add(body_len)
+            .ok_or_else(|| "Ogg page size overflow".to_owned())?;
+        if page_end > bytes.len() {
+            return Err("Truncated Ogg page body".into());
+        }
+        if !verify_ogg_page_crc(&bytes[pos..page_end]) {
+            return Err("Invalid Ogg page CRC-32".into());
+        }
+        if (header_type & 0x04) != 0 && granule_pos != u64::MAX {
+            eos_granule = Some(granule_pos);
+        }
 
+        let mut cursor = data_start;
         for &seg_len in seg_table {
             let sl = seg_len as usize;
-            if cursor + sl > bytes.len() {
-                break;
+            if cur_pkt.len().saturating_add(sl) > MAX_OPUS_PACKET_BYTES {
+                return Err("Ogg Opus packet exceeds 16 KiB limit".into());
             }
             cur_pkt.extend_from_slice(&bytes[cursor..cursor + sl]);
             cursor += sl;
@@ -174,14 +219,67 @@ pub fn decode_ogg_opus(bytes: &[u8]) -> Result<(Vec<f32>, u64), String> {
                 cur_pkt.clear();
             }
         }
-        pos = cursor;
+        pos = page_end;
     }
 
-    if pre_skip > 0 && pre_skip < pcm_out.len() {
-        pcm_out.drain(..pre_skip);
+    // Apply RFC 7845 §4.4 EOS granule end-trimming before removing `pre_skip`.
+    if let Some(end_g) = eos_granule
+        && let Ok(end_samples) = usize::try_from(end_g)
+        && end_samples < pcm_out.len()
+    {
+        pcm_out.truncate(end_samples);
+    }
+    if pre_skip > 0 {
+        let trim = pre_skip.min(pcm_out.len());
+        pcm_out.drain(..trim);
     }
     let duration_ms = ((pcm_out.len() as u64) * 1000) / (SAMPLE_RATE as u64);
     Ok((pcm_out, duration_ms))
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-capacity RT-safe PCM ring buffer (zero allocation on PipeWire RT thread)
+// ---------------------------------------------------------------------------
+
+struct FixedPcmRing {
+    buf: Vec<f32>,
+    read: usize,
+    write: usize,
+    len: usize,
+}
+
+impl FixedPcmRing {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: vec![0.0; cap.max(1)],
+            read: 0,
+            write: 0,
+            len: 0,
+        }
+    }
+
+    fn push_sample(&mut self, s: f32) {
+        let cap = self.buf.len();
+        if self.len == cap {
+            self.read = (self.read + 1) % cap;
+            self.len -= 1;
+        }
+        self.buf[self.write] = s;
+        self.write = (self.write + 1) % cap;
+        self.len += 1;
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<f32>) -> usize {
+        let cap = self.buf.len();
+        let count = self.len;
+        out.reserve(count);
+        for _ in 0..count {
+            out.push(self.buf[self.read]);
+            self.read = (self.read + 1) % cap;
+        }
+        self.len = 0;
+        count
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +288,9 @@ pub fn decode_ogg_opus(bytes: &[u8]) -> Result<(Vec<f32>, u64), String> {
 
 struct ActiveRecorder {
     quit_tx: pw::channel::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+    pw_thread: Option<std::thread::JoinHandle<()>>,
+    drain_thread: Option<std::thread::JoinHandle<()>>,
     samples: Arc<Mutex<Vec<f32>>>,
     started_at: Instant,
 }
@@ -199,7 +299,10 @@ struct ActivePlayback {
     message_id: String,
     attachment_index: usize,
     quit_tx: pw::channel::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    pw_thread: Option<std::thread::JoinHandle<()>>,
+    watch_thread: Option<std::thread::JoinHandle<()>>,
     paused: Arc<AtomicBool>,
     position_ms: Arc<AtomicU64>,
     duration_ms: u64,
@@ -224,24 +327,83 @@ impl VoiceNoteManager {
     /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device.
     pub fn start_recording(&self, input_device: Option<&str>) -> Result<VoiceRecordingState, CoreError> {
         self.cancel_recording();
+        let ring: Arc<Mutex<FixedPcmRing>> = Arc::new(Mutex::new(FixedPcmRing::with_capacity(48_000)));
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
-        let levels: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
 
-        let s_t = Arc::clone(&samples);
-        let l_t = Arc::clone(&levels);
-        let on_ev = Arc::clone(&self.on_event);
+        let ring_pw = Arc::clone(&ring);
         let dev = input_device.map(ToOwned::to_owned);
         let started_at = Instant::now();
 
-        let thread = std::thread::Builder::new()
+        let pw_thread = std::thread::Builder::new()
             .name("aizu-vn-rec".into())
             .spawn(move || {
-                if let Err(e) = run_pw_record(quit_rx, s_t, l_t, on_ev, dev.as_deref(), started_at) {
+                if let Err(e) = run_pw_record(quit_rx, ring_pw, dev.as_deref()) {
                     log::warn!("PipeWire voice note capture unavailable ({e})");
                 }
             })
             .map_err(|e| core_err(format!("spawn voice recorder: {e}")))?;
+
+        // Companion non-RT thread drains the preallocated ring into `samples` and emits UI meter events.
+        let ring_drain = Arc::clone(&ring);
+        let samples_drain = Arc::clone(&samples);
+        let stop_drain = Arc::clone(&stop_flag);
+        let on_ev = Arc::clone(&self.on_event);
+        let drain_thread = std::thread::Builder::new()
+            .name("aizu-vn-drain".into())
+            .spawn(move || {
+                let mut scratch = Vec::with_capacity(4096);
+                let mut levels: Vec<u8> = Vec::with_capacity(32);
+                let mut last_emit = Instant::now();
+                let mut accum_sq = 0.0f32;
+                let mut accum_count = 0usize;
+                loop {
+                    let stopping = stop_drain.load(Ordering::Acquire);
+                    scratch.clear();
+                    if let Ok(mut rg) = ring_drain.lock() {
+                        rg.drain_into(&mut scratch);
+                    }
+                    if !scratch.is_empty() {
+                        for &s in &scratch {
+                            accum_sq += s * s;
+                        }
+                        accum_count += scratch.len();
+                        if let Ok(mut sg) = samples_drain.lock() {
+                            // Cap voice note recording at 5 minutes (14.4M samples).
+                            let room = (48_000 * 300usize).saturating_sub(sg.len());
+                            if room > 0 {
+                                sg.extend_from_slice(&scratch[..scratch.len().min(room)]);
+                            }
+                        }
+                    }
+                    if stopping {
+                        break;
+                    }
+                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                        last_emit = Instant::now();
+                        let lvl = if accum_count > 0 {
+                            let rms = (accum_sq / accum_count as f32).sqrt();
+                            ((rms * 400.0).min(100.0)) as u8
+                        } else {
+                            0
+                        };
+                        accum_sq = 0.0;
+                        accum_count = 0;
+                        if levels.len() >= 32 {
+                            levels.remove(0);
+                        }
+                        levels.push(lvl);
+                        (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                            active: true,
+                            duration_ms: started_at.elapsed().as_millis() as u64,
+                            levels: levels.clone(),
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            })
+            .map_err(|e| core_err(format!("spawn voice drain thread: {e}")))?;
 
         let state = VoiceRecordingState {
             active: true,
@@ -251,7 +413,9 @@ impl VoiceNoteManager {
         if let Ok(mut g) = self.recorder.lock() {
             *g = Some(ActiveRecorder {
                 quit_tx,
-                thread: Some(thread),
+                stop_flag,
+                pw_thread: Some(pw_thread),
+                drain_thread: Some(drain_thread),
                 samples,
                 started_at,
             });
@@ -262,14 +426,20 @@ impl VoiceNoteManager {
 
     /// Stop recording, encode captured audio into a temporary Ogg Opus file, and return `(path, duration_ms)`.
     pub fn finish_recording(&self, out_dir: &Path) -> Result<(PathBuf, u64), CoreError> {
-        let mut rec = self
-            .recorder
-            .lock()
-            .map_err(|_| core_err("recorder mutex poisoned".into()))?
-            .take()
-            .ok_or_else(|| core_err("No active voice recording".into()))?;
+        // Take and release the mutex BEFORE joining threads or emitting events!
+        let mut rec = {
+            self.recorder
+                .lock()
+                .map_err(|_| core_err("recorder mutex poisoned".into()))?
+                .take()
+                .ok_or_else(|| core_err("No active voice recording".into()))?
+        };
         let _ = rec.quit_tx.send(());
-        if let Some(t) = rec.thread.take() {
+        if let Some(t) = rec.pw_thread.take() {
+            let _ = t.join();
+        }
+        rec.stop_flag.store(true, Ordering::Release);
+        if let Some(t) = rec.drain_thread.take() {
             let _ = t.join();
         }
         (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
@@ -294,11 +464,14 @@ impl VoiceNoteManager {
 
     /// Cancel an active recording without producing a file.
     pub fn cancel_recording(&self) {
-        if let Ok(mut g) = self.recorder.lock()
-            && let Some(mut rec) = g.take()
-        {
+        let rec = self.recorder.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut rec) = rec {
             let _ = rec.quit_tx.send(());
-            if let Some(t) = rec.thread.take() {
+            if let Some(t) = rec.pw_thread.take() {
+                let _ = t.join();
+            }
+            rec.stop_flag.store(true, Ordering::Release);
+            if let Some(t) = rec.drain_thread.take() {
                 let _ = t.join();
             }
             (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
@@ -313,21 +486,28 @@ impl VoiceNoteManager {
         path: &Path,
         output_device: Option<&str>,
     ) -> Result<VoicePlaybackState, CoreError> {
-        // Toggle pause if the exact same voice note is already loaded.
-        if let Ok(g) = self.playback.lock()
-            && let Some(active) = g.as_ref()
-            && active.message_id == message_id
-            && active.attachment_index == attachment_index
-        {
-            let was_paused = active.paused.load(Ordering::Relaxed);
-            active.paused.store(!was_paused, Ordering::Relaxed);
-            let st = VoicePlaybackState {
-                message_id: message_id.to_owned(),
-                attachment_index,
-                playing: was_paused,
-                position_ms: active.position_ms.load(Ordering::Relaxed),
-                duration_ms: active.duration_ms,
-            };
+        // Toggle pause if the exact same voice note is still actively playing/paused (not EOF!).
+        let toggled_state = {
+            if let Ok(g) = self.playback.lock()
+                && let Some(active) = g.as_ref()
+                && active.message_id == message_id
+                && active.attachment_index == attachment_index
+                && !active.finished.load(Ordering::Acquire)
+            {
+                let was_paused = active.paused.load(Ordering::Relaxed);
+                active.paused.store(!was_paused, Ordering::Relaxed);
+                Some(VoicePlaybackState {
+                    message_id: message_id.to_owned(),
+                    attachment_index,
+                    playing: was_paused,
+                    position_ms: active.position_ms.load(Ordering::Relaxed),
+                    duration_ms: active.duration_ms,
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(st) = toggled_state {
             (self.on_event)(CoreEvent::VoicePlaybackState(Some(st.clone())));
             return Ok(st);
         }
@@ -346,32 +526,62 @@ impl VoiceNoteManager {
         }
 
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let position_ms = Arc::new(AtomicU64::new(0));
-        let paused_t = Arc::clone(&paused);
-        let pos_t = Arc::clone(&position_ms);
-        let on_ev = Arc::clone(&self.on_event);
-        let mid = message_id.to_owned();
+
+        let paused_pw = Arc::clone(&paused);
+        let pos_pw = Arc::clone(&position_ms);
+        let fin_pw = Arc::clone(&finished);
         let dev = output_device.map(ToOwned::to_owned);
 
-        let thread = std::thread::Builder::new()
+        let pw_thread = std::thread::Builder::new()
             .name("aizu-vn-play".into())
             .spawn(move || {
-                if let Err(e) = run_pw_playback(
-                    quit_rx,
-                    pcm,
-                    paused_t,
-                    pos_t,
-                    duration_ms,
-                    mid,
-                    attachment_index,
-                    on_ev,
-                    dev.as_deref(),
-                ) {
+                if let Err(e) = run_pw_playback(quit_rx, pcm, paused_pw, pos_pw, fin_pw, dev.as_deref()) {
                     log::warn!("PipeWire voice note playback failed ({e})");
                 }
             })
             .map_err(|e| core_err(format!("spawn voice player: {e}")))?;
+
+        // Companion non-RT watcher emits progress events and tears down the PipeWire loop on EOF.
+        let quit_watch = quit_tx.clone();
+        let stop_watch = Arc::clone(&stop_flag);
+        let fin_watch = Arc::clone(&finished);
+        let paused_watch = Arc::clone(&paused);
+        let pos_watch = Arc::clone(&position_ms);
+        let on_ev = Arc::clone(&self.on_event);
+        let mid = message_id.to_owned();
+        let watch_thread = std::thread::Builder::new()
+            .name("aizu-vn-watch".into())
+            .spawn(move || {
+                let mut last_emit = Instant::now();
+                loop {
+                    if stop_watch.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if fin_watch.load(Ordering::Acquire) {
+                        let _ = quit_watch.send(());
+                        (on_ev)(CoreEvent::VoicePlaybackState(None));
+                        break;
+                    }
+                    if !paused_watch.load(Ordering::Relaxed)
+                        && last_emit.elapsed() >= Duration::from_millis(150)
+                    {
+                        last_emit = Instant::now();
+                        (on_ev)(CoreEvent::VoicePlaybackState(Some(VoicePlaybackState {
+                            message_id: mid.clone(),
+                            attachment_index,
+                            playing: true,
+                            position_ms: pos_watch.load(Ordering::Relaxed),
+                            duration_ms,
+                        })));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .map_err(|e| core_err(format!("spawn voice playback watcher: {e}")))?;
 
         let st = VoicePlaybackState {
             message_id: message_id.to_owned(),
@@ -385,7 +595,10 @@ impl VoiceNoteManager {
                 message_id: message_id.to_owned(),
                 attachment_index,
                 quit_tx,
-                thread: Some(thread),
+                stop_flag,
+                finished,
+                pw_thread: Some(pw_thread),
+                watch_thread: Some(watch_thread),
                 paused,
                 position_ms,
                 duration_ms,
@@ -396,11 +609,14 @@ impl VoiceNoteManager {
     }
 
     pub fn stop_playback(&self) {
-        if let Ok(mut g) = self.playback.lock()
-            && let Some(mut active) = g.take()
-        {
+        let active = self.playback.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut active) = active {
+            active.stop_flag.store(true, Ordering::Release);
             let _ = active.quit_tx.send(());
-            if let Some(t) = active.thread.take() {
+            if let Some(t) = active.pw_thread.take() {
+                let _ = t.join();
+            }
+            if let Some(t) = active.watch_thread.take() {
                 let _ = t.join();
             }
             (self.on_event)(CoreEvent::VoicePlaybackState(None));
@@ -409,20 +625,21 @@ impl VoiceNoteManager {
 }
 
 fn decode_via_ffmpeg_f32_mono(path: &Path) -> Result<(Vec<f32>, u64), CoreError> {
+    let safe_path = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let s = path.to_string_lossy();
+        if s.starts_with('-') {
+            PathBuf::from(format!("./{s}"))
+        } else {
+            path.to_path_buf()
+        }
+    });
     let out = std::process::Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            &path.to_string_lossy(),
-            "-ac",
-            "1",
-            "-ar",
-            "48000",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ])
+        .arg("-nostdin")
+        .arg("-v")
+        .arg("error")
+        .arg("-i")
+        .arg(&safe_path)
+        .args(["-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
         .output()
         .map_err(|e| core_err(format!("Non-Ogg voice note requires ffmpeg for inline playback ({e})")))?;
     if !out.status.success() {
@@ -462,11 +679,8 @@ fn build_mono_48k_pod() -> Result<Vec<u8>, String> {
 
 fn run_pw_record(
     quit_rx: pw::channel::Receiver<()>,
-    samples: Arc<Mutex<Vec<f32>>>,
-    levels: Arc<Mutex<Vec<u8>>>,
-    on_event: EventCb,
+    ring: Arc<Mutex<FixedPcmRing>>,
     input_device: Option<&str>,
-    started_at: Instant,
 ) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
@@ -494,7 +708,6 @@ fn run_pw_record(
 
     let stream = pw::stream::StreamRc::new(core, "aizu-voice-note-capture", props)
         .map_err(|e| e.to_string())?;
-    let last_emit = Arc::new(Mutex::new(Instant::now()));
 
     let _listener = stream
         .add_local_listener::<()>()
@@ -510,42 +723,13 @@ fn run_pw_record(
                     let chunk = &*d.chunk;
                     let off = chunk.offset as usize;
                     let sz = chunk.size as usize;
-                    if off + sz <= d.maxsize as usize && sz >= 4 {
+                    if off.checked_add(sz).is_some_and(|end| end <= d.maxsize as usize) && sz >= 4 {
                         let ptr = (d.data as *const u8).add(off);
                         let raw = std::slice::from_raw_parts(ptr, sz);
-                        let mut sum_sq = 0.0f32;
-                        let count = sz / 4;
-                        if let Ok(mut g) = samples.try_lock() {
-                            // Cap voice note recording at 5 minutes (14.4M samples).
-                            if g.len() < 48_000 * 300 {
-                                for c in raw.chunks_exact(4) {
-                                    let s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                                    sum_sq += s * s;
-                                    g.push(s);
-                                }
-                            }
-                        }
-                        if count > 0 {
-                            let rms = (sum_sq / count as f32).sqrt();
-                            let lvl = ((rms * 400.0).min(100.0)) as u8;
-                            if let Ok(mut le) = last_emit.try_lock()
-                                && le.elapsed() >= Duration::from_millis(120)
-                            {
-                                *le = Instant::now();
-                                let lvls = if let Ok(mut lg) = levels.try_lock() {
-                                    lg.push(lvl);
-                                    if lg.len() > 32 {
-                                        lg.remove(0);
-                                    }
-                                    lg.clone()
-                                } else {
-                                    Vec::new()
-                                };
-                                (on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
-                                    active: true,
-                                    duration_ms: started_at.elapsed().as_millis() as u64,
-                                    levels: lvls,
-                                }));
+                        if let Ok(mut rg) = ring.try_lock() {
+                            for c in raw.chunks_exact(4) {
+                                let s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                rg.push_sample(s);
                             }
                         }
                     }
@@ -573,16 +757,12 @@ fn run_pw_record(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_pw_playback(
     quit_rx: pw::channel::Receiver<()>,
     pcm: Vec<f32>,
     paused: Arc<AtomicBool>,
     position_ms: Arc<AtomicU64>,
-    duration_ms: u64,
-    message_id: String,
-    attachment_index: usize,
-    on_event: EventCb,
+    finished: Arc<AtomicBool>,
     output_device: Option<&str>,
 ) -> Result<(), String> {
     pw::init();
@@ -614,10 +794,6 @@ fn run_pw_playback(
 
     let cursor = Arc::new(AtomicU64::new(0));
     let total = pcm.len() as u64;
-    let last_emit = Arc::new(Mutex::new(Instant::now()));
-    let done_loop = mainloop.downgrade();
-    let on_ev = Arc::clone(&on_event);
-    let mid = message_id.clone();
 
     let _listener = stream
         .add_local_listener::<()>()
@@ -638,7 +814,7 @@ fn run_pw_playback(
                         960.min(room)
                     };
                     let raw = std::slice::from_raw_parts_mut(d.data as *mut u8, want * stride);
-                    if paused.load(Ordering::Relaxed) {
+                    if paused.load(Ordering::Relaxed) || finished.load(Ordering::Relaxed) {
                         raw.fill(0);
                     } else {
                         let cur = cursor.load(Ordering::Relaxed) as usize;
@@ -653,23 +829,8 @@ fn run_pw_playback(
                         cursor.store(next, Ordering::Relaxed);
                         let pos_ms = (next * 1000) / (SAMPLE_RATE as u64);
                         position_ms.store(pos_ms, Ordering::Relaxed);
-
                         if next >= total {
-                            (on_ev)(CoreEvent::VoicePlaybackState(None));
-                            if let Some(ml) = done_loop.upgrade() {
-                                ml.quit();
-                            }
-                        } else if let Ok(mut le) = last_emit.try_lock()
-                            && le.elapsed() >= Duration::from_millis(150)
-                        {
-                            *le = Instant::now();
-                            (on_ev)(CoreEvent::VoicePlaybackState(Some(VoicePlaybackState {
-                                message_id: mid.clone(),
-                                attachment_index,
-                                playing: true,
-                                position_ms: pos_ms,
-                                duration_ms,
-                            })));
+                            finished.store(true, Ordering::Release);
                         }
                     }
                     let chunk = &mut *d.chunk;
@@ -707,8 +868,9 @@ mod tests {
 
     #[test]
     fn ogg_opus_encode_decode_roundtrip_preserves_audio_and_duration() {
-        // Generate 240 ms (4 Opus 60 ms frames) of 440 Hz sine wave at 48 kHz.
-        let n = SAMPLE_RATE as usize * 240 / 1000;
+        // Generate 250 ms (non-multiple of 20 ms frame) of 440 Hz sine wave at 48 kHz
+        // to test RFC 7845 pre_skip + EOS granule end-trimming accuracy.
+        let n = SAMPLE_RATE as usize * 250 / 1000;
         let pcm: Vec<f32> = (0..n)
             .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin())
             .collect();
@@ -718,9 +880,15 @@ mod tests {
         assert!(ogg.windows(8).any(|w| w == b"OpusTags"));
 
         let (decoded, dur_ms) = decode_ogg_opus(&ogg).expect("decode ogg opus");
-        assert!(decoded.len() >= n / 2, "decoded {} samples", decoded.len());
-        assert!(dur_ms >= 180 && dur_ms <= 300, "duration_ms={dur_ms}");
+        assert_eq!(decoded.len(), n, "EOS granule + pre_skip should restore exact sample count");
+        assert_eq!(dur_ms, 250);
         let peak = decoded.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.05, "decoded sine peak too low: {peak}");
+
+        // Corrupted Ogg page CRC must be rejected.
+        let mut corrupted = ogg.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        assert!(decode_ogg_opus(&corrupted).is_err());
     }
 }

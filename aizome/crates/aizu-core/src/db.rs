@@ -513,6 +513,7 @@ impl SignalDb {
     }
 
     /// Upsert a contact received from `SyncMessage::Contacts` (`ContactDetails`).
+    /// Returns `(conversation_id, replaced_avatar_rel_path)` so callers can prune stale avatar files outside the DB lock.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_contact_from_sync(
         &self,
@@ -523,13 +524,13 @@ impl SignalDb {
         inbox_position: Option<u32>,
         avatar_rel_path: Option<&str>,
         avatar_local_key: Option<&str>,
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<(Option<String>, Option<String>), CoreError> {
         let existing_id = aci
             .and_then(|a| self.find_conversation_id_by_service_id(a))
             .or_else(|| e164.and_then(|e| self.find_conversation_id_by_e164(e)));
 
         if existing_id.is_none() && aci.is_none() && e164.is_none() {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let (cid, mut obj) = if let Some(id) = existing_id {
@@ -549,6 +550,7 @@ impl SignalDb {
             (id, v)
         };
 
+        let mut old_avatar: Option<String> = None;
         if let Some(m) = obj.as_object_mut() {
             if let Some(a) = aci
                 && !a.is_empty()
@@ -576,6 +578,12 @@ impl SignalDb {
                 }
             }
             if let Some(path) = avatar_rel_path {
+                old_avatar = m
+                    .get("avatar")
+                    .and_then(|v| v.get("path"))
+                    .and_then(Value::as_str)
+                    .filter(|old| *old != path)
+                    .map(ToOwned::to_owned);
                 let mut av = json!({ "path": path, "version": 2 });
                 if let Some(lk) = avatar_local_key {
                     av["localKey"] = Value::String(lk.to_owned());
@@ -584,7 +592,7 @@ impl SignalDb {
             }
         }
         self.upsert_conversation_raw(&cid, &obj)?;
-        Ok(Some(cid))
+        Ok((Some(cid), old_avatar))
     }
 
     pub fn set_blocked_status(&self, conversation_id: &str, blocked: bool) -> Result<Option<WireConversation>, CoreError> {
@@ -679,14 +687,18 @@ impl SignalDb {
         Ok(cid)
     }
 
-    pub fn update_group_name(&self, conversation_id: &str, title: &str) -> Result<WireConversation, CoreError> {
+    pub fn update_group_name(
+        &self,
+        conversation_id: &str,
+        title: &str,
+        revision: u32,
+    ) -> Result<WireConversation, CoreError> {
         let mut convo = self
             .get_conversation_raw(conversation_id)
             .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
         if let Some(obj) = convo.as_object_mut() {
             obj.insert("name".into(), Value::String(title.trim().to_owned()));
-            let rev = obj.get("revision").and_then(Value::as_u64).unwrap_or(0);
-            obj.insert("revision".into(), json!(rev + 1));
+            obj.insert("revision".into(), json!(revision));
         }
         self.upsert_conversation_raw(conversation_id, &convo)?;
         self.get_conversation(conversation_id, true)
@@ -696,6 +708,7 @@ impl SignalDb {
         &self,
         conversation_id: &str,
         our_aci: &str,
+        revision: u32,
     ) -> Result<WireConversation, CoreError> {
         let mut convo = self
             .get_conversation_raw(conversation_id)
@@ -703,6 +716,7 @@ impl SignalDb {
         if let Some(obj) = convo.as_object_mut() {
             obj.insert("left".into(), json!(true));
             obj.insert("isArchived".into(), json!(true));
+            obj.insert("revision".into(), json!(revision));
             if let Some(arr) = obj.get_mut("membersV2").and_then(Value::as_array_mut) {
                 arr.retain(|m| {
                     !m.get("aci")
@@ -713,6 +727,45 @@ impl SignalDb {
         }
         self.upsert_conversation_raw(conversation_id, &convo)?;
         self.get_conversation(conversation_id, true)
+    }
+
+    /// Find any message across ALL conversations (1:1 or Group) matching `(sourceServiceId, sent_at)`.
+    pub fn find_message_by_sender_and_sent_at(
+        &self,
+        sender_sid: &str,
+        sent_at: u64,
+    ) -> Option<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT id, conversationId FROM messages
+                 WHERE lower(sourceServiceId) = lower(?1) AND sent_at = ?2 LIMIT 1",
+                params![sender_sid, sent_at as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?
+    }
+
+    /// Securely delete local encrypted attachment blobs referenced by `msg` from `attachments.noindex`.
+    pub fn delete_message_attachment_files(&self, msg: &Value) {
+        let att_root = self.profile_dir().join("attachments.noindex");
+        if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
+            for att in atts {
+                if let Some(rel) = att.get("path").and_then(Value::as_str)
+                    && let Some(full) = crate::crypto::safe_join_inside(&att_root, rel)
+                {
+                    let _ = fs::remove_file(full);
+                }
+                if let Some(trel) = att
+                    .get("thumbnail")
+                    .and_then(|t| t.get("path"))
+                    .and_then(Value::as_str)
+                    && let Some(full) = crate::crypto::safe_join_inside(&att_root, trel)
+                {
+                    let _ = fs::remove_file(full);
+                }
+            }
+        }
     }
 
     pub fn ensure_direct_conversation(&self, service_id: &str, e164: Option<&str>) -> Result<String, CoreError> {
@@ -954,6 +1007,9 @@ impl SignalDb {
 
         let mut touched_convos = HashSet::new();
         for (mid, cid) in &expired {
+            if let Some(raw) = self.get_message_raw(mid) {
+                self.delete_message_attachment_files(&raw);
+            }
             let _ = self.conn.execute("DELETE FROM messages WHERE id = ?1", [mid]);
             touched_convos.insert(cid.clone());
         }
@@ -2901,7 +2957,7 @@ mod tests {
         let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
 
         // 1. Contact sync upsert
-        let cid = db
+        let (cid, _) = db
             .upsert_contact_from_sync(
                 Some("11111111-1111-4111-8111-111111111111"),
                 Some("+15551234567"),
@@ -2911,8 +2967,8 @@ mod tests {
                 None,
                 None,
             )
-            .expect("upsert contact")
-            .expect("cid");
+            .expect("upsert contact");
+        let cid = cid.expect("cid");
         let convo = db.get_conversation(&cid, false).expect("get convo");
         assert_eq!(convo.title, "Alice Sync");
         assert_eq!(convo.expire_timer, 30);

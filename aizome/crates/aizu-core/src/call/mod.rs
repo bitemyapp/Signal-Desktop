@@ -1111,6 +1111,9 @@ struct TurnState {
     relayed_addr: Option<SocketAddr>,
     permitted_ips: HashSet<IpAddr>,
     last_refresh: Instant,
+    alloc_tx_id: [u8; 12],
+    alloc_auth_retries: u8,
+    refresh_auth_retries: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1288,6 +1291,9 @@ async fn run_call_session(mut args: CallSessionArgs) {
             relayed_addr: None,
             permitted_ips: HashSet::new(),
             last_refresh: Instant::now(),
+            alloc_tx_id: turn_alloc_tx_id,
+            alloc_auth_retries: 0,
+            refresh_auth_retries: 0,
         });
     }
     let mut stun6_server: Option<SocketAddr> = None;
@@ -1651,7 +1657,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     sender_status: Some(RtpSenderStatus {
                                         id: Some(args.call_id),
                                         video_enabled: Some(video.local_video_enabled),
-                                        sharing_screen: Some(false),
+                                        sharing_screen: Some(video.screen_sharing),
                                         audio_enabled: Some(!muted),
                                     }),
                                     ..Default::default()
@@ -1680,7 +1686,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     sender_status: Some(RtpSenderStatus {
                                         id: Some(args.call_id),
                                         video_enabled: Some(video.local_video_enabled),
-                                        sharing_screen: Some(false),
+                                        sharing_screen: Some(video.screen_sharing),
                                         audio_enabled: Some(!muted),
                                     }),
                                     ..Default::default()
@@ -1944,14 +1950,13 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             sender_status: Some(RtpSenderStatus {
                                 id: Some(args.call_id),
                                 video_enabled: Some(video.local_video_enabled),
-                                sharing_screen: Some(false),
+                                sharing_screen: Some(video.screen_sharing),
                                 audio_enabled: Some(!muted),
                             }),
                             receiver_status: Some(RtpReceiverStatus {
                                 id: Some(args.call_id),
                                 max_bitrate_bps: Some(1_000_000),
                             }),
-                            seqnum: Some(u64::from(rtp_data_seq + 1)),
                             ..Default::default()
                         };
                         send_rtp_data(
@@ -1967,6 +1972,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     && let (Some(realm), Some(nonce)) = (ts.realm.clone(), ts.nonce.clone())
                 {
                     ts.last_refresh = Instant::now();
+                    ts.refresh_auth_retries = 0;
                     let ref_pkt = build_turn_refresh(random_tx_id(), &ts.username, &realm, &nonce, &ts.password);
                     let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &ref_pkt).await;
                     let mut refreshed_ips = HashSet::new();
@@ -2091,13 +2097,17 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         TURN_ALLOCATE_ERROR => {
                             if let Some(ts) = turn_state.as_mut()
                                 && from_addr == ts.server
+                                && stun.tx_id == ts.alloc_tx_id
                                 && matches!(stun.error_code, Some(401 | 438))
+                                && ts.alloc_auth_retries < 3
                                 && let (Some(realm), Some(nonce)) = (stun.realm, stun.nonce)
                             {
+                                ts.alloc_auth_retries += 1;
                                 ts.realm = Some(realm.clone());
                                 ts.nonce = Some(nonce.clone());
+                                ts.alloc_tx_id = random_tx_id();
                                 let auth_req = build_turn_allocate_auth(
-                                    random_tx_id(), &ts.username, &realm, &nonce, &ts.password,
+                                    ts.alloc_tx_id, &ts.username, &realm, &nonce, &ts.password,
                                 );
                                 let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &auth_req).await;
                             }
@@ -2106,8 +2116,10 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             if let Some(ts) = turn_state.as_mut()
                                 && from_addr == ts.server
                                 && matches!(stun.error_code, Some(401 | 438))
+                                && ts.refresh_auth_retries < 3
                                 && let Some(nonce) = stun.nonce
                             {
+                                ts.refresh_auth_retries += 1;
                                 if let Some(realm) = stun.realm {
                                     ts.realm = Some(realm);
                                 }
@@ -2126,12 +2138,22 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 }
                             }
                         }
+                        0x0104 => {
+                            if let Some(ts) = turn_state.as_mut()
+                                && from_addr == ts.server
+                            {
+                                ts.refresh_auth_retries = 0;
+                            }
+                        }
                         TURN_ALLOCATE_RESPONSE => {
                             if let Some(ts) = turn_state.as_mut()
                                 && from_addr == ts.server
+                                && stun.tx_id == ts.alloc_tx_id
                                 && let Some(relayed) = stun.xor_relayed_address
                             {
                                 ts.relayed_addr = Some(relayed);
+                                ts.alloc_auth_retries = 0;
+                                ts.refresh_auth_retries = 0;
                                 log::info!("Signal call {} UDP TURN relay allocated: {relayed}", args.call_id);
                                 if local_cands_sent.insert(relayed) {
                                     let cand = ParsedCandidate {
@@ -2187,6 +2209,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     locked_device_id,
                     &mut opus_dec,
                     &mut audio_io,
+                    &selected_devices,
                     &mut video,
                     &args.mgr,
                     args.call_id,
@@ -2300,6 +2323,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     locked_device_id,
                     &mut opus_dec,
                     &mut audio_io,
+                    &selected_devices,
                     &mut video,
                     &args.mgr,
                     args.call_id,
@@ -2432,6 +2456,7 @@ fn dispatch_srtp_to_peers(
     locked_device_id: Option<u32>,
     opus_dec: &mut Option<OpusVoiceDecoder>,
     audio_io: &mut Option<PipeWireCallAudio>,
+    selected_devices: &crate::call::devices::SelectedMediaDevices,
     video: &mut VideoSessionState,
     mgr: &Arc<CallManager>,
     call_id: u64,
@@ -2461,6 +2486,7 @@ fn dispatch_srtp_to_peers(
             &mut p.srtp,
             opus_dec,
             audio_io,
+            selected_devices,
             video,
             mgr,
             call_id,
@@ -2486,6 +2512,7 @@ fn handle_srtp_packet(
     srtp: &mut Option<SrtpSession>,
     opus_dec: &mut Option<OpusVoiceDecoder>,
     audio_io: &mut Option<PipeWireCallAudio>,
+    selected_devices: &crate::call::devices::SelectedMediaDevices,
     video: &mut VideoSessionState,
     mgr: &Arc<CallManager>,
     call_id: u64,
@@ -2548,7 +2575,11 @@ fn handle_srtp_packet(
             connected_at_ms.get_or_insert_with(now_ms);
             video.force_keyframe = true;
             if audio_io.is_none() {
-                let io = PipeWireCallAudio::start(peer_name);
+                let io = PipeWireCallAudio::start_with_devices(
+                    peer_name,
+                    selected_devices.audio_input.as_deref(),
+                    selected_devices.audio_output.as_deref(),
+                );
                 io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                 *audio_io = Some(io);
             }

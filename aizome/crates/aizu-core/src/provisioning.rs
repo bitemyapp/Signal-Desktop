@@ -411,22 +411,20 @@ pub fn generate_one_time_ec_batch(start_id: u32, count: u32) -> Vec<PreKeyRecord
 }
 
 /// Generate `count` fresh signed one-time Kyber-1024 prekeys starting at `start_id`.
+/// IDs wrap strictly within `[2, 0x00FF_FFE0]` so reserved last-resort `KyberPreKeyId(1)` is never overwritten.
 pub fn generate_one_time_kyber_batch(
     identity_priv_bytes: &[u8],
     start_id: u32,
     count: u32,
 ) -> Result<Vec<KyberPreKeyRecord>, CoreError> {
-    let mut rng = rand::rng();
     let id_priv = PrivateKey::deserialize(identity_priv_bytes)
         .map_err(|e| core_err(format!("Invalid identity private key: {e}")))?;
-    let ts = Timestamp::from_epoch_millis(now_ms());
+    let base = start_id.max(2);
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let id = ((start_id.wrapping_add(i)) % 0x00FF_FFE0) + 1;
+        let id = ((base.wrapping_sub(2).wrapping_add(i)) % 0x00FF_FFDE) + 2;
         let rec = KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, KyberPreKeyId::from(id), &id_priv)
             .map_err(|e| core_err(format!("Generate Kyber prekey: {e}")))?;
-        // Ensure timestamp sanity (unused local, keeps clippy clean).
-        let _ = (ts, &mut rng);
         out.push(rec);
     }
     Ok(out)
@@ -717,6 +715,21 @@ mod tests {
             assert!(pni_store.get_signed_pre_key(SignedPreKeyId::from(1u32)).await.is_ok());
             assert!(pni_store.get_kyber_pre_key(KyberPreKeyId::from(1u32)).await.is_ok());
         });
+    }
+
+    #[test]
+    fn one_time_kyber_batch_wraparound_never_overwrites_last_resort_id_1() {
+        let mut rng = rand::rng();
+        let kp = KeyPair::generate(&mut rng);
+        let priv_bytes = kp.private_key.serialize();
+        let batch = generate_one_time_kyber_batch(&priv_bytes, 0x00FF_FFDD, 8).expect("kyber batch");
+        assert_eq!(batch.len(), 8);
+        assert!(
+            batch.iter().all(|k| u32::from(k.id().unwrap()) >= 2),
+            "one-time Kyber prekey IDs must never collide with last-resort ID 1"
+        );
+        // Verify wrap happened cleanly into 2, 3, ...
+        assert!(batch.iter().any(|k| u32::from(k.id().unwrap()) == 2));
     }
 
     fn futures_lite_poll<F: std::future::Future<Output = ()>>(fut: F) {

@@ -858,7 +858,8 @@ impl TurnTcpClient {
                 return;
             };
 
-            let alloc = build_turn_allocate_request(random_tx_id());
+            let mut alloc_tx_id = random_tx_id();
+            let alloc = build_turn_allocate_request(alloc_tx_id);
             if stream.write_all(&alloc).await.is_err() {
                 let _ = in_tx.send(TurnTcpInbound::Closed);
                 return;
@@ -869,6 +870,8 @@ impl TurnTcpClient {
             let mut realm: Option<String> = None;
             let mut nonce: Option<String> = None;
             let mut allocated = false;
+            let mut alloc_auth_retries: u8 = 0;
+            let mut refresh_auth_retries: u8 = 0;
             let mut known_peers: Vec<SocketAddr> = Vec::new();
             let mut permitted: HashSet<IpAddr> = HashSet::new();
             let mut last_refresh = Instant::now();
@@ -889,23 +892,34 @@ impl TurnTcpClient {
                             let Some(stun) = parse_stun_message(&frame) else { continue };
                             match stun.msg_type {
                                 TURN_ALLOCATE_ERROR => {
-                                    if matches!(stun.error_code, Some(401 | 438))
+                                    if stun.tx_id == alloc_tx_id
+                                        && matches!(stun.error_code, Some(401 | 438))
+                                        && alloc_auth_retries < 3
                                         && let (Some(r), Some(nc)) = (stun.realm, stun.nonce)
                                     {
+                                        alloc_auth_retries += 1;
                                         realm = Some(r.clone());
                                         nonce = Some(nc.clone());
+                                        alloc_tx_id = random_tx_id();
                                         let req = build_turn_allocate_auth(
-                                            random_tx_id(), &spec.username, &r, &nc, &spec.password,
+                                            alloc_tx_id, &spec.username, &r, &nc, &spec.password,
                                         );
                                         if stream.write_all(&req).await.is_err() {
                                             let _ = in_tx.send(TurnTcpInbound::Closed);
                                             return;
                                         }
+                                    } else if stun.tx_id == alloc_tx_id {
+                                        let _ = in_tx.send(TurnTcpInbound::Closed);
+                                        return;
                                     }
                                 }
                                 TURN_ALLOCATE_RESPONSE => {
-                                    if let Some(relayed) = stun.xor_relayed_address {
+                                    if stun.tx_id == alloc_tx_id
+                                        && let Some(relayed) = stun.xor_relayed_address
+                                    {
                                         allocated = true;
+                                        alloc_auth_retries = 0;
+                                        refresh_auth_retries = 0;
                                         last_refresh = Instant::now();
                                         let _ = in_tx.send(TurnTcpInbound::Allocated(relayed));
                                         if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
@@ -922,8 +936,10 @@ impl TurnTcpClient {
                                 }
                                 TURN_REFRESH_ERROR | TURN_CREATE_PERMISSION_ERROR => {
                                     if matches!(stun.error_code, Some(401 | 438))
+                                        && refresh_auth_retries < 3
                                         && let Some(nc) = stun.nonce
                                     {
+                                        refresh_auth_retries += 1;
                                         if let Some(r) = stun.realm {
                                             realm = Some(r);
                                         }
@@ -941,6 +957,10 @@ impl TurnTcpClient {
                                             }
                                         }
                                     }
+                                }
+                                0x0104 => {
+                                    // TURN Refresh Success Response resets stale-nonce retry budget.
+                                    refresh_auth_retries = 0;
                                 }
                                 TURN_DATA_INDICATION => {
                                     if let (Some(peer), Some(payload)) = (stun.xor_peer_address, stun.data) {
@@ -995,6 +1015,7 @@ impl TurnTcpClient {
                             && let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref())
                         {
                             last_refresh = Instant::now();
+                            refresh_auth_retries = 0;
                             let ref_pkt = build_turn_refresh(
                                 random_tx_id(), &spec.username, r, nc, &spec.password,
                             );
@@ -1059,8 +1080,10 @@ async fn connect_first_turn_tcp(specs: &[TurnTcpRelaySpec]) -> Option<(TcpOrTls,
     );
 
     for spec in specs {
-        let target = format!("{}:{}", spec.connect_host, spec.port);
-        let Ok(Ok(tcp)) = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&target)).await else {
+        // Use (host, port) tuple so bare IPv6 literals connect cleanly without bracket formatting bugs.
+        let Ok(Ok(tcp)) =
+            tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((spec.connect_host.as_str(), spec.port))).await
+        else {
             continue;
         };
         let _ = tcp.set_nodelay(true);

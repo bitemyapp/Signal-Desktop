@@ -254,6 +254,13 @@ impl SrtpAead {
     }
 }
 
+#[derive(Default)]
+struct RtcpReplayState {
+    init: bool,
+    max_idx: u32,
+    mask: u64,
+}
+
 /// RFC 7714 `AEAD_AES_256_GCM` / `AEAD_AES_128_GCM` SRTP/SRTCP directional cipher state.
 pub struct SrtpDirection {
     rtp_cipher: SrtpAead,
@@ -262,9 +269,7 @@ pub struct SrtpDirection {
     rtcp_salt: [u8; SRTP_SALT_LEN],
     ssrc_state: std::collections::HashMap<u32, SsrcState>,
     rtcp_index: u32,
-    rtcp_recv_init: bool,
-    rtcp_recv_max: u32,
-    rtcp_replay_mask: u64,
+    rtcp_recv_by_ssrc: std::collections::HashMap<u32, RtcpReplayState>,
 }
 
 impl SrtpDirection {
@@ -286,9 +291,7 @@ impl SrtpDirection {
             rtcp_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,
-            rtcp_recv_init: false,
-            rtcp_recv_max: 0,
-            rtcp_replay_mask: 0,
+            rtcp_recv_by_ssrc: std::collections::HashMap::new(),
         }
     }
 
@@ -310,9 +313,7 @@ impl SrtpDirection {
             rtcp_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,
-            rtcp_recv_init: false,
-            rtcp_recv_max: 0,
-            rtcp_replay_mask: 0,
+            rtcp_recv_by_ssrc: std::collections::HashMap::new(),
         }
     }
 
@@ -420,9 +421,13 @@ impl SrtpDirection {
         let ssrc = u32::from_be_bytes([srtcp[4], srtcp[5], srtcp[6], srtcp[7]]);
 
         // RFC 3711 §3.4 SRTCP 64-packet sliding replay window check before decrypting.
-        if self.rtcp_recv_init && idx <= self.rtcp_recv_max {
-            let delta = self.rtcp_recv_max - idx;
-            if delta >= 64 || (self.rtcp_replay_mask & (1u64 << delta)) != 0 {
+        // Pre-check per-SSRC SRTCP replay window (64-packet sliding window) before decryption.
+        if let Some(st) = self.rtcp_recv_by_ssrc.get(&ssrc)
+            && st.init
+            && idx <= st.max_idx
+        {
+            let delta = st.max_idx - idx;
+            if delta >= 64 || (st.mask & (1u64 << delta)) != 0 {
                 return Err(SrtpError::Replay);
             }
         }
@@ -461,19 +466,20 @@ impl SrtpDirection {
             srtcp[..body_end].to_vec()
         };
 
-        // Commit SRTCP replay state only after AEAD authentication succeeded.
-        if !self.rtcp_recv_init {
-            self.rtcp_recv_init = true;
-            self.rtcp_recv_max = idx;
-            self.rtcp_replay_mask = 1;
-        } else if idx > self.rtcp_recv_max {
-            let delta = idx - self.rtcp_recv_max;
-            self.rtcp_replay_mask = if delta >= 64 { 1 } else { (self.rtcp_replay_mask << delta) | 1 };
-            self.rtcp_recv_max = idx;
+        // Commit per-SSRC SRTCP replay state only after AEAD authentication succeeded.
+        let st = self.rtcp_recv_by_ssrc.entry(ssrc).or_default();
+        if !st.init {
+            st.init = true;
+            st.max_idx = idx;
+            st.mask = 1;
+        } else if idx > st.max_idx {
+            let delta = idx - st.max_idx;
+            st.mask = if delta >= 64 { 1 } else { (st.mask << delta) | 1 };
+            st.max_idx = idx;
         } else {
-            let delta = self.rtcp_recv_max - idx;
+            let delta = st.max_idx - idx;
             if delta < 64 {
-                self.rtcp_replay_mask |= 1u64 << delta;
+                st.mask |= 1u64 << delta;
             }
         }
         Ok(out)
@@ -787,9 +793,7 @@ mod tests {
             rtcp_salt: session_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,
-            rtcp_recv_init: false,
-            rtcp_recv_max: 0,
-            rtcp_replay_mask: 0,
+            rtcp_recv_by_ssrc: std::collections::HashMap::new(),
         };
         let protected = dir.protect_rtp(&rtp_pkt).expect("protect");
         assert_eq!(protected, expected_srtp);
@@ -801,9 +805,7 @@ mod tests {
             rtcp_salt: session_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,
-            rtcp_recv_init: false,
-            rtcp_recv_max: 0,
-            rtcp_replay_mask: 0,
+            rtcp_recv_by_ssrc: std::collections::HashMap::new(),
         };
         let unprotected = recv.unprotect_rtp(&protected).expect("unprotect");
         assert_eq!(unprotected, rtp_pkt);

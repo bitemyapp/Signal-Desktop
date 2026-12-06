@@ -194,13 +194,17 @@ impl NativeCore {
         let cid = conversation_id.to_owned();
         let body = body.to_owned();
         let quote = quote_message_id.map(ToOwned::to_owned);
-        let atts: Vec<String> = attachment_paths
+        let atts: Vec<crate::net::OutboundAttachment> = attachment_paths
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| crate::net::OutboundAttachment {
+                path: p.to_string_lossy().into_owned(),
+                file_name: None,
+                content_type: None,
+            })
             .collect();
         let mentions = mentions.to_vec();
         self.rt.block_on(async move {
-            net.send_text_message(&cid, &body, quote.as_deref(), &atts, &mentions, false, None)
+            net.send_text_message(&cid, &body, quote.as_deref(), &atts, &mentions, None, false, None)
                 .await
         })
     }
@@ -301,9 +305,13 @@ impl NativeCore {
         };
         let (ogg_path, duration_ms) = vn.finish_recording(&temp_dir)?;
         let cid = conversation_id.to_owned();
-        let att_str = ogg_path.to_string_lossy().into_owned();
+        let att = crate::net::OutboundAttachment {
+            path: ogg_path.to_string_lossy().into_owned(),
+            file_name: Some("voice-note.ogg".into()),
+            content_type: Some("audio/ogg; codecs=opus".into()),
+        };
         let res = self.rt.block_on(async move {
-            net.send_text_message(&cid, "", None, &[att_str], &[], true, Some(duration_ms))
+            net.send_text_message(&cid, "", None, &[att], &[], None, true, Some(duration_ms))
                 .await
         });
         let _ = fs::remove_file(&ogg_path);

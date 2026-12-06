@@ -55,7 +55,7 @@ use crate::call::{CallManager, OPUS_PT, RTP_DATA_PT};
 use crate::db::{AccountCredentials, core_err, now_ms};
 use crate::net::SignalNet;
 use crate::proto::group_call::{
-    DeviceToDevice, DeviceToSfu, SfuToDevice,
+    DeviceToDevice, DeviceToSfu, MrpHeader, SfuToDevice,
     device_to_device::{Heartbeat, Leaving, MediaKey},
     device_to_sfu::{LeaveMessage, VideoRequestMessage, video_request_message::VideoRequest},
 };
@@ -71,7 +71,7 @@ pub const SIGNAL_SFU_URL: &str = "https://sfu.voip.signal.org";
 pub const SIGNAL_STORAGE_URL: &str = "https://storage.signal.org";
 
 /// Signal production zkgroup `serverPublicParams` (from `Signal-Desktop/config/production.json`).
-const PROD_SERVER_PUBLIC_PARAMS_B64: &str = "AMhf5ywVwITZMsff/eCyudZx9JDmkkkbV6PInzG4p8x3VqVJSFiMvnvlEKWuRob/1eaIetR31IYeAbm0NdOuHH8Qi+Rexi1wLlpzIo1gstHWBfZzy1+qHRV5A4TqPp15YzBPm0WSggW6PbSn+F4lf57VCnHF7p8SvzAA2ZZJPYJURt8X7bbg+H3i+PEjH9DXItNEqs2sNcug37xZQDLm7X36nOoGPs54XsEGzPdEV+itQNGUFEjY6X9Uv+Acuks7NpyGvCoKxGwgKgE5XyJ+nNKlyHHOLb6N1NuHyBrZrgtY/JYJHRooo5CEqYKBqdFnmbTVGEkCvJKxLnjwKWf+fEPoWeQFj5ObDjcKMZf2Jm2Ae69x+ikU5gBXsRmoF94GXTLfN0/vLt98KDPnxwAQL9j5V1jGOY8jQl6MLxEs56cwXN0dqCnImzVH3TZT1cJ8SW1BRX6qIVxEzjsSGx3yxF3suAilPMqGRp4ffyopjMD1JXiKR2RwLKzizUe5e8XyGOy9fplzhw3jVzTRyUZTRSZKkMLWcQ/gv0E4aONNqs4P+NameAZYOD12qRkxosQQP5uux6B2nRyZ7sAV54DgFyLiRcq1FvwKw2EPQdk4HDoePrO/RNUbyNddnM/mMgj4FW65xCoT1LmjrIjsv/Ggdlx46ueczhMgtBunx1/w8k8V+l8LVZ8gAT6wkU5J+DPQalQguMg12Jzug3q4TbdHiGCmD9EunCwOmsLuLJkz6EcSYXtrlDEnAM+hicw7iergYLLlMXpfTdGxJCWJmP4zqUFeTTmsmhsjGBt7NiEB/9pFFEB3pSbf4iiUukw63Eo8Aqnf4iwob6X1QviCWuc8t0LUlT9vALgh/f2DPVOOmR0RW6bgRvc7DSF20V/omg+YBw==";
+pub(crate) const PROD_SERVER_PUBLIC_PARAMS_B64: &str = "AMhf5ywVwITZMsff/eCyudZx9JDmkkkbV6PInzG4p8x3VqVJSFiMvnvlEKWuRob/1eaIetR31IYeAbm0NdOuHH8Qi+Rexi1wLlpzIo1gstHWBfZzy1+qHRV5A4TqPp15YzBPm0WSggW6PbSn+F4lf57VCnHF7p8SvzAA2ZZJPYJURt8X7bbg+H3i+PEjH9DXItNEqs2sNcug37xZQDLm7X36nOoGPs54XsEGzPdEV+itQNGUFEjY6X9Uv+Acuks7NpyGvCoKxGwgKgE5XyJ+nNKlyHHOLb6N1NuHyBrZrgtY/JYJHRooo5CEqYKBqdFnmbTVGEkCvJKxLnjwKWf+fEPoWeQFj5ObDjcKMZf2Jm2Ae69x+ikU5gBXsRmoF94GXTLfN0/vLt98KDPnxwAQL9j5V1jGOY8jQl6MLxEs56cwXN0dqCnImzVH3TZT1cJ8SW1BRX6qIVxEzjsSGx3yxF3suAilPMqGRp4ffyopjMD1JXiKR2RwLKzizUe5e8XyGOy9fplzhw3jVzTRyUZTRSZKkMLWcQ/gv0E4aONNqs4P+NameAZYOD12qRkxosQQP5uux6B2nRyZ7sAV54DgFyLiRcq1FvwKw2EPQdk4HDoePrO/RNUbyNddnM/mMgj4FW65xCoT1LmjrIjsv/Ggdlx46ueczhMgtBunx1/w8k8V+l8LVZ8gAT6wkU5J+DPQalQguMg12Jzug3q4TbdHiGCmD9EunCwOmsLuLJkz6EcSYXtrlDEnAM+hicw7iergYLLlMXpfTdGxJCWJmP4zqUFeTTmsmhsjGBt7NiEB/9pFFEB3pSbf4iiUukw63Eo8Aqnf4iwob6X1QviCWuc8t0LUlT9vALgh/f2DPVOOmR0RW6bgRvc7DSF20V/omg+YBw==";
 
 /// SFU SSRC LayerId offsets (from `Signal-Calling-Service/backend/src/call.rs`).
 pub const SFU_CONTROL_SSRC: u32 = 1;
@@ -155,30 +155,54 @@ impl FrameCryptoContext {
         list.push(RatchetKeys::new(ratchet_counter, secret));
     }
 
-    /// Encrypt a plaintext audio/video/data frame and append the 21-byte RingRTC footer.
+    /// Encrypt a plaintext audio/data frame (zero unencrypted header bytes) and append the 21-byte RingRTC footer.
     pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        self.encrypt_frame_with_header(plaintext, 0)
+    }
+
+    /// Encrypt a plaintext frame while keeping the first `unencrypted_len` bytes in the clear
+    /// (authenticated by the HMAC, matching RingRTC's VP8 SFrame-like header bypass for SFU routing).
+    pub fn encrypt_frame_with_header(&mut self, plaintext: &[u8], unencrypted_len: usize) -> Vec<u8> {
         let frame_counter = self.next_frame_counter;
         self.next_frame_counter = self.next_frame_counter.wrapping_add(1).max(1);
 
+        let hdr_len = unencrypted_len.min(plaintext.len());
+        let (unenc, enc_plain) = plaintext.split_at(hdr_len);
+
         let iv = frame_counter_to_iv(u64::from(frame_counter));
         let mut out = Vec::with_capacity(plaintext.len() + FRAME_FOOTER_LEN);
-        out.extend_from_slice(plaintext);
-        aes256_ctr64_be_in_place(&self.sender.aes_key, iv, &mut out);
+        out.extend_from_slice(unenc);
+        out.extend_from_slice(enc_plain);
+        aes256_ctr64_be_in_place(&self.sender.aes_key, iv, &mut out[hdr_len..]);
 
-        let mac = compute_frame_mac(&self.sender.hmac_key, &iv, &out);
+        let mac = compute_frame_mac(&self.sender.hmac_key, &iv, unenc, &out[hdr_len..]);
         out.push(self.sender.ratchet_counter);
         out.extend_from_slice(&frame_counter.to_be_bytes());
         out.extend_from_slice(&mac);
         out
     }
 
-    /// Verify MAC and decrypt a RingRTC E2EE frame from `sender_demux_id`.
+    /// Verify MAC and decrypt a RingRTC E2EE frame from `sender_demux_id` (zero unencrypted header bytes).
     pub fn decrypt_frame(&mut self, sender_demux_id: u32, ciphertext_with_footer: &[u8]) -> Option<Vec<u8>> {
+        self.decrypt_frame_with_header(sender_demux_id, ciphertext_with_footer, 0)
+    }
+
+    /// Verify MAC (covering both unencrypted header and ciphertext) and decrypt a RingRTC E2EE frame.
+    pub fn decrypt_frame_with_header(
+        &mut self,
+        sender_demux_id: u32,
+        ciphertext_with_footer: &[u8],
+        unencrypted_len: usize,
+    ) -> Option<Vec<u8>> {
         if ciphertext_with_footer.len() < FRAME_FOOTER_LEN {
             return None;
         }
         let body_len = ciphertext_with_footer.len() - FRAME_FOOTER_LEN;
+        if unencrypted_len > body_len {
+            return None;
+        }
         let body = &ciphertext_with_footer[..body_len];
+        let (unenc, ct) = body.split_at(unencrypted_len);
         let ratchet_goal = ciphertext_with_footer[body_len];
         let frame_counter = u32::from_be_bytes([
             ciphertext_with_footer[body_len + 1],
@@ -199,7 +223,7 @@ impl FrameCryptoContext {
             for _ in 0..steps {
                 candidate.advance();
             }
-            let expected = compute_frame_mac(&candidate.hmac_key, &iv, body);
+            let expected = compute_frame_mac(&candidate.hmac_key, &iv, unenc, ct);
             let mut diff = 0u8;
             for (a, b) in expected.iter().zip(mac.iter()) {
                 diff |= a ^ b;
@@ -208,12 +232,28 @@ impl FrameCryptoContext {
                 if steps > 0 {
                     *st = candidate;
                 }
-                let mut plain = body.to_vec();
-                aes256_ctr64_be_in_place(&candidate.aes_key, iv, &mut plain);
+                let mut plain = Vec::with_capacity(body_len);
+                plain.extend_from_slice(unenc);
+                plain.extend_from_slice(ct);
+                aes256_ctr64_be_in_place(&candidate.aes_key, iv, &mut plain[unencrypted_len..]);
                 return Some(plain);
             }
         }
         None
+    }
+}
+
+/// Number of leading VP8 bitstream header bytes left unencrypted (authenticated by HMAC)
+/// so Signal's SFU can inspect keyframe vs interframe flags and dimensions (RFC 6386 §9.1 / RingRTC).
+pub fn vp8_unencrypted_header_len(frame: &[u8]) -> usize {
+    if frame.is_empty() {
+        0
+    } else if (frame[0] & 0x01) == 0 {
+        // Keyframe: 3-byte frame tag + 7-byte start code/dimensions = 10 bytes.
+        10.min(frame.len())
+    } else {
+        // Interframe: 3-byte frame tag.
+        3.min(frame.len())
     }
 }
 
@@ -243,12 +283,18 @@ fn aes256_ctr64_be_in_place(key: &[u8; 32], iv: [u8; 16], data: &mut [u8]) {
     }
 }
 
-fn compute_frame_mac(hmac_key: &[u8; 32], iv: &[u8; 16], ciphertext: &[u8]) -> [u8; FRAME_MAC_LEN] {
+fn compute_frame_mac(
+    hmac_key: &[u8; 32],
+    iv: &[u8; 16],
+    unencrypted: &[u8],
+    ciphertext: &[u8],
+) -> [u8; FRAME_MAC_LEN] {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(hmac_key).expect("hmac");
     mac.update(iv);
     mac.update(&(ciphertext.len() as u32).to_be_bytes());
     mac.update(ciphertext);
-    mac.update(&0u32.to_be_bytes());
+    mac.update(&(unencrypted.len() as u32).to_be_bytes());
+    mac.update(unencrypted);
     let full = mac.finalize().into_bytes();
     let mut out = [0u8; FRAME_MAC_LEN];
     out.copy_from_slice(&full[..FRAME_MAC_LEN]);
@@ -645,17 +691,17 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut frame_crypto = FrameCryptoContext::random();
     let (init_ratchet, init_secret) = frame_crypto.current_send_key();
 
-    // Distribute our initial E2EE media key & broadcast GroupCallUpdate to the group!
-    broadcast_media_key(
+    // Distribute our initial E2EE media key & broadcast GroupCallUpdate asynchronously
+    // so member fanout never stalls the UDP/media session loop!
+    spawn_broadcast_media_key(
         &args.net,
         &args.creds,
         &args.group,
         local_demux_id,
         init_ratchet,
-        &init_secret,
-    )
-    .await;
-    broadcast_group_call_update(&args.net, &args.creds, &args.group, &era_id).await;
+        init_secret,
+    );
+    spawn_broadcast_group_call_update(&args.net, &args.creds, &args.group, &era_id);
 
     // Local audio + optional camera / Wayland screencast capture
     let mut selected_devices = args.mgr.selected_devices();
@@ -702,6 +748,8 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut video_pts: i64 = 0;
     let mut force_keyframe = true;
     let mut sfu_data_seq: u16 = 1;
+    let mut sfu_mrp_seq: u64 = 1;
+    let mut last_sfu_mrp_seq: Option<u64> = None;
     let mut d2d_data_seq: u16 = 1;
     let mut known_key_targets: HashSet<u32> = HashSet::new();
 
@@ -734,6 +782,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         send_d2d_heartbeat(
                             &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
                             local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                            screen_sharing_flag.load(std::sync::atomic::Ordering::Relaxed),
                         ).await;
                     }
                     emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
@@ -774,6 +823,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         send_d2d_heartbeat(
                             &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
                             local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                            false,
                         ).await;
                     }
                     emit_snapshot(
@@ -818,6 +868,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         send_d2d_heartbeat(
                             &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
                             local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                            screen_sharing_flag.load(std::sync::atomic::Ordering::Relaxed),
                         ).await;
                     }
                     emit_snapshot(
@@ -875,7 +926,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     if remotes.remove(&demux_id).is_some() {
                         // Rotate our media send key forward for forward secrecy when a participant leaves!
                         let (next_r, next_s) = frame_crypto.advance_send_ratchet();
-                        broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, next_r, &next_s).await;
+                        spawn_broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, next_r, next_s);
                         emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                     }
                 }
@@ -886,7 +937,10 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             leave: Some(LeaveMessage {}),
                             ..Default::default()
                         };
-                        send_sfu_control(&sock4, sock6.as_ref(), addr, &mut srtp, &mut sfu_data_seq, &leave_sfu).await;
+                        send_sfu_control(
+                            &sock4, sock6.as_ref(), addr, &mut srtp, &mut sfu_data_seq,
+                            &mut sfu_mrp_seq, last_sfu_mrp_seq, leave_sfu,
+                        ).await;
                         let leave_d2d = DeviceToDevice {
                             leaving: Some(Leaving { demux_id: Some(local_demux_id) }),
                             ..Default::default()
@@ -982,7 +1036,8 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         let fk = std::mem::take(&mut force_keyframe);
                         if let Ok(Some((vp8_bytes, _is_kf))) = enc.encode(&captured.i420, video_pts, fk) {
                             video_pts += 1;
-                            let e2ee_frame = frame_crypto.encrypt_frame(&vp8_bytes);
+                            let hdr_len = vp8_unencrypted_header_len(&vp8_bytes);
+                            let e2ee_frame = frame_crypto.encrypt_frame_with_header(&vp8_bytes, hdr_len);
                             let pic_id = video_pic_id;
                             video_pic_id = (video_pic_id + 1) & 0x7FFF;
                             let packets = packetize_vp8(&e2ee_frame, pic_id, MAX_VP8_RTP_PAYLOAD);
@@ -1011,6 +1066,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                 if let Some(addr) = sfu_addr {
                     // ICE keepalive to SFU
                     let tx = random_tx_id();
+                    if pending_ice_txs.len() >= 64 {
+                        pending_ice_txs.pop_front();
+                    }
                     pending_ice_txs.push_back(tx);
                     let ka = build_ice_binding_request(
                         tx,
@@ -1028,6 +1086,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     send_d2d_heartbeat(
                         &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
                         local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                        screen_sharing_flag.load(std::sync::atomic::Ordering::Relaxed),
                     ).await;
 
                     // Request video streams for up to 6 remote participants at 360p (720p active speaker).
@@ -1047,7 +1106,10 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         }),
                         ..Default::default()
                     };
-                    send_sfu_control(&sock4, sock6.as_ref(), addr, &mut srtp, &mut sfu_data_seq, &sfu_req).await;
+                    send_sfu_control(
+                        &sock4, sock6.as_ref(), addr, &mut srtp, &mut sfu_data_seq,
+                        &mut sfu_mrp_seq, last_sfu_mrp_seq, sfu_req,
+                    ).await;
                 }
 
                 let (ll, rl) = audio_io.as_ref().map_or((0, 0), |io| {
@@ -1128,6 +1190,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                 if pt == RTP_DATA_PT && ssrc == SFU_CONTROL_SSRC {
                     // SFU -> Device control message
                     if let Ok(sfu_msg) = SfuToDevice::decode(payload) {
+                        if let Some(seqnum) = sfu_msg.mrp_header.as_ref().and_then(|h| h.seqnum) {
+                            last_sfu_mrp_seq = Some(last_sfu_mrp_seq.map_or(seqnum, |prev| prev.max(seqnum)));
+                        }
                         if sfu_msg.removed.is_some() {
                             log::info!("Removed from Signal group call {}", args.call_id);
                             break;
@@ -1167,7 +1232,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             let someone_left = remotes.len() < before;
                             if someone_left {
                                 let (r, s) = frame_crypto.advance_send_ratchet();
-                                broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, r, &s).await;
+                                spawn_broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, r, s);
                             } else if new_joiner {
                                 // Send our current media key so the newly joined device can decrypt us!
                                 let (r, s) = frame_crypto.current_send_key();
@@ -1177,7 +1242,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     .filter(|id| known_key_targets.insert(*id))
                                     .collect();
                                 if !newly_seen.is_empty() {
-                                    broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, r, &s).await;
+                                    spawn_broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, r, s);
                                 }
                             }
                             emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
@@ -1208,8 +1273,21 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     r.video_enabled = !vm;
                                 }
                             }
-                            if d2d.leaving.is_some() {
-                                remotes.remove(&remote_demux);
+                            if d2d.leaving.is_some() && remotes.remove(&remote_demux).is_some() {
+                                let (next_r, next_s) = frame_crypto.advance_send_ratchet();
+                                spawn_broadcast_media_key(
+                                    &args.net,
+                                    &args.creds,
+                                    &args.group,
+                                    local_demux_id,
+                                    next_r,
+                                    next_s,
+                                );
+                                emit_snapshot(
+                                    phase, muted, local_video_enabled, camera_available,
+                                    connected_at_ms, 0, 0, Some(&era_id), local_demux_id,
+                                    &remotes, None,
+                                );
                             }
                         }
                     }
@@ -1250,7 +1328,11 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             r.needs_pli = true;
                         }
                         if let Some(e2ee_vp8) = out.frame
-                            && let Some(plain_vp8) = frame_crypto.decrypt_frame(remote_demux, &e2ee_vp8)
+                            && let Some(plain_vp8) = frame_crypto.decrypt_frame_with_header(
+                                remote_demux,
+                                &e2ee_vp8,
+                                vp8_unencrypted_header_len(&e2ee_vp8),
+                            )
                             && let Some(dec) = r.vp8_dec.as_mut()
                         {
                             match dec.decode_rgba(&plain_vp8) {
@@ -1287,6 +1369,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
         }
     }
 
+    if let Some(mut sc) = screencast {
+        sc.stop();
+    }
     if let Some(mut cam) = camera {
         cam.stop();
     }
@@ -1320,14 +1405,24 @@ async fn send_udp(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_sfu_control(
     sock4: &UdpSocket,
     sock6: Option<&UdpSocket>,
     sfu_addr: SocketAddr,
     srtp: &mut SrtpSession,
     seq: &mut u16,
-    msg: &DeviceToSfu,
+    mrp_seq: &mut u64,
+    last_ack: Option<u64>,
+    mut msg: DeviceToSfu,
 ) {
+    let this_mrp = *mrp_seq;
+    *mrp_seq = mrp_seq.wrapping_add(1).max(1);
+    msg.mrp_header = Some(MrpHeader {
+        seqnum: Some(this_mrp),
+        ack_num: last_ack,
+        num_packets: Some(1),
+    });
     let payload = msg.encode_to_vec();
     *seq = seq.wrapping_add(1);
     let rtp = build_rtp_packet(RTP_DATA_PT, false, *seq, u32::from(*seq), SFU_CONTROL_SSRC, &payload);
@@ -1373,13 +1468,14 @@ async fn send_d2d_heartbeat(
     seq: &mut u16,
     audio_muted: bool,
     video_muted: bool,
+    sharing_screen: bool,
 ) {
     let hb = DeviceToDevice {
         heartbeat: Some(Heartbeat {
             audio_muted: Some(audio_muted),
             video_muted: Some(video_muted),
-            presenting: Some(false),
-            sharing_screen: Some(false),
+            presenting: Some(sharing_screen),
+            sharing_screen: Some(sharing_screen),
             muted_by_demux_id: None,
         }),
         ..Default::default()
@@ -1387,7 +1483,41 @@ async fn send_d2d_heartbeat(
     send_d2d_rtp(sock4, sock6, sfu_addr, srtp, frame_crypto, local_demux_id, seq, &hb).await;
 }
 
-/// Distribute our E2EE group call `MediaKey` to every member in the group via Signal `CallMessage::Opaque`.
+/// Spawn asynchronous distribution of our E2EE group call `MediaKey` so HTTP sends
+/// never block the 20 ms UDP media loop.
+fn spawn_broadcast_media_key(
+    net: &Arc<SignalNet>,
+    creds: &AccountCredentials,
+    group: &GroupCallContext,
+    local_demux_id: u32,
+    ratchet_counter: u8,
+    secret: [u8; 32],
+) {
+    let net = Arc::clone(net);
+    let creds = creds.clone();
+    let group = group.clone();
+    tokio::spawn(async move {
+        broadcast_media_key(&net, &creds, &group, local_demux_id, ratchet_counter, &secret).await;
+    });
+}
+
+fn spawn_broadcast_group_call_update(
+    net: &Arc<SignalNet>,
+    creds: &AccountCredentials,
+    group: &GroupCallContext,
+    era_id: &str,
+) {
+    let net = Arc::clone(net);
+    let creds = creds.clone();
+    let group = group.clone();
+    let era_id = era_id.to_owned();
+    tokio::spawn(async move {
+        broadcast_group_call_update(&net, &creds, &group, &era_id).await;
+    });
+}
+
+/// Distribute our E2EE group call `MediaKey` to every member in the group (including our own
+/// ACI so our other linked devices can decrypt our media) via Signal `CallMessage::Opaque`.
 async fn broadcast_media_key(
     net: &Arc<SignalNet>,
     creds: &AccountCredentials,
@@ -1412,11 +1542,15 @@ async fn broadcast_media_key(
         }),
         ..Default::default()
     };
+    let mut sent_self = false;
     for (sid, _) in &group.members {
         if sid.eq_ignore_ascii_case(&creds.aci) {
-            continue;
+            sent_self = true;
         }
         let _ = net.send_call_message(creds, sid, call_msg.clone(), true).await;
+    }
+    if !sent_self {
+        let _ = net.send_call_message(creds, &creds.aci, call_msg, true).await;
     }
 }
 
@@ -1481,6 +1615,41 @@ mod tests {
 
         // Unknown sender demux_id must return None.
         assert!(receiver.decrypt_frame(0x200, &ct2).is_none());
+    }
+
+    #[test]
+    fn frame_crypto_vp8_unencrypted_header_roundtrip_and_tamper() {
+        let mut sender = FrameCryptoContext::random();
+        let mut receiver = FrameCryptoContext::random();
+        let (r0, s0) = sender.current_send_key();
+        receiver.add_receive_secret(0x300, r0, s0);
+
+        // VP8 keyframe (bit 0 == 0): 10-byte unencrypted header (frame tag + start code 9d 01 2a + dims).
+        let mut keyframe = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0x68, 0x01];
+        keyframe.extend_from_slice(b"secret-vp8-keyframe-macroblocks");
+        assert_eq!(vp8_unencrypted_header_len(&keyframe), 10);
+        let enc_kf = sender.encrypt_frame_with_header(&keyframe, 10);
+        assert_eq!(&enc_kf[..10], &keyframe[..10]);
+        assert_ne!(&enc_kf[10..keyframe.len()], &keyframe[10..]);
+        assert_eq!(
+            receiver.decrypt_frame_with_header(0x300, &enc_kf, vp8_unencrypted_header_len(&enc_kf)).as_deref(),
+            Some(keyframe.as_slice()),
+        );
+        // Tampering with an unencrypted header byte MUST fail HMAC verification!
+        let mut tampered_hdr = enc_kf.clone();
+        tampered_hdr[6] ^= 0x01;
+        assert!(receiver.decrypt_frame_with_header(0x300, &tampered_hdr, 10).is_none());
+
+        // VP8 interframe (bit 0 == 1): 3-byte unencrypted header.
+        let mut interframe = vec![0x11, 0x22, 0x33];
+        interframe.extend_from_slice(b"secret-vp8-interframe-payload");
+        assert_eq!(vp8_unencrypted_header_len(&interframe), 3);
+        let enc_if = sender.encrypt_frame_with_header(&interframe, 3);
+        assert_eq!(&enc_if[..3], &interframe[..3]);
+        assert_eq!(
+            receiver.decrypt_frame_with_header(0x300, &enc_if, vp8_unencrypted_header_len(&enc_if)).as_deref(),
+            Some(interframe.as_slice()),
+        );
     }
 
     #[test]

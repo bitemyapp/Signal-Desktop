@@ -803,16 +803,8 @@ fn fit_dimensions(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
     ((w * scale).round().max(80.0), (h * scale).round().max(60.0))
 }
 
-/// Render message body with Signal `BodyRange` rich formatting (Bold, Italic, Strikethrough,
-/// Monospace, clickable Spoiler reveal) and `@Name` mention resolution using UTF-16 offsets.
-fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> {
-    if msg.body_ranges.is_empty() {
-        return text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into();
-    }
-
-    let revealed = state.revealed_spoilers.contains(&msg.id);
-    let has_spoiler = msg.body_ranges.iter().any(|r| r.kind == BodyRangeKind::Spoiler);
-
+/// Compute rendered text spans for a message with Signal `BodyRange` formatting and mentions.
+fn build_rich_message_spans(msg: &WireMessage, revealed: bool) -> Vec<(String, Span)> {
     // Map UTF-16 code-unit offsets to UTF-8 byte indices safely.
     let mut u16_to_byte: Vec<(u32, usize)> = Vec::new();
     let mut u16_off = 0u32;
@@ -844,7 +836,7 @@ fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> 
     cuts.sort_unstable();
     cuts.dedup();
 
-    let mut spans: Vec<Span> = Vec::new();
+    let mut spans: Vec<(String, Span)> = Vec::new();
     for win in cuts.windows(2) {
         let (s, e) = (win[0], win[1]);
         if s >= e {
@@ -873,27 +865,45 @@ fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> 
             }
         }
 
-        if let Some(name) = mention_display {
-            spans.push(
-                Span::new(format!("@{name}"))
-                    .bold()
-                    .role(Role::Accent)
-                    .background(Color::rgba(0.24, 0.48, 0.92, 0.16)),
-            );
+        if is_spoiler && !revealed {
+            let mask: String = if mention_display.is_some() {
+                "██████".to_owned()
+            } else {
+                slice
+                    .chars()
+                    .map(|c| if c.is_whitespace() { c } else { '█' })
+                    .collect()
+            };
+            let mut sp = Span::new(mask.clone())
+                .role(Role::Text3)
+                .background(Color::rgba(0.45, 0.48, 0.56, 0.35));
+            if is_bold {
+                sp = sp.bold();
+            }
+            if is_italic {
+                sp = sp.italic();
+            }
+            if is_strike {
+                sp = sp.strikethrough();
+            }
+            if is_mono {
+                sp = sp.mono();
+            }
+            spans.push((mask, sp));
             continue;
         }
 
-        let mut sp = if is_spoiler && !revealed {
-            let mask: String = slice
-                .chars()
-                .map(|c| if c.is_whitespace() { c } else { '█' })
-                .collect();
-            Span::new(mask)
-                .role(Role::Text3)
-                .background(Color::rgba(0.45, 0.48, 0.56, 0.35))
-        } else {
-            Span::new(slice)
-        };
+        if let Some(name) = mention_display {
+            let label = format!("@{name}");
+            let sp = Span::new(label.clone())
+                .bold()
+                .role(Role::Accent)
+                .background(Color::rgba(0.24, 0.48, 0.92, 0.16));
+            spans.push((label, sp));
+            continue;
+        }
+
+        let mut sp = Span::new(slice);
         if is_bold {
             sp = sp.bold();
         }
@@ -906,8 +916,21 @@ fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> 
         if is_mono {
             sp = sp.mono().background(Color::rgba(0.5, 0.5, 0.55, 0.14));
         }
-        spans.push(sp);
+        spans.push((slice.to_owned(), sp));
     }
+    spans
+}
+
+/// Render message body with Signal `BodyRange` rich formatting (Bold, Italic, Strikethrough,
+/// Monospace, clickable Spoiler reveal) and `@Name` mention resolution using UTF-16 offsets.
+fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> {
+    if msg.body_ranges.is_empty() {
+        return text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into();
+    }
+
+    let revealed = state.revealed_spoilers.contains(&msg.id);
+    let has_spoiler = msg.body_ranges.iter().any(|r| r.kind == BodyRangeKind::Spoiler);
+    let spans: Vec<Span> = build_rich_message_spans(msg, revealed).into_iter().map(|(_, s)| s).collect();
 
     let rt = rich_text(spans).font(FontSpec::ui(13.5)).wrap().width(Shrink);
     if has_spoiler && !revealed {
@@ -961,4 +984,62 @@ fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
         },
     ));
     Menu::new("Message").items(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aizu_protocol::{MessageKind, WireBodyRange};
+
+    #[test]
+    fn spoiler_covering_mention_masks_until_revealed() {
+        let msg = WireMessage {
+            id: "m1".into(),
+            conversation_id: "c1".into(),
+            timestamp: 1,
+            received_at: 1,
+            server_timestamp: None,
+            kind: MessageKind::Incoming,
+            author_id: "a1".into(),
+            author_name: "Bob".into(),
+            author_color: "blue".into(),
+            body: "\u{FFFC}".into(),
+            body_ranges: vec![
+                WireBodyRange {
+                    start: 0,
+                    length: 1,
+                    kind: BodyRangeKind::Mention,
+                    mention_aci: Some("11111111-1111-4111-8111-111111111111".into()),
+                    mention_name: Some("SecretPerson".into()),
+                },
+                WireBodyRange {
+                    start: 0,
+                    length: 1,
+                    kind: BodyRangeKind::Spoiler,
+                    mention_aci: None,
+                    mention_name: None,
+                },
+            ],
+            is_edited: false,
+            is_deleted: false,
+            is_view_once: false,
+            expire_timer: 0,
+            expiration_start_timestamp: None,
+            status: None,
+            error_text: None,
+            quote: None,
+            reactions: vec![],
+            attachments: vec![],
+            link_previews: vec![],
+            sticker_emoji: None,
+            is_sticker: false,
+            has_story_reply: false,
+        };
+
+        let hidden: Vec<String> = build_rich_message_spans(&msg, false).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(hidden, vec!["██████"]);
+
+        let shown: Vec<String> = build_rich_message_spans(&msg, true).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(shown, vec!["@SecretPerson"]);
+    }
 }
