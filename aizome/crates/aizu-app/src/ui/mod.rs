@@ -12,8 +12,9 @@ pub mod sidebar;
 pub mod timeline;
 
 use aizome_kit::{column, prelude::*, row, stack};
+use aizu_protocol::{CallPhase, WireCallState};
 
-use crate::format::{format_bytes, format_sidebar_time};
+use crate::format::{format_bytes, format_duration_ms, format_sidebar_time};
 use crate::state::{AizuState, Msg, Overlay, Phase, SettingsTab};
 use crate::ui::inspector::view_inspector;
 use crate::ui::keyring_ui::{view_discovering, view_keyring_chooser, view_linking, view_unlocking};
@@ -58,10 +59,110 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
         base
     };
 
+    let with_call: Element<Msg> = if let Some(call) = &state.active_call {
+        column![view_call_bar(call), with_banner].width(Fill).height(Fill).into()
+    } else {
+        with_banner
+    };
+
     match &state.overlay {
-        Overlay::None => with_banner,
-        overlay => stack![with_banner, view_overlay(state, overlay)].width(Fill).height(Fill).into(),
+        Overlay::None => with_call,
+        overlay => stack![with_call, view_overlay(state, overlay)].width(Fill).height(Fill).into(),
     }
+}
+
+fn view_call_bar(call: &WireCallState) -> Element<Msg> {
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let status_text = match call.phase {
+        CallPhase::IncomingRinging => "Incoming audio call…".to_owned(),
+        CallPhase::OutgoingRinging => "Ringing…".to_owned(),
+        CallPhase::Connecting => "Connecting encrypted audio…".to_owned(),
+        CallPhase::Reconnecting => "Reconnecting…".to_owned(),
+        CallPhase::Ended => "Call ended".to_owned(),
+        CallPhase::Connected => {
+            let elapsed = call.connected_at_ms.map(|s| now_ms.saturating_sub(s)).unwrap_or(0);
+            let mut parts = vec![format_duration_ms(elapsed)];
+            if call.muted {
+                parts.push("Muted".to_owned());
+            }
+            if call.remote_muted {
+                parts.push("Peer muted".to_owned());
+            }
+            parts.join(" · ")
+        }
+    };
+
+    let (bar_edge, icon_role) = match call.phase {
+        CallPhase::Connected => (Edge::Color(Color::rgb(0.24, 0.68, 0.42)), Role::Success),
+        CallPhase::IncomingRinging => (Edge::Focus, Role::Accent),
+        _ => (Edge::Focus, Role::Accent),
+    };
+
+    let speaking_indicator: Element<Msg> = if call.phase == CallPhase::Connected {
+        let remote_active = call.remote_level > 6;
+        let local_active = !call.muted && call.local_level > 6;
+        row![
+            icon(if remote_active { Icon::Volume2 } else { Icon::VolumeX })
+                .size(13.0)
+                .role(if remote_active { Role::Success } else { Role::Text3 }),
+            icon(if call.muted { Icon::MicOff } else { Icon::Mic })
+                .size(13.0)
+                .role(if call.muted {
+                    Role::Danger
+                } else if local_active {
+                    Role::Success
+                } else {
+                    Role::Text3
+                }),
+        ]
+        .spacing(6.0)
+        .into()
+    } else {
+        space(0.0)
+    };
+
+    let actions: Element<Msg> = if call.phase == CallPhase::IncomingRinging {
+        row![
+            button("Accept").icon(Icon::Phone).primary().on_press(Msg::AcceptCall(call.call_id)),
+            button("Decline").icon(Icon::X).destructive().on_press(Msg::DeclineCall(call.call_id)),
+        ]
+        .spacing(8.0)
+        .into()
+    } else {
+        row![
+            button(if call.muted { "Unmute" } else { "Mute" })
+                .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
+                .on_press(Msg::ToggleCallMute),
+            button("End Call").icon(Icon::X).destructive().on_press(Msg::HangupCall(call.call_id)),
+        ]
+        .spacing(8.0)
+        .into()
+    };
+
+    let detail_note: Element<Msg> = if let Some(detail) = &call.status_detail {
+        text(format!("· {detail}")).size(11.5).role(Role::Text3).into()
+    } else {
+        space(0.0)
+    };
+
+    container(
+        row![
+            icon(Icon::Phone).size(15.0).role(icon_role),
+            text(call.peer_name.clone()).size(13.0).semibold(),
+            text(status_text).size(12.0).mono().role(Role::Text2),
+            detail_note,
+            speaking_indicator,
+            spacer(),
+            actions,
+        ]
+        .spacing(10.0),
+    )
+    .padding([7.0, 14.0])
+    .fill(Tone::Chrome)
+    .edges(Edge::Line, Sides::BOTTOM)
+    .left_bar(bar_edge, 3.0)
+    .width(Fill)
+    .into()
 }
 
 fn view_workspace(state: &AizuState) -> Element<Msg> {

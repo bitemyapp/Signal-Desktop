@@ -150,6 +150,17 @@ fn view_header(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
             ]
             .spacing(1.0)
             .width(Fill),
+            if convo.kind == ConversationKind::Private && !convo.is_note_to_self {
+                Element::<Msg>::from(
+                    icon_button(Icon::Phone)
+                        .toolbar()
+                        .selected(state.active_call.as_ref().is_some_and(|c| c.conversation_id == convo.id))
+                        .tooltip("Start Signal audio call")
+                        .on_press(Msg::StartAudioCall(convo.id.clone())),
+                )
+            } else {
+                space(0.0)
+            },
             icon_button(Icon::Search)
                 .toolbar()
                 .selected(state.in_chat_search_open)

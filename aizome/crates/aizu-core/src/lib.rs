@@ -1,6 +1,7 @@
 //! Pure-Rust Signal core for Aizu backed by `signalapp/libsignal` (`v0.108.0`)
 //! and `rusqlite` (`bundled-sqlcipher`) — zero Node.js, zero V8, zero Electron.
 
+pub mod call;
 pub mod crypto;
 pub mod db;
 pub mod fts;
@@ -16,7 +17,8 @@ use std::time::Instant;
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
     CoreError, CoreEvent, CoreMetrics, InitResult, MediaGalleryItem, ResolvedMedia,
-    WireConversation, WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
+    WireCallState, WireConversation, WireLinkingState, WireMessage, WireSafetyNumber,
+    WireSearchResult,
 };
 use libsignal_core::ServiceId;
 use serde_json::Value;
@@ -459,6 +461,29 @@ impl NativeCore {
         })?;
         let _ = self.send_message(&cid, &body, None, &[])?;
         Ok(())
+    }
+
+    pub fn start_audio_call(&self, conversation_id: &str) -> Result<WireCallState, CoreError> {
+        let net = self.net()?;
+        let cid = conversation_id.to_owned();
+        self.rt
+            .block_on(async move { net.calls().start_outgoing_call(&net, &cid).await })
+    }
+
+    pub fn accept_call(&self, call_id: u64) -> Result<(), CoreError> {
+        self.net()?.calls().accept_call(call_id)
+    }
+
+    pub fn decline_call(&self, call_id: u64) -> Result<(), CoreError> {
+        self.net()?.calls().decline_call(call_id)
+    }
+
+    pub fn hangup_call(&self, call_id: u64) -> Result<(), CoreError> {
+        self.net()?.calls().hangup_call(call_id)
+    }
+
+    pub fn set_call_muted(&self, muted: bool) -> Result<(), CoreError> {
+        self.net()?.calls().set_muted(muted)
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {

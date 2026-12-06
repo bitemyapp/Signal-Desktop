@@ -1,0 +1,89 @@
+// RingRTC V4 1:1 call signaling and in-band RTP data channel protobufs
+// (wire-compatible with signalapp/ringrtc v2.75.0).
+
+syntax = "proto2";
+
+package ringrtc_v4;
+
+message Offer {
+  optional ConnectionParametersV4 v4 = 4;
+}
+
+message Answer {
+  optional ConnectionParametersV4 v4 = 4;
+}
+
+message IceCandidate {
+  optional IceCandidateV3 added_V3 = 2;
+  optional SocketAddr removed = 3;
+}
+
+message IceCandidateV3 {
+  optional string sdp = 1;
+}
+
+message SocketAddr {
+  optional bytes ip = 1;
+  optional uint32 port = 2;
+}
+
+enum VideoCodecType {
+  VP8 = 8;
+  VP9 = 9;
+  H264_CONSTRAINED_BASELINE = 40;
+  H264_CONSTRAINED_HIGH = 46;
+  H265 = 47;
+}
+
+message VideoCodec {
+  optional VideoCodecType type = 1;
+}
+
+message ConnectionParametersV4 {
+  optional bytes public_key = 1;
+  optional string ice_ufrag = 2;
+  optional string ice_pwd = 3;
+  optional uint64 max_bitrate_bps = 5;
+  repeated VideoCodec encode_only_video_codecs = 6;
+  repeated VideoCodec decode_only_video_codecs = 7;
+}
+
+// In-band RTP data channel messages (PT = 101, SSRC = 0xD).
+
+message RtpAccepted {
+  optional uint64 id = 1;
+}
+
+message RtpHangup {
+  enum Type {
+    HANGUP_NORMAL          = 0;
+    HANGUP_ACCEPTED        = 1;
+    HANGUP_DECLINED        = 2;
+    HANGUP_BUSY            = 3;
+    HANGUP_NEED_PERMISSION = 4;
+  }
+
+  optional uint64 id       = 1;
+  optional Type   type     = 2;
+  optional uint32 deviceId = 3;
+}
+
+message RtpSenderStatus {
+  optional uint64 id             = 1;
+  optional bool   video_enabled  = 2;
+  optional bool   sharing_screen = 3;
+  optional bool   audio_enabled  = 4;
+}
+
+message RtpReceiverStatus {
+  optional uint64 id              = 1;
+  optional uint64 max_bitrate_bps = 2;
+}
+
+message RtpDataMessage {
+  optional RtpAccepted       accepted       = 1;
+  optional RtpHangup         hangup         = 2;
+  optional RtpSenderStatus   senderStatus   = 3;
+  optional uint64            seqnum         = 4;
+  optional RtpReceiverStatus receiverStatus = 5;
+}

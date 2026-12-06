@@ -8,7 +8,7 @@ use aizome_kit::prelude::*;
 use aizu_core::NativeCore;
 use aizu_keyring::{DiscoveryReport, KeyCandidate, SignalProfile};
 use aizu_protocol::{
-    CoreEvent, CoreMetrics, InitResult, MediaGalleryItem, SocketStatusSnapshot, WireConversation,
+    CoreEvent, CoreMetrics, InitResult, MediaGalleryItem, SocketStatusSnapshot, WireCallState, WireConversation,
     WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
 };
 
@@ -286,6 +286,15 @@ pub enum Msg {
     },
     OpenExternalUrl(String),
 
+    // 1:1 Voice Calls
+    StartAudioCall(String),
+    CallStarted(Result<WireCallState, String>),
+    AcceptCall(u64),
+    DeclineCall(u64),
+    HangupCall(u64),
+    ToggleCallMute,
+    DemoCallConnected(u64),
+
     // Overlays, Menus & Desktop Integration
     OpenQuickSwitcher,
     QuickSwitcherQuery(String),
@@ -319,6 +328,7 @@ pub struct AizuState {
     pub core: Option<NativeCore>,
     pub socket_status: SocketStatusSnapshot,
     pub core_metrics: Option<CoreMetrics>,
+    pub active_call: Option<WireCallState>,
 
     pub conversations: Vec<WireConversation>,
     pub filter: ChatFilter,
@@ -372,6 +382,7 @@ impl AizuState {
             core: None,
             socket_status: SocketStatusSnapshot::default(),
             core_metrics: None,
+            active_call: None,
             conversations: Vec::new(),
             filter: ChatFilter::All,
             sidebar_query: String::new(),

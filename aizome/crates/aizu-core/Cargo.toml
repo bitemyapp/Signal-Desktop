@@ -27,9 +27,13 @@ http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
 
 aes.workspace = true
+aes-gcm = "0.11"
 cbc.workspace = true
+crc32fast = "1"
 hmac = "0.12"
+sha1.workspace = true
 sha2.workspace = true
+pipewire = { version = "0.10.1", features = ["v1_2_0"] }
 base64 = "0.22"
 hex.workspace = true
 uuid = { version = "1", features = ["v4"] }
@@ -43,4 +47,5 @@ libc.workspace = true
 tempfile.workspace = true
 
 [build-dependencies]
+pkg-config = "0.3"
 prost-build = "0.14"

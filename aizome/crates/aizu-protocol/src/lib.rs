@@ -433,7 +433,41 @@ pub struct CoreMetrics {
     pub uptime_secs: f64,
 }
 
-/// Real-time push events emitted by the headless Signal core to the UI.
+/// Lifecycle state of a 1:1 Signal voice call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallPhase {
+    OutgoingRinging,
+    IncomingRinging,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Ended,
+}
+
+/// Snapshot of the active 1:1 Signal audio call surfaced to the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireCallState {
+    pub call_id: u64,
+    pub conversation_id: String,
+    pub peer_name: String,
+    pub peer_id: String,
+    pub phase: CallPhase,
+    pub is_outgoing: bool,
+    pub muted: bool,
+    pub remote_muted: bool,
+    #[serde(default)]
+    pub connected_at_ms: Option<u64>,
+    #[serde(default)]
+    pub local_level: u8,
+    #[serde(default)]
+    pub remote_level: u8,
+    #[serde(default)]
+    pub status_detail: Option<String>,
+}
+
+/// Real-time push events emitted by the Signal core to the UI.
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     SocketStatus(SocketStatusSnapshot),
@@ -444,6 +478,7 @@ pub enum CoreEvent {
     Notification(NotificationEvent),
     BadgeCount(u32),
     LinkingState(WireLinkingState),
+    CallStateChanged(Option<WireCallState>),
     CoreError(String),
     Exited(Option<i32>),
 }

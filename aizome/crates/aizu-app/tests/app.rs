@@ -208,6 +208,21 @@ fn demo_workspace_full_messaging_workflow() {
     assert!(h.theme().is_dark());
     h.render(w, 1.0);
 
+    // 1:1 demo audio call lifecycle (start, connect, mute, hangup) renders cleanly.
+    h.send(Msg::SelectConversation("demo-hana".into()));
+    h.send(Msg::StartAudioCall("demo-hana".into()));
+    let demo_call_id = h.program().state.active_call.as_ref().expect("active call started").call_id;
+    h.render(w, 1.0);
+    h.send(Msg::DemoCallConnected(demo_call_id));
+    assert_eq!(h.program().state.active_call.as_ref().unwrap().phase, aizu_protocol::CallPhase::Connected);
+    h.render(w, 1.0);
+    h.send(Msg::ToggleCallMute);
+    assert!(h.program().state.active_call.as_ref().unwrap().muted);
+    h.render(w, 1.0);
+    h.send(Msg::HangupCall(demo_call_id));
+    assert!(h.program().state.active_call.is_none());
+    h.render(w, 1.0);
+
     // Exact incremental damage oracle matches full redraw!
     let check = h.check_frame_exact(w, 1.0);
     assert_eq!(check.differing_pixels, 0, "incremental damage diverged from full redraw: {check:?}");

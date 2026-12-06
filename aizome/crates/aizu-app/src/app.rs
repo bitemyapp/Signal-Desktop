@@ -12,8 +12,8 @@ use aizu_core::NativeCore;
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_keyring::{CandidateStatus, KeyCandidate, KeySourceKind, SignalProfile};
 use aizu_protocol::{
-    CoreEvent, MessageKind, MessageStatus, WireAttachment, WireConversation, WireLinkingState, WireMessage,
-    WireQuote, WireReaction, WireSafetyNumber, WireSearchResult,
+    CallPhase, CoreEvent, MessageKind, MessageStatus, WireAttachment, WireCallState, WireConversation,
+    WireLinkingState, WireMessage, WireQuote, WireReaction, WireSafetyNumber, WireSearchResult,
 };
 use serde_json::json;
 
@@ -373,10 +373,17 @@ impl AizuApp {
             return;
         };
         let unread = self.state.total_unread();
-        let title = match (&self.state.phase, self.state.active_conversation()) {
-            (Phase::Ready, Some(c)) if unread > 0 => format!("({unread}) {} — Aizu", c.title),
-            (Phase::Ready, Some(c)) => format!("{} — Aizu", c.title),
-            _ => "Aizu — Signal".to_owned(),
+        let title = if let Some(call) = &self.state.active_call {
+            match call.phase {
+                CallPhase::IncomingRinging => format!("Incoming Call · {} — Aizu", call.peer_name),
+                _ => format!("On Call · {} — Aizu", call.peer_name),
+            }
+        } else {
+            match (&self.state.phase, self.state.active_conversation()) {
+                (Phase::Ready, Some(c)) if unread > 0 => format!("({unread}) {} — Aizu", c.title),
+                (Phase::Ready, Some(c)) => format!("{} — Aizu", c.title),
+                _ => "Aizu — Signal".to_owned(),
+            }
         };
         cx.set_title(win, title);
     }
@@ -585,6 +592,7 @@ impl Program for AizuApp {
                     self.state.media_cache = crate::media::MediaCache::new(192);
                     self.state.resolved_files.clear();
                     self.state.status_banner = None;
+                    self.state.active_call = None;
 
                     self.state.core = Some(handle.clone());
                     self.state.socket_status = init.socket_status.clone();
@@ -715,6 +723,22 @@ impl Program for AizuApp {
                     } else if matches!(self.state.phase, Phase::Linking { .. }) {
                         self.state.phase = Phase::Linking { state: st };
                     }
+                }
+                CoreEvent::CallStateChanged(call) => {
+                    let is_new_incoming = call.as_ref().is_some_and(|c| {
+                        c.phase == CallPhase::IncomingRinging
+                            && self.state.active_call.as_ref().map(|p| p.call_id) != Some(c.call_id)
+                    });
+                    if is_new_incoming && let Some(c) = &call {
+                        if !self.state.window_focused {
+                            cx.notify(&c.peer_name, "Incoming Signal audio call");
+                        }
+                        if let Some(win) = self.state.main_window {
+                            cx.activate(win);
+                        }
+                    }
+                    self.state.active_call = call;
+                    self.update_window_title(cx);
                 }
                 CoreEvent::CoreError(err) => {
                     self.state.status_banner = Some((format!("Signal core notice: {err}"), true));
@@ -1452,6 +1476,113 @@ impl Program for AizuApp {
                 }
             }
             Msg::OpenExternalUrl(url) => cx.open_url(&url),
+
+            // 1:1 Voice Calls
+            Msg::StartAudioCall(cid) => {
+                if self.state.active_call.is_some() {
+                    self.state.status_banner = Some(("A call is already active.".into(), true));
+                    return;
+                }
+                if self.state.options.demo {
+                    let peer_name = self
+                        .state
+                        .conversations
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| "Contact".to_owned());
+                    let call_id = self.state.demo_next_msg_id.wrapping_add(1);
+                    self.state.demo_next_msg_id = call_id;
+                    self.state.active_call = Some(WireCallState {
+                        call_id,
+                        conversation_id: cid.clone(),
+                        peer_name,
+                        peer_id: cid,
+                        phase: CallPhase::OutgoingRinging,
+                        is_outgoing: true,
+                        muted: false,
+                        remote_muted: false,
+                        connected_at_ms: None,
+                        local_level: 0,
+                        remote_level: 0,
+                        status_detail: Some("Demo audio".into()),
+                    });
+                    self.update_window_title(cx);
+                    cx.after(Duration::from_millis(1200), Msg::DemoCallConnected(call_id));
+                } else if let Some(core) = self.state.core.clone() {
+                    cx.spawn(move || Msg::CallStarted(core.start_audio_call(&cid).map_err(|e| e.to_string())));
+                }
+            }
+            Msg::CallStarted(Ok(st)) => {
+                self.state.active_call = Some(st);
+                self.update_window_title(cx);
+            }
+            Msg::CallStarted(Err(e)) => {
+                self.state.status_banner = Some((format!("Call failed: {e}"), true));
+            }
+            Msg::DemoCallConnected(call_id) => {
+                if let Some(call) = &mut self.state.active_call
+                    && call.call_id == call_id
+                    && call.phase == CallPhase::OutgoingRinging
+                {
+                    call.phase = CallPhase::Connected;
+                    call.connected_at_ms = Some(chrono::Utc::now().timestamp_millis().max(0) as u64);
+                    call.remote_level = 24;
+                    call.local_level = 16;
+                    self.update_window_title(cx);
+                }
+            }
+            Msg::AcceptCall(call_id) => {
+                if self.state.options.demo {
+                    if let Some(call) = &mut self.state.active_call
+                        && call.call_id == call_id
+                    {
+                        call.phase = CallPhase::Connected;
+                        call.connected_at_ms = Some(chrono::Utc::now().timestamp_millis().max(0) as u64);
+                        self.update_window_title(cx);
+                    }
+                } else if let Some(core) = self.state.core.clone() {
+                    if let Some(call) = &mut self.state.active_call
+                        && call.call_id == call_id
+                    {
+                        call.phase = CallPhase::Connecting;
+                    }
+                    cx.spawn(move || Msg::ActionCompleted(core.accept_call(call_id).map_err(|e| e.to_string())));
+                }
+            }
+            Msg::DeclineCall(call_id) => {
+                if self.state.active_call.as_ref().is_some_and(|c| c.call_id == call_id) {
+                    self.state.active_call = None;
+                    self.update_window_title(cx);
+                }
+                if !self.state.options.demo
+                    && let Some(core) = self.state.core.clone()
+                {
+                    cx.spawn(move || Msg::ActionCompleted(core.decline_call(call_id).map_err(|e| e.to_string())));
+                }
+            }
+            Msg::HangupCall(call_id) => {
+                if self.state.active_call.as_ref().is_some_and(|c| c.call_id == call_id) {
+                    self.state.active_call = None;
+                    self.update_window_title(cx);
+                }
+                if !self.state.options.demo
+                    && let Some(core) = self.state.core.clone()
+                {
+                    cx.spawn(move || Msg::ActionCompleted(core.hangup_call(call_id).map_err(|e| e.to_string())));
+                }
+            }
+            Msg::ToggleCallMute => {
+                if let Some(call) = &mut self.state.active_call {
+                    call.muted = !call.muted;
+                    let next = call.muted;
+                    if !self.state.options.demo
+                        && let Some(core) = self.state.core.clone()
+                    {
+                        cx.spawn(move || Msg::ActionCompleted(core.set_call_muted(next).map_err(|e| e.to_string())));
+                    }
+                }
+            }
 
             // Overlays & Global Actions
             Msg::OpenQuickSwitcher => {

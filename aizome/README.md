@@ -32,7 +32,7 @@ aizome-aizu --demo           # Launch offline UI demo with synthetic conversatio
 
 ## Current Limits
 
-- **Voice and video calls** (RingRTC) are not yet supported in Aizu; call notifications appear in the timeline, and calls should be answered on a phone or secondary device.
+- **1:1 Signal voice calls** are implemented natively in pure Rust (RingRTC V4 signaling, X25519 + HKDF-SHA256 key exchange, RFC 7714 `AEAD_AES_256_GCM` SRTP, ICE/STUN/TURN, Opus 48 kHz mono VOIP, and PipeWire full-duplex audio). **Video calls** and **group calls** are not yet supported; those should be answered on a phone or secondary device.
 - **View-once media** shows a safe tombstone prompting you to open it on your phone.
 - **Stories** are not surfaced in the main chat workspace.
 - **First-time device linking** works via QR code (`Link New Device (QR)…`), while reusing an existing desktop session requires no re-linking.

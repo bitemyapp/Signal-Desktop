@@ -41,6 +41,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, mpsc, watch};
 
+use crate::call::{CallManager, IceRelay};
 use crate::crypto::{
     decrypt_attachment_v2, encrypt_attachment_v2, pad_message, unpad_message, write_local_attachment,
 };
@@ -104,6 +105,7 @@ pub struct SignalNet {
     auth_conn: Arc<RwLock<Option<Arc<AuthenticatedChatConnection>>>>,
     socket_status: Arc<Mutex<SocketStatusSnapshot>>,
     on_event: EventCallback,
+    calls: Arc<CallManager>,
     shutdown_tx: watch::Sender<bool>,
     link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
 }
@@ -134,6 +136,7 @@ impl SignalNet {
         }
         let http = http_builder.build().expect("build reqwest client");
         let (shutdown_tx, _) = watch::channel(false);
+        let calls = CallManager::new(Arc::clone(&on_event));
 
         Arc::new(Self {
             cm,
@@ -143,9 +146,104 @@ impl SignalNet {
             auth_conn: Arc::new(RwLock::new(None)),
             socket_status: Arc::new(Mutex::new(SocketStatusSnapshot::default())),
             on_event,
+            calls,
             shutdown_tx,
             link_cancel_tx: Mutex::new(None),
         })
+    }
+
+    pub fn calls(&self) -> &Arc<CallManager> {
+        &self.calls
+    }
+
+    pub async fn credentials(&self) -> Option<AccountCredentials> {
+        self.creds.read().await.clone()
+    }
+
+    pub fn resolve_call_peer(&self, conversation_id: &str) -> Result<(String, String, Vec<u8>), CoreError> {
+        let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+        let convo = db
+            .get_conversation_raw(conversation_id)
+            .ok_or_else(|| core_err("Conversation not found".into()))?;
+        if convo.get("type").and_then(Value::as_str) == Some("group") {
+            return Err(core_err("Group voice calls are not yet supported (1:1 calls only)".into()));
+        }
+        let sid = convo
+            .get("serviceId")
+            .or_else(|| convo.get("aci"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("Contact missing Signal ACI".into()))?
+            .to_lowercase();
+        let name = db
+            .get_conversation(conversation_id, false)
+            .map(|c| c.title)
+            .unwrap_or_else(|_| sid.clone());
+        let id_row = db
+            .load_identity_key(&sid)
+            .ok_or_else(|| core_err("No identity key stored for this contact yet — send a message first".into()))?;
+        Ok((sid, name, id_row.public_key))
+    }
+
+    pub fn resolve_call_peer_by_sid(&self, sid: &str) -> Result<(String, String, Vec<u8>), CoreError> {
+        let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+        let cid = db.ensure_direct_conversation(sid, None)?;
+        let name = db
+            .get_conversation(&cid, false)
+            .map(|c| c.title)
+            .unwrap_or_else(|_| sid.to_owned());
+        let id_row = db
+            .load_identity_key(sid)
+            .ok_or_else(|| core_err("Missing remote identity key".into()))?;
+        Ok((cid, name, id_row.public_key))
+    }
+
+    pub async fn fetch_ice_relays(&self) -> Vec<IceRelay> {
+        #[derive(Deserialize)]
+        struct RelaysResp {
+            #[serde(default)]
+            relays: Vec<IceRelay>,
+        }
+        let Some(conn) = self.auth_conn.read().await.clone() else {
+            return Vec::new();
+        };
+        let Ok(path) = "/v2/calling/relays".parse() else {
+            return Vec::new();
+        };
+        let req = chat::Request {
+            method: Method::GET,
+            path,
+            headers: http::HeaderMap::new(),
+            body: None,
+        };
+        let Ok(resp) = conn.send(req, Duration::from_secs(8)).await else {
+            return Vec::new();
+        };
+        if !resp.status.is_success() {
+            return Vec::new();
+        }
+        let body = resp.body.unwrap_or_default();
+        serde_json::from_slice::<RelaysResp>(&body)
+            .map(|r| r.relays)
+            .unwrap_or_default()
+    }
+
+    pub async fn send_call_message(
+        &self,
+        creds: &AccountCredentials,
+        target_sid: &str,
+        call_msg: signalservice::CallMessage,
+        urgent: bool,
+    ) -> Result<(), CoreError> {
+        let now = now_ms();
+        let content = Content {
+            content: Some(signalservice::content::Content::CallMessage(call_msg)),
+            ..Default::default()
+        };
+        if target_sid.eq_ignore_ascii_case(&creds.aci) {
+            self.send_sync_content(creds, &content, now).await
+        } else {
+            self.send_content_to_service_id(creds, target_sid, &content, now, true, urgent).await
+        }
     }
 
     pub fn current_socket_status(&self) -> SocketStatusSnapshot {
@@ -277,6 +375,7 @@ impl SignalNet {
 
     /// Signal background tasks to stop and disconnect WebSocket cleanly.
     pub async fn stop(&self) {
+        self.calls.stop_all();
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut g) = self.link_cancel_tx.lock()
             && let Some(tx) = g.take()
@@ -294,7 +393,7 @@ impl SignalNet {
     // =========================================================================
 
     fn handle_incoming_envelope(
-        &self,
+        self: &Arc<Self>,
         creds: &AccountCredentials,
         envelope_bytes: Bytes,
         server_delivery_ts: u64,
@@ -554,6 +653,18 @@ impl SignalNet {
             }
             Some(signalservice::content::Content::SyncMessage(sync)) => {
                 self.handle_sync_message(creds, sync, server_ts, server_guid.as_deref());
+            }
+            Some(signalservice::content::Content::CallMessage(call_msg)) => {
+                if let Some(sid) = source_sid {
+                    let this = Arc::clone(self);
+                    let calls = Arc::clone(&self.calls);
+                    let creds_c = creds.clone();
+                    tokio::spawn(async move {
+                        calls
+                            .handle_incoming_call_message(&this, &creds_c, &sid, source_device, call_msg, env_ts)
+                            .await;
+                    });
+                }
             }
             _ => {}
         }
