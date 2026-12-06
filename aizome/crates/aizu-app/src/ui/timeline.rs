@@ -557,14 +557,19 @@ fn view_attachment_card(state: &AizuState, msg: &WireMessage, att: &WireAttachme
             let (dw, dh) = fit_dimensions(w as f64, h as f64, 420.0, 260.0);
             image(img.clone()).fit(Fit::Contain).width(dw).height(dh).into()
         } else {
+            let placeholder = if state.media_cache.is_in_flight(&media_key) {
+                "Downloading image…"
+            } else if state.media_cache.is_failed(&media_key) {
+                "Image unavailable (click to retry)"
+            } else if att.pending {
+                "Downloading image…"
+            } else {
+                att.file_name.as_deref().unwrap_or("Photo")
+            };
             container(
                 row![
                     icon(Icon::Image).size(16.0).role(Role::Text2),
-                    text(if att.pending {
-                        "Downloading image…"
-                    } else {
-                        att.file_name.as_deref().unwrap_or("Photo")
-                    })
+                    text(placeholder)
                     .size(12.0)
                     .role(Role::Text2),
                 ]

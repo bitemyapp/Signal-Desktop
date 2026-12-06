@@ -191,7 +191,8 @@ impl AizuApp {
             .state
             .active_messages()
             .iter()
-            .flat_map(|m| m.attachments.iter().filter(|a| a.is_image() && !a.pending).map(|a| (m.id.clone(), a.index)))
+            .rev()
+            .flat_map(|m| m.attachments.iter().filter(|a| a.is_image()).map(|a| (m.id.clone(), a.index)))
             .filter(|(mid, idx)| {
                 let key = format!("att:{mid}:{idx}");
                 !self.state.media_cache.is_pending_or_known(&key)
@@ -1355,7 +1356,10 @@ impl Program for AizuApp {
             // Media & Lightbox
             Msg::MediaDecoded { key, result } => match result {
                 Ok(img) => self.state.media_cache.insert(key, img),
-                Err(_) => self.state.media_cache.mark_failed(&key),
+                Err(err) => {
+                    log::warn!("media decode failed for {key}: {err}");
+                    self.state.media_cache.mark_failed(&key);
+                }
             },
             Msg::OpenAttachment { message_id, attachment_index } => {
                 let found = self.state.active_messages().iter().find(|m| m.id == message_id).and_then(|m| {
@@ -1375,6 +1379,7 @@ impl Program for AizuApp {
                     return;
                 }
                 if let Some(core) = self.state.core.clone() {
+                    self.state.media_cache.clear_failed(&key);
                     if is_image {
                         self.state.overlay = Overlay::Lightbox {
                             title: title.clone(),
@@ -1383,13 +1388,15 @@ impl Program for AizuApp {
                             file_path: None,
                         };
                     }
+                    let inline_key = key.clone();
                     cx.spawn(move || {
                         let res = core
                             .resolve_attachment(&message_id, attachment_index, false)
                             .map_err(|e| e.to_string())
                             .and_then(|r| {
-                                r.path.map(PathBuf::from).ok_or_else(|| "Attachment still downloading…".into())
+                                r.path.map(PathBuf::from).ok_or_else(|| "Attachment unavailable on Signal CDN".into())
                             });
+                        let _ = inline_key;
                         Msg::AttachmentResolvedForOpen { title, subtitle, is_image, result: res }
                     });
                 }

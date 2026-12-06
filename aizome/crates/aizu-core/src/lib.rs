@@ -263,21 +263,27 @@ impl NativeCore {
             && let Some(abs) = safe_join_inside(&att_root, tp)
             && abs.is_file()
         {
-            let plain = read_local_attachment(
+            match read_local_attachment(
                 &abs,
                 rec.thumbnail_local_key.as_deref(),
                 rec.thumbnail_version,
                 rec.thumbnail_size.map(|s| s as usize),
-            )
-            .map_err(|e| core_err(format!("decrypt thumbnail: {e}")))?;
-            let out_path = write_temp_media(&temp_dir, message_id, attachment_index, true, &rec.content_type, &plain)?;
-            return Ok(ResolvedMedia {
-                path: Some(out_path.to_string_lossy().into_owned()),
-                pending: false,
-                content_type: Some(rec.content_type),
-                file_name: rec.file_name,
-                size: Some(plain.len() as u64),
-            });
+            ) {
+                Ok(plain) => {
+                    let out_path =
+                        write_temp_media(&temp_dir, message_id, attachment_index, true, &rec.content_type, &plain)?;
+                    return Ok(ResolvedMedia {
+                        path: Some(out_path.to_string_lossy().into_owned()),
+                        pending: false,
+                        content_type: Some(rec.content_type),
+                        file_name: rec.file_name,
+                        size: Some(plain.len() as u64),
+                    });
+                }
+                Err(e) => {
+                    log::warn!("local thumbnail decrypt failed for {message_id}[{attachment_index}]: {e}; falling back");
+                }
+            }
         }
 
         // Try full local attachment on disk.
@@ -285,21 +291,30 @@ impl NativeCore {
             && let Some(abs) = safe_join_inside(&att_root, rel)
             && abs.is_file()
         {
-            let plain = read_local_attachment(
+            match read_local_attachment(
                 &abs,
                 rec.local_key.as_deref(),
                 rec.version,
                 (rec.size > 0).then_some(rec.size as usize),
-            )
-            .map_err(|e| core_err(format!("decrypt attachment: {e}")))?;
-            let out_path = write_temp_media(&temp_dir, message_id, attachment_index, false, &rec.content_type, &plain)?;
-            return Ok(ResolvedMedia {
-                path: Some(out_path.to_string_lossy().into_owned()),
-                pending: false,
-                content_type: Some(rec.content_type),
-                file_name: rec.file_name,
-                size: Some(plain.len() as u64),
-            });
+            ) {
+                Ok(plain) => {
+                    let out_path =
+                        write_temp_media(&temp_dir, message_id, attachment_index, false, &rec.content_type, &plain)?;
+                    return Ok(ResolvedMedia {
+                        path: Some(out_path.to_string_lossy().into_owned()),
+                        pending: false,
+                        content_type: Some(rec.content_type),
+                        file_name: rec.file_name,
+                        size: Some(plain.len() as u64),
+                    });
+                }
+                Err(e) => {
+                    log::warn!("local attachment decrypt failed for {message_id}[{attachment_index}]: {e}");
+                    if rec.cdn_key.is_none() || rec.key_b64.is_none() {
+                        return Err(core_err(format!("decrypt attachment: {e}")));
+                    }
+                }
+            }
         }
 
         // Otherwise download from Signal CDN2/CDN3 on demand!

@@ -50,6 +50,7 @@ pub struct AttachmentRecord {
     pub message_id: String,
     pub conversation_id: String,
     pub index: usize,
+    pub order_in_message: i64,
     pub content_type: String,
     pub file_name: Option<String>,
     pub size: u64,
@@ -1072,6 +1073,10 @@ impl SignalDb {
             message_id: message_id.to_owned(),
             conversation_id: cid,
             index,
+            order_in_message: att_val
+                .get("orderInMessage")
+                .and_then(Value::as_i64)
+                .unwrap_or(index as i64),
             content_type: att_val
                 .get("contentType")
                 .and_then(Value::as_str)
@@ -1110,6 +1115,7 @@ impl SignalDb {
         &self,
         message_id: &str,
         index: usize,
+        order_in_message: i64,
         rel_path: &str,
         local_key_b64: &str,
         plaintext_hash_b64: &str,
@@ -1118,9 +1124,9 @@ impl SignalDb {
         if self.has_message_attachments {
             let _ = self.conn.execute(
                 "UPDATE message_attachments
-                 SET path = ?3, localKey = ?4, plaintextHash = ?5, version = 2, size = ?6
+                 SET path = ?3, localKey = ?4, plaintextHash = ?5, version = 2, size = ?6, pending = 0
                  WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment' AND orderInMessage = ?2",
-                params![message_id, index as i64, rel_path, local_key_b64, plaintext_hash_b64, size as i64],
+                params![message_id, order_in_message, rel_path, local_key_b64, plaintext_hash_b64, size as i64],
             );
         }
         if let Some(mut msg) = self.get_message_raw(message_id)
@@ -1571,6 +1577,7 @@ impl SignalDb {
             };
             let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 let mid: String = r.get(0)?;
+                let order_in_msg: i64 = r.get(1).unwrap_or(0);
                 let size: i64 = r.get(2).unwrap_or(0);
                 let ct: String = r.get(3).unwrap_or_else(|_| "application/octet-stream".into());
                 let path: Option<String> = r.get(4).ok().flatten();
@@ -1592,6 +1599,7 @@ impl SignalDb {
 
                 let pending = path.is_none() && cdn_key.is_some();
                 let mut att = json!({
+                    "orderInMessage": order_in_msg,
                     "size": size.max(0),
                     "contentType": ct,
                     "path": path,

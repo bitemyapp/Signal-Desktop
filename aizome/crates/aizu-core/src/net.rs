@@ -120,11 +120,19 @@ impl SignalNet {
             HashMap::new(),
             BuildVariant::Production,
         ));
-        let http = reqwest::Client::builder()
+        let mut http_builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(45))
-            .user_agent(USER_AGENT)
-            .build()
-            .expect("build reqwest client");
+            .user_agent(USER_AGENT);
+        if let libsignal_net::certs::RootCertificates::FromStaticDers(ders) =
+            libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES
+        {
+            for der in ders {
+                if let Ok(cert) = reqwest::Certificate::from_der(der) {
+                    http_builder = http_builder.add_root_certificate(cert);
+                }
+            }
+        }
+        let http = http_builder.build().expect("build reqwest client");
         let (shutdown_tx, _) = watch::channel(false);
 
         Arc::new(Self {
@@ -1743,14 +1751,19 @@ impl SignalNet {
         let keys = B64
             .decode(key_b64.trim())
             .map_err(|e| core_err(format!("decode attachment key: {e}")))?;
-        let digest = rec.digest_b64.as_deref().and_then(|d| B64.decode(d.trim()).ok());
+        let digest = rec
+            .digest_b64
+            .as_deref()
+            .and_then(|d| B64.decode(d.trim()).ok())
+            .filter(|d| d.len() == 32);
 
-        let base_url = match rec.cdn_number.unwrap_or(2) {
+        let base_url = match rec.cdn_number.unwrap_or(0) {
             0 => "https://cdn.signal.org",
             3 => "https://cdn3.signal.org",
             _ => "https://cdn2.signal.org",
         };
-        let url = format!("{base_url}/attachments/{cdn_key}");
+        let encoded_key = url_encode_simple(cdn_key);
+        let url = format!("{base_url}/attachments/{encoded_key}");
         let resp = self
             .http
             .get(&url)
@@ -1775,11 +1788,15 @@ impl SignalNet {
                 let _ = db.update_attachment_local(
                     &rec.message_id,
                     rec.index,
+                    rec.order_in_message,
                     &rel,
                     &local_key,
                     &pt_hash,
                     plain.len() as u64,
                 );
+                if let Ok(Some(updated)) = db.get_message_by_id(&rec.message_id) {
+                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+                }
             }
         }
         Ok(plain)

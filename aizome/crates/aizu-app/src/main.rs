@@ -203,19 +203,45 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
             }
         }
     }
+    let mut sample_image_status = "none".to_owned();
+    'find_img: for c in convos.iter().take(15) {
+        if let Ok((msgs, _)) = core.get_messages(&c.id, None, 40) {
+            for m in msgs.iter().rev() {
+                for att in &m.attachments {
+                    if att.is_image() {
+                        sample_image_status = match core.resolve_attachment(&m.id, att.index, true) {
+                            Ok(resolved) => match resolved.path {
+                                Some(p) => match aizu_app::media::decode_image_file(std::path::Path::new(&p), 640) {
+                                    Ok(img) => {
+                                        let (w, h) = img.pixel_size();
+                                        format!("ok({w}x{h},pending={})", att.pending)
+                                    }
+                                    Err(e) => format!("decode-err({e})"),
+                                },
+                                None => format!("no-path(pending={})", att.pending),
+                            },
+                            Err(e) => format!("resolve-err({e})"),
+                        };
+                        break 'find_img;
+                    }
+                }
+            }
+        }
+    }
     let metrics = core.get_metrics().ok();
     let boot_ms = t0.elapsed().as_millis();
     let t_shut = Instant::now();
     core.shutdown();
     let shutdown_ms = t_shut.elapsed().as_millis();
     println!(
-        "Core OK: signal=v{} status={} socket={} conversations={} sample_msgs={} search_hits={} rss={:.1} MiB anon={:.1} MiB boot={}ms shutdown={}ms",
+        "Core OK: signal=v{} status={} socket={} conversations={} sample_msgs={} search_hits={} sample_img={} rss={:.1} MiB anon={:.1} MiB boot={}ms shutdown={}ms",
         init.signal_version,
         init.status,
         socket_label,
         convos.len(),
         sample_msg_count,
         search_hits,
+        sample_image_status,
         metrics.as_ref().map_or(0.0, |m| m.rss_bytes as f64 / (1024.0 * 1024.0)),
         metrics.as_ref().map_or(0.0, |m| m.heap_used_bytes as f64 / (1024.0 * 1024.0)),
         boot_ms,

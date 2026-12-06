@@ -174,12 +174,14 @@ pub fn read_local_attachment(
     expected_size: Option<usize>,
 ) -> Result<Vec<u8>, CryptoError> {
     let raw = fs::read(abs_path)?;
-    if version.unwrap_or(1) >= 2
-        && let Some(key_b64) = local_key_b64
-        && !key_b64.is_empty()
-    {
-        let keys = B64.decode(key_b64.trim())?;
-        decrypt_attachment_v2(&raw, &keys, None, expected_size)
+    let has_key = local_key_b64.is_some_and(|k| !k.trim().is_empty());
+    if has_key && version.unwrap_or(2) >= 2 {
+        let keys = B64.decode(local_key_b64.unwrap().trim())?;
+        match decrypt_attachment_v2(&raw, &keys, None, expected_size) {
+            Ok(plain) => Ok(plain),
+            Err(_) if version.is_none() => Ok(raw),
+            Err(e) => Err(e),
+        }
     } else {
         Ok(raw)
     }

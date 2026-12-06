@@ -38,6 +38,18 @@ impl MediaCache {
         self.images.contains_key(key) || self.in_flight.contains_key(key) || self.failed.contains_key(key)
     }
 
+    pub fn is_in_flight(&self, key: &str) -> bool {
+        self.in_flight.contains_key(key)
+    }
+
+    pub fn is_failed(&self, key: &str) -> bool {
+        self.failed.contains_key(key)
+    }
+
+    pub fn clear_failed(&mut self, key: &str) {
+        self.failed.remove(key);
+    }
+
     pub fn mark_in_flight(&mut self, key: String) {
         self.in_flight.insert(key, ());
     }
