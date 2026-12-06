@@ -709,6 +709,11 @@ impl NativeCore {
         self.net().ok()?.calls().take_video_frame(is_local, participant_id)
     }
 
+    pub fn probe_calling_relays(&self) -> Result<String, CoreError> {
+        let net = self.net()?;
+        Ok(self.rt.block_on(async move { call::probe_calling_relays(&net).await }))
+    }
+
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {
         let net = self.net()?;
         Ok(net.start_qr_linking(self.rt.handle()))

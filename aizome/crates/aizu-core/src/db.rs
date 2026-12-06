@@ -1619,14 +1619,21 @@ impl SignalDb {
     // -------------------------------------------------------------------------
 
     pub fn load_session(&self, our_sid: &str, remote_sid: &str, device_id: u32) -> Option<Vec<u8>> {
-        let qid = format!("{}.{}.{}", our_sid.to_lowercase(), remote_sid.to_lowercase(), device_id);
-        let alt = format!("{}.{}", remote_sid.to_lowercase(), device_id);
-        // Modern Signal-Desktop stores `record BLOB`; older stored JSON.
+        let our_lower = our_sid.to_lowercase();
+        let rem_lower = remote_sid.to_lowercase();
+        // Signal-Desktop's canonical schema (migration 88) uses `${ourServiceId}:${theirServiceId}.${deviceId}`.
+        // Order by rowid DESC so any newer session written before deduplication wins over a stale row.
+        let canonical = format!("{our_lower}:{rem_lower}.{device_id}");
+        let legacy_dot = format!("{our_lower}.{rem_lower}.{device_id}");
+        let legacy_short = format!("{rem_lower}.{device_id}");
         if let Ok(Some(blob)) = self
             .conn
             .query_row(
-                "SELECT record FROM sessions WHERE id = ?1 OR id = ?2 OR (lower(ourServiceId) = lower(?3) AND lower(serviceId) = lower(?4) AND deviceId = ?5) LIMIT 1",
-                params![qid, alt, our_sid, remote_sid, device_id as i64],
+                "SELECT record FROM sessions \
+                 WHERE id = ?1 OR id = ?2 OR id = ?3 \
+                    OR (lower(ourServiceId) = lower(?4) AND lower(serviceId) = lower(?5) AND deviceId = ?6) \
+                 ORDER BY rowid DESC LIMIT 1",
+                params![canonical, legacy_dot, legacy_short, our_lower, rem_lower, device_id as i64],
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()
@@ -1645,10 +1652,21 @@ impl SignalDb {
     ) -> Result<(), CoreError> {
         let our_lower = our_sid.to_lowercase();
         let rem_lower = remote_sid.to_lowercase();
-        let qid = format!("{our_lower}.{rem_lower}.{device_id}");
+        // Match Signal-Desktop's canonical primary key (`${ourServiceId}:${theirServiceId}.${deviceId}`)
+        // and purge any legacy dot-separated duplicate rows for the same address so ratchets never fork.
+        let qid = format!("{our_lower}:{rem_lower}.{device_id}");
+        let legacy_dot = format!("{our_lower}.{rem_lower}.{device_id}");
+        let legacy_short = format!("{rem_lower}.{device_id}");
         let cid = self
             .find_conversation_id_by_service_id(&rem_lower)
             .unwrap_or_else(|| rem_lower.clone());
+        let _ = self.conn.execute(
+            "DELETE FROM sessions \
+             WHERE ((lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3) \
+                    OR id = ?5 OR id = ?6) \
+               AND id != ?4",
+            params![our_lower, rem_lower, device_id as i64, qid, legacy_dot, legacy_short],
+        );
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
@@ -3007,5 +3025,50 @@ mod tests {
             .expect("block")
             .expect("convo");
         assert!(blocked.is_blocked);
+    }
+
+    #[test]
+    fn session_store_uses_canonical_colon_id_and_deduplicates_legacy_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("cd".repeat(32)).expect("hex key");
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
+
+        let our = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let peer = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let canonical = format!("{our}:{peer}.1");
+        let legacy_dot = format!("{our}.{peer}.1");
+
+        // Simulate Signal Desktop's older colon row followed by an older Aizu dot-key row.
+        db.conn
+            .execute(
+                "INSERT INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![canonical, our, peer, peer, b"older-desktop".as_slice()],
+            )
+            .expect("insert canonical");
+        db.conn
+            .execute(
+                "INSERT INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![legacy_dot, our, peer, peer, b"newer-legacy-dot".as_slice()],
+            )
+            .expect("insert legacy dot");
+
+        // Loading before consolidation must prefer the newest rowid rather than the stale row.
+        assert_eq!(db.load_session(our, peer, 1).as_deref(), Some(b"newer-legacy-dot".as_slice()));
+
+        // Storing a session writes only the canonical colon ID and purges the legacy duplicate.
+        db.store_session(our, peer, 1, b"fresh-ratchet").expect("store session");
+        assert_eq!(db.load_session(our, peer, 1).as_deref(), Some(b"fresh-ratchet".as_slice()));
+
+        let ids: Vec<String> = db
+            .conn
+            .prepare("SELECT id FROM sessions WHERE lower(serviceId) = lower(?1)")
+            .expect("prepare")
+            .query_map([peer], |r| r.get(0))
+            .expect("query")
+            .flatten()
+            .collect();
+        assert_eq!(ids, vec![canonical]);
     }
 }

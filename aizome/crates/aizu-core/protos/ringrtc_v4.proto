@@ -87,3 +87,8 @@ message RtpDataMessage {
   optional uint64            seqnum         = 4;
   optional RtpReceiverStatus receiverStatus = 5;
 }
+
+// RingRTC signaling::CallMessage wrapper carried inside SignalService.CallMessage.Opaque.data.
+message SignalingCallMessage {
+  optional bytes group_call_message = 1;
+}

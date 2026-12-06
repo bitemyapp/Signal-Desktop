@@ -413,13 +413,14 @@ impl CallManager {
                 return Err(core_err("Not linked to Signal".into()));
             }
         };
-        let (peer_sid, peer_name, remote_identity_key) = match net.resolve_call_peer(conversation_id) {
-            Ok(v) => v,
-            Err(e) => {
-                self.clear_if_matches(call_id);
-                return Err(e);
-            }
-        };
+        let (peer_sid, peer_name, remote_identity_key) =
+            match net.resolve_call_peer_or_fetch(&creds, conversation_id).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.clear_if_matches(call_id);
+                    return Err(e);
+                }
+            };
 
         let keypair = CallKeyPair::generate();
         let local_ufrag = random_ice_ufrag();
@@ -513,6 +514,8 @@ impl CallManager {
     }
 
     /// Handle an incoming `SignalService.CallMessage` decrypted by `SignalNet`.
+    /// `message_age_ms` is the server-clock age (`server_delivery_ts - server_ts`), matching
+    /// RingRTC's `age_sec` check and avoiding local/remote clock-skew false positives.
     pub async fn handle_incoming_call_message(
         self: &Arc<Self>,
         net: &Arc<SignalNet>,
@@ -520,24 +523,56 @@ impl CallManager {
         source_sid: &str,
         source_device: u32,
         call_msg: CallMessage,
-        env_ts: u64,
+        message_age_ms: u64,
     ) {
+        // Respect RingRTC multi-device targeting: messages addressed to another one of
+        // our devices (e.g. our phone) must not interfere with this desktop device.
+        if let Some(dest_dev) = call_msg.destination_device_id
+            && dest_dev != 0
+            && dest_dev != creds.device_id
+        {
+            log::debug!(
+                "ignoring CallMessage addressed to device {dest_dev} (local device_id={})",
+                creds.device_id
+            );
+            return;
+        }
+
         // 1. Incoming Offer
         if let Some(offer) = call_msg.offer {
             let Some(call_id) = offer.id else { return };
-            // Drop stale offers older than 60s.
-            let now = now_ms();
-            if now > env_ts && (now - env_ts) > 60_000 {
-                log::info!("ignoring stale incoming call offer {call_id}");
+            // Drop stale offers older than 120s (matches RingRTC MAX_MESSAGE_AGE_SEC = 120).
+            if message_age_ms > 120_000 {
+                log::warn!("ignoring stale incoming call offer {call_id} (age={message_age_ms}ms)");
                 return;
             }
-            // Atomically reserve the active slot before any `.await`; if already busy, send Busy.
+            let Some(opaque) = offer.opaque.as_deref() else {
+                log::warn!("incoming call offer {call_id} missing opaque bytes");
+                return;
+            };
+            let Ok(parsed_offer) = ringrtc_v4::Offer::decode(opaque) else {
+                log::warn!("failed to decode RingRTC V4 Offer protobuf for call {call_id}");
+                return;
+            };
+            let Some(remote_v4) = parsed_offer.v4 else {
+                log::warn!("incoming call offer {call_id} missing v4 parameters");
+                return;
+            };
+
+            // Atomically install `ActiveCallSlot::Running` with a live `cmd_tx` BEFORE any
+            // network `.await` so ICE updates or Hangup arriving right after the Offer are
+            // buffered in `cmd_rx` instead of dropped during Answer / relay setup!
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let reserved = {
                 if let Ok(mut g) = self.active.lock() {
                     if g.is_some() {
                         false
                     } else {
-                        *g = Some(ActiveCallSlot::Reserving { call_id });
+                        *g = Some(ActiveCallSlot::Running {
+                            call_id,
+                            peer_sid: source_sid.to_owned(),
+                            cmd_tx,
+                        });
                         true
                     }
                 } else {
@@ -554,25 +589,10 @@ impl CallManager {
                 return;
             }
 
-            let Some(opaque) = offer.opaque.as_deref() else {
-                self.clear_if_matches(call_id);
-                return;
-            };
-            let Ok(parsed_offer) = ringrtc_v4::Offer::decode(opaque) else {
-                log::warn!("failed to decode RingRTC V4 Offer protobuf");
-                self.clear_if_matches(call_id);
-                return;
-            };
-            let Some(remote_v4) = parsed_offer.v4 else {
-                log::warn!("incoming call offer missing v4 parameters");
-                self.clear_if_matches(call_id);
-                return;
-            };
-
             let Ok((conversation_id, peer_name, remote_identity_key)) =
-                net.resolve_call_peer_by_sid(source_sid)
+                net.resolve_call_peer_by_sid_or_fetch(creds, source_sid).await
             else {
-                log::warn!("cannot resolve peer identity key for incoming call from {source_sid}");
+                log::warn!("cannot resolve peer identity key for incoming call {call_id} from {source_sid}");
                 self.clear_if_matches(call_id);
                 return;
             };
@@ -601,6 +621,16 @@ impl CallManager {
             let is_video_call = offer.r#type == Some(1); // OFFER_VIDEO_CALL
             let relays = net.fetch_ice_relays().await;
 
+            // Check that the call wasn't cancelled locally while awaiting Answer / relays.
+            let still_active = self
+                .active
+                .lock()
+                .ok()
+                .is_some_and(|g| g.as_ref().map(ActiveCallSlot::call_id) == Some(call_id));
+            if !still_active {
+                return;
+            }
+
             let init_state = WireCallState {
                 call_id,
                 conversation_id: conversation_id.clone(),
@@ -626,17 +656,6 @@ impl CallManager {
                 participants: Vec::new(),
             };
 
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-            if let Ok(mut g) = self.active.lock() {
-                if g.as_ref().map(ActiveCallSlot::call_id) != Some(call_id) {
-                    return;
-                }
-                *g = Some(ActiveCallSlot::Running {
-                    call_id,
-                    peer_sid: source_sid.to_owned(),
-                    cmd_tx,
-                });
-            }
             self.set_snapshot(Some(init_state));
 
             (self.on_event)(CoreEvent::Notification(NotificationEvent {
@@ -749,34 +768,42 @@ impl CallManager {
             return;
         }
 
-        // 6. Incoming Opaque message (Group Call DeviceToDevice MediaKey / Leaving!)
+        // 6. Incoming Opaque message (Group Call DeviceToDevice MediaKey / Leaving,
+        // wrapped in RingRTC `signaling::CallMessage.group_call_message` or bare `DeviceToDevice`).
         if let Some(opaque) = call_msg.opaque
             && let Some(data) = opaque.data.as_deref()
-            && let Ok(d2d) = crate::proto::group_call::DeviceToDevice::decode(data)
-            && let Some(gid) = d2d.group_id.as_deref()
-            && let Ok(g) = self.active.lock()
-            && let Some(ActiveCallSlot::GroupRunning { group_id_bytes, cmd_tx, .. }) = g.as_ref()
-            && group_id_bytes.as_slice() == gid
         {
-            if let Some(mk) = d2d.media_key
-                && let (Some(demux_id), Some(rc), Some(sec)) =
-                    (mk.demux_id, mk.ratchet_counter, mk.secret.as_deref())
-                && rc <= u32::from(u8::MAX)
-                && sec.len() == 32
+            let d2d_opt = ringrtc_v4::SignalingCallMessage::decode(data)
+                .ok()
+                .and_then(|wrap| wrap.group_call_message)
+                .and_then(|inner| crate::proto::group_call::DeviceToDevice::decode(inner.as_slice()).ok())
+                .or_else(|| crate::proto::group_call::DeviceToDevice::decode(data).ok());
+            if let Some(d2d) = d2d_opt
+                && let Some(gid) = d2d.group_id.as_deref()
+                && let Ok(g) = self.active.lock()
+                && let Some(ActiveCallSlot::GroupRunning { group_id_bytes, cmd_tx, .. }) = g.as_ref()
+                && group_id_bytes.as_slice() == gid
             {
-                let mut secret = [0u8; 32];
-                secret.copy_from_slice(sec);
-                let _ = cmd_tx.send(group::GroupCallCmd::RemoteMediaKey {
-                    sender_sid: source_sid.to_owned(),
-                    demux_id,
-                    ratchet_counter: rc as u8,
-                    secret,
-                });
-            }
-            if let Some(leaving) = d2d.leaving
-                && let Some(demux_id) = leaving.demux_id
-            {
-                let _ = cmd_tx.send(group::GroupCallCmd::RemoteLeaving { demux_id });
+                if let Some(mk) = d2d.media_key
+                    && let (Some(demux_id), Some(rc), Some(sec)) =
+                        (mk.demux_id, mk.ratchet_counter, mk.secret.as_deref())
+                    && rc <= u32::from(u8::MAX)
+                    && sec.len() == 32
+                {
+                    let mut secret = [0u8; 32];
+                    secret.copy_from_slice(sec);
+                    let _ = cmd_tx.send(group::GroupCallCmd::RemoteMediaKey {
+                        sender_sid: source_sid.to_owned(),
+                        demux_id,
+                        ratchet_counter: rc as u8,
+                        secret,
+                    });
+                }
+                if let Some(leaving) = d2d.leaving
+                    && let Some(demux_id) = leaving.demux_id
+                {
+                    let _ = cmd_tx.send(group::GroupCallCmd::RemoteLeaving { demux_id });
+                }
             }
         }
     }
@@ -1495,6 +1522,35 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 entry.candidates.push(c);
                             }
                         }
+                        if !entry.ice_connected && !entry.remote_ufrag.is_empty() && !entry.remote_pwd.is_empty() {
+                            let cands_now = entry.candidates.clone();
+                            for rc in cands_now {
+                                let tx = random_tx_id();
+                                record_pending_tx(&mut entry.pending_ice_txs, tx);
+                                let req = build_ice_binding_request(
+                                    tx,
+                                    &entry.remote_ufrag,
+                                    &args.local_ufrag,
+                                    &entry.remote_pwd,
+                                    compute_priority(&CandidateKind::Host, 65535),
+                                    args.is_caller,
+                                    tie_breaker,
+                                    args.is_caller,
+                                );
+                                let _ = send_direct(&sock4, sock6.as_ref(), rc, &req).await;
+                                if let Some(ts) = turn_state.as_ref()
+                                    && ts.relayed_addr.is_some()
+                                {
+                                    let ind = build_turn_send_indication(rc, &req);
+                                    let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &ind).await;
+                                }
+                                if let Some(tt) = turn_tcp.as_ref()
+                                    && tt.relayed_addr.is_some()
+                                {
+                                    tt.send_packet(rc, &req);
+                                }
+                            }
+                        }
                         for &addr in &local_cands_sent {
                             let is_host = Some(addr) == local_host_addr4 || Some(addr) == local_host_addr6;
                             let is_relay = turn_state.as_ref().and_then(|t| t.relayed_addr) == Some(addr)
@@ -1563,6 +1619,36 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 }
                                 if let Some(tt) = turn_tcp.as_mut() {
                                     tt.create_permission(c.addr);
+                                }
+                                if let Some(p) = peers.get_mut(&source_device_id)
+                                    && !p.ice_connected
+                                    && !p.remote_ufrag.is_empty()
+                                    && !p.remote_pwd.is_empty()
+                                {
+                                    let tx = random_tx_id();
+                                    record_pending_tx(&mut p.pending_ice_txs, tx);
+                                    let req = build_ice_binding_request(
+                                        tx,
+                                        &p.remote_ufrag,
+                                        &args.local_ufrag,
+                                        &p.remote_pwd,
+                                        compute_priority(&CandidateKind::Host, 65535),
+                                        args.is_caller,
+                                        tie_breaker,
+                                        args.is_caller,
+                                    );
+                                    let _ = send_direct(&sock4, sock6.as_ref(), c.addr, &req).await;
+                                    if let Some(ts) = turn_state.as_ref()
+                                        && ts.relayed_addr.is_some()
+                                    {
+                                        let ind = build_turn_send_indication(c.addr, &req);
+                                        let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &ind).await;
+                                    }
+                                    if let Some(tt) = turn_tcp.as_ref()
+                                        && tt.relayed_addr.is_some()
+                                    {
+                                        tt.send_packet(c.addr, &req);
+                                    }
                                 }
                             }
                         }
@@ -2277,16 +2363,20 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     .or_else(|| if peers.len() == 1 { peers.keys().next().copied() } else { None });
                                 if let Some(dev) = target_dev
                                     && let Some(peer_ctx) = peers.get_mut(&dev)
-                                    && (peer_ctx.selected_peer.is_none() || inner_stun.use_candidate)
                                 {
-                                    peer_ctx.selected_peer = Some((peer, relay_path));
-                                    if !peer_ctx.ice_connected {
-                                        peer_ctx.ice_connected = true;
-                                        just_connected_ice = true;
-                                        log::info!(
-                                            "Signal call {} ICE nominated via {relay_path:?} from device {} at {peer}",
-                                            args.call_id, dev
-                                        );
+                                    if !peer_ctx.candidates.contains(&peer) {
+                                        peer_ctx.candidates.push(peer);
+                                    }
+                                    if peer_ctx.selected_peer.is_none() || inner_stun.use_candidate {
+                                        peer_ctx.selected_peer = Some((peer, relay_path));
+                                        if !peer_ctx.ice_connected {
+                                            peer_ctx.ice_connected = true;
+                                            just_connected_ice = true;
+                                            log::info!(
+                                                "Signal call {} ICE nominated via {relay_path:?} from device {} at {peer}",
+                                                args.call_id, dev
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2786,7 +2876,9 @@ async fn send_local_ice_candidate(
         destination_device_id: dest_device,
         ..Default::default()
     };
-    let _ = net.send_call_message(creds, peer_sid, msg, false).await;
+    if let Err(e) = net.send_call_message(creds, peer_sid, msg, false).await {
+        log::warn!("failed to send local ICE candidate for call {call_id}: {e}");
+    }
 }
 
 async fn resolve_first_udp_relay(relays: &[IceRelay], want_ipv6: bool) -> Option<(SocketAddr, &IceRelay)> {
@@ -2825,4 +2917,97 @@ async fn resolve_first_udp_relay(relays: &[IceRelay], want_ipv6: bool) -> Option
         }
     }
     None
+}
+
+/// Non-invasive live calling transport probe (read-only; sends zero Signal messages).
+/// Fetches `/v2/calling/relays` and tests STUN reflexive discovery, UDP TURN allocation,
+/// and TCP/TLS (`turns:`) TURN allocation against Signal's production calling relays.
+pub async fn probe_calling_relays(net: &Arc<SignalNet>) -> String {
+    let relays = net.fetch_ice_relays().await;
+    if relays.is_empty() {
+        return "relays=0 srflx=skip udp_turn=skip tcp_turn=skip".into();
+    }
+    let mut srflx_ok = false;
+    let mut udp_turn_ok = false;
+    let mut udp_turn_err: Option<u16> = None;
+
+    if let Ok(sock4) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await
+        && let Some((relay_addr, relay_ref)) = resolve_first_udp_relay(&relays, false).await
+    {
+        let stun_tx = random_tx_id();
+        let mut alloc_tx = random_tx_id();
+        let _ = sock4.send_to(&build_stun_binding_request(stun_tx), relay_addr).await;
+        let _ = sock4.send_to(&build_turn_allocate_request(alloc_tx), relay_addr).await;
+
+        let mut buf = vec![0u8; 2048];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut retries = 0u8;
+        while tokio::time::Instant::now() < deadline && (!srflx_ok || !udp_turn_ok) {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Ok((n, from))) = tokio::time::timeout(rem, sock4.recv_from(&mut buf)).await else {
+                break;
+            };
+            if from != relay_addr {
+                continue;
+            }
+            let Some(stun) = parse_stun_message(&buf[..n]) else { continue };
+            match stun.msg_type {
+                STUN_BINDING_RESPONSE if stun.tx_id == stun_tx && stun.xor_mapped_address.is_some() => {
+                    srflx_ok = true;
+                }
+                TURN_ALLOCATE_ERROR if stun.tx_id == alloc_tx => {
+                    udp_turn_err = stun.error_code;
+                    if matches!(stun.error_code, Some(401 | 438))
+                        && retries < 2
+                        && let (Some(r), Some(nc)) = (stun.realm, stun.nonce)
+                    {
+                        retries += 1;
+                        alloc_tx = random_tx_id();
+                        let auth = build_turn_allocate_auth(
+                            alloc_tx,
+                            &relay_ref.username,
+                            &r,
+                            &nc,
+                            &relay_ref.password,
+                        );
+                        let _ = sock4.send_to(&auth, relay_addr).await;
+                    } else {
+                        break;
+                    }
+                }
+                TURN_ALLOCATE_RESPONSE if stun.tx_id == alloc_tx && stun.xor_relayed_address.is_some() => {
+                    udp_turn_ok = true;
+                    udp_turn_err = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let tcp_specs = parse_tcp_turn_relays(&relays);
+    let mut tcp_turn_ok = false;
+    if !tcp_specs.is_empty() {
+        let mut client = TurnTcpClient::spawn(tcp_specs.clone());
+        if let Ok(Some(TurnTcpInbound::Allocated(_))) =
+            tokio::time::timeout(Duration::from_secs(5), client.rx.recv()).await
+        {
+            tcp_turn_ok = true;
+        }
+    }
+
+    let udp_str = if udp_turn_ok {
+        "ok".to_owned()
+    } else if let Some(code) = udp_turn_err {
+        format!("err({code})")
+    } else {
+        "timeout".to_owned()
+    };
+    format!(
+        "relays={} tcp_specs={} srflx={} udp_turn={} tcp_turn={}",
+        relays.len(),
+        tcp_specs.len(),
+        if srflx_ok { "ok" } else { "fail" },
+        udp_str,
+        if tcp_turn_ok { "ok" } else { "fail" },
+    )
 }

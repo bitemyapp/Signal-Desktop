@@ -1109,6 +1109,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn md5_matches_rfc1321_test_vectors() {
+        let hex = |b: [u8; 16]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(hex(md5_digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(md5_digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hex(md5_digest(b"message digest")), "f96b697d7cb7938d525a2f31aaf161d0");
+    }
+
+    #[test]
     fn ipv6_xor_mapped_and_candidate_sdp_roundtrip() {
         let tx = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
         let v6_peer: SocketAddr = "[2001:db8:85a3::8a2e:370:7334]:54321".parse().unwrap();

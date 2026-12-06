@@ -416,6 +416,37 @@ impl SignalNet {
         Ok((sid, name, id_row.public_key))
     }
 
+    pub async fn resolve_call_peer_or_fetch(
+        &self,
+        creds: &AccountCredentials,
+        conversation_id: &str,
+    ) -> Result<(String, String, Vec<u8>), CoreError> {
+        if let Ok(res) = self.resolve_call_peer(conversation_id) {
+            return Ok(res);
+        }
+        let sid_opt = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let convo = db
+                .get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err("Conversation not found".into()))?;
+            if convo.get("type").and_then(Value::as_str) == Some("group") {
+                return Err(core_err("Group voice calls are not yet supported (1:1 calls only)".into()));
+            }
+            convo
+                .get("serviceId")
+                .or_else(|| convo.get("aci"))
+                .and_then(Value::as_str)
+                .map(str::to_lowercase)
+        };
+        if let Some(sid) = sid_opt
+            && let Some(conn) = self.auth_conn.read().await.clone()
+            && let Some(target_sid) = ServiceId::parse_from_service_id_string(&sid)
+        {
+            let _ = self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await;
+        }
+        self.resolve_call_peer(conversation_id)
+    }
+
     pub fn resolve_call_peer_by_sid(&self, sid: &str) -> Result<(String, String, Vec<u8>), CoreError> {
         let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
         let cid = db.ensure_direct_conversation(sid, None)?;
@@ -427,6 +458,24 @@ impl SignalNet {
             .load_identity_key(sid)
             .ok_or_else(|| core_err("Missing remote identity key".into()))?;
         Ok((cid, name, id_row.public_key))
+    }
+
+    pub async fn resolve_call_peer_by_sid_or_fetch(
+        &self,
+        creds: &AccountCredentials,
+        sid: &str,
+    ) -> Result<(String, String, Vec<u8>), CoreError> {
+        if let Ok(res) = self.resolve_call_peer_by_sid(sid) {
+            return Ok(res);
+        }
+        // Identity key wasn't cached in SQLite yet (e.g. fresh link or first call from contact);
+        // fetch their prekey bundle so we obtain their authentic identity key and establish a session.
+        if let Some(conn) = self.auth_conn.read().await.clone()
+            && let Some(target_sid) = ServiceId::parse_from_service_id_string(sid)
+        {
+            let _ = self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await;
+        }
+        self.resolve_call_peer_by_sid(sid)
     }
 
     pub async fn fetch_ice_relays(&self) -> Vec<IceRelay> {
@@ -474,7 +523,11 @@ impl SignalNet {
         if target_sid.eq_ignore_ascii_case(&creds.aci) {
             self.send_sync_content(creds, &content, now).await
         } else {
-            self.send_content_to_service_id(creds, target_sid, &content, now, true, urgent).await
+            // IMPORTANT: `online_only` MUST be `false` (matching Signal-Desktop `sendCallingMessage`).
+            // Setting `online = true` causes Signal's server to silently drop CallMessage::Offer/Answer
+            // for sleeping iOS/Android devices without queueing or sending an APNs/FCM wake push!
+            self.send_content_to_service_id(creds, target_sid, &content, now, false, urgent)
+                .await
         }
     }
 
@@ -792,6 +845,14 @@ impl SignalNet {
                                     }
                                     source_sid = Some(sender_uuid.clone());
                                     source_device = u32::from(sender_dev);
+                                    // Ensure the sender's certified identity key is persisted in SQLite
+                                    // if we don't have it yet (needed for incoming call SRTP negotiation).
+                                    if let Ok(sender_key) = cert.key()
+                                        && let Ok(db) = self.db.lock()
+                                        && db.load_identity_key(&sender_uuid).is_none()
+                                    {
+                                        let _ = db.save_identity_key(&sender_uuid, &sender_key.serialize());
+                                    }
                                     let remote_addr = ProtocolAddress::new(sender_uuid, sender_dev);
                                     let mut sess_s = store.clone();
                                     let mut pk_s = store.clone();
@@ -1057,9 +1118,10 @@ impl SignalNet {
                     let this = Arc::clone(self);
                     let calls = Arc::clone(&self.calls);
                     let creds_c = creds.clone();
+                    let age_ms = server_delivery_ts.saturating_sub(server_ts);
                     tokio::spawn(async move {
                         calls
-                            .handle_incoming_call_message(&this, &creds_c, &sid, source_device, call_msg, env_ts)
+                            .handle_incoming_call_message(&this, &creds_c, &sid, source_device, call_msg, age_ms)
                             .await;
                     });
                 }
@@ -3362,30 +3424,53 @@ impl SignalNet {
 
         let padded = pad_message(&content.encode_to_vec());
 
-        // Up to 3 attempts to reconcile MismatchedDeviceError (missing/stale/extra devices).
+        let is_self = target_sid_str.eq_ignore_ascii_case(&creds.aci);
+
+        // Up to 3 attempts to reconcile MismatchedDeviceError (missing/stale/extra devices)
+        // or refresh archived/unusable sessions that fail encryption.
         for _attempt in 0..3 {
             let mut device_ids = {
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
                 db.device_ids_for_service_id(&creds.aci, target_sid_str)
             };
-            if target_sid_str.eq_ignore_ascii_case(&creds.aci) {
+            if is_self {
                 device_ids.retain(|&d| d != creds.device_id);
             }
             if device_ids.is_empty() {
                 self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await?;
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
                 device_ids = db.device_ids_for_service_id(&creds.aci, target_sid_str);
-                if target_sid_str.eq_ignore_ascii_case(&creds.aci) {
+                if is_self {
                     device_ids.retain(|&d| d != creds.device_id);
                 }
             }
             if device_ids.is_empty() {
-                return Ok(());
+                if is_self {
+                    return Ok(());
+                }
+                return Err(core_err(format!("No active Signal devices found for {target_sid_str}")));
             }
 
-            let messages = self.encrypt_for_devices(creds, target_sid_str, &device_ids, &padded, timestamp)?;
+            let (mut messages, failed_devs) =
+                self.encrypt_for_devices_checked(creds, target_sid_str, &device_ids, &padded, timestamp)?;
+            if !failed_devs.is_empty() {
+                // Re-fetch prekeys for any device whose session was archived/corrupted and re-encrypt.
+                for dev_u32 in &failed_devs {
+                    let _ = self
+                        .fetch_and_process_prekeys(&conn, creds, target_sid, &dev_u32.to_string())
+                        .await;
+                }
+                let (retry_msgs, _) =
+                    self.encrypt_for_devices_checked(creds, target_sid_str, &failed_devs, &padded, timestamp)?;
+                messages.extend(retry_msgs);
+            }
             if messages.is_empty() {
-                return Ok(());
+                if is_self {
+                    return Ok(());
+                }
+                return Err(core_err(format!(
+                    "Failed to encrypt Signal message for any device of {target_sid_str}"
+                )));
             }
 
             let ts = Timestamp::from_epoch_millis(timestamp);
@@ -3463,10 +3548,23 @@ impl SignalNet {
         target_sid: &str,
         device_ids: &[u32],
         padded: &[u8],
-        _timestamp: u64,
+        timestamp: u64,
     ) -> Result<Vec<SingleOutboundUnsealedMessage<CiphertextMessage>>, CoreError> {
+        let (out, _) = self.encrypt_for_devices_checked(creds, target_sid, device_ids, padded, timestamp)?;
+        Ok(out)
+    }
+
+    fn encrypt_for_devices_checked(
+        &self,
+        creds: &AccountCredentials,
+        target_sid: &str,
+        device_ids: &[u32],
+        padded: &[u8],
+        _timestamp: u64,
+    ) -> Result<(Vec<SingleOutboundUnsealedMessage<CiphertextMessage>>, Vec<u32>), CoreError> {
         let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
         let mut out = Vec::with_capacity(device_ids.len());
+        let mut failed = Vec::new();
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
         let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
         let now = SystemTime::now();
@@ -3480,8 +3578,17 @@ impl SignalNet {
             let mut sess_s = store.clone();
             let mut id_s = store.clone();
             let reg_id = match poll_ready_now(libsignal_protocol::SessionStore::load_session(&sess_s, &addr)) {
-                Ok(Some(rec)) => rec.remote_registration_id().unwrap_or(0),
-                _ => continue,
+                Ok(Some(rec)) => match rec.remote_registration_id() {
+                    Ok(r) => r,
+                    Err(_) => {
+                        failed.push(dev_u32);
+                        continue;
+                    }
+                },
+                _ => {
+                    failed.push(dev_u32);
+                    continue;
+                }
             };
             match poll_ready_now(message_encrypt(
                 padded,
@@ -3499,10 +3606,11 @@ impl SignalNet {
                 }),
                 Err(e) => {
                     log::warn!("message_encrypt failed for {target_sid}.{dev_u32}: {e}");
+                    failed.push(dev_u32);
                 }
             }
         }
-        Ok(out)
+        Ok((out, failed))
     }
 
     async fn reconcile_mismatched_devices(

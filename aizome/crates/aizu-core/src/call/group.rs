@@ -1535,9 +1535,12 @@ async fn broadcast_media_key(
         }),
         ..Default::default()
     };
+    let wrapped = crate::proto::ringrtc_v4::SignalingCallMessage {
+        group_call_message: Some(d2d.encode_to_vec()),
+    };
     let call_msg = CallMessage {
         opaque: Some(CallOpaque {
-            data: Some(d2d.encode_to_vec()),
+            data: Some(wrapped.encode_to_vec()),
             urgency: Some(signalservice::call_message::opaque::Urgency::HandleImmediately as i32),
         }),
         ..Default::default()
