@@ -348,3 +348,75 @@ fn render_visual_audit_snapshots_and_measure_frame_budget() {
     eprintln!("[aizu-bench] conversation-switch build+layout p50={p50_ms:.2}ms p95={p95_ms:.2}ms (n=40)");
     assert!(p95_ms < 50.0, "unexpectedly slow layout p95={p95_ms:.2}ms");
 }
+
+#[test]
+fn quick_switcher_arrows_escape_and_window_activation() {
+    let (mut h, w) = demo_harness();
+
+    // Window focus tracks compositor activation (not just suspended).
+    h.window_state(w, aizome_kit::WindowState { activated: false, suspended: false, ..Default::default() });
+    assert!(!h.program().state.window_focused);
+    h.window_state(w, aizome_kit::WindowState { activated: true, suspended: false, ..Default::default() });
+    assert!(h.program().state.window_focused);
+
+    // Quick switcher ArrowDown / ArrowUp work while search field is focused, and Escape closes it.
+    h.send(Msg::OpenQuickSwitcher);
+    assert!(matches!(h.program().state.overlay, Overlay::QuickSwitcher { selected: 0, .. }));
+    let qs_input = h.find_id(w, "quick-switcher-input").expect("quick-switcher-input mounted");
+    h.click(w, qs_input.center());
+    h.named(w, NamedKey::ArrowDown, Modifiers::NONE);
+    assert!(matches!(h.program().state.overlay, Overlay::QuickSwitcher { selected: 1, .. }));
+    h.named(w, NamedKey::ArrowUp, Modifiers::NONE);
+    assert!(matches!(h.program().state.overlay, Overlay::QuickSwitcher { selected: 0, .. }));
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert!(matches!(h.program().state.overlay, Overlay::None));
+
+    // Global Escape dismisses overlays even without a focused text field.
+    h.send(Msg::OpenSettings(SettingsTab::Appearance));
+    assert!(matches!(h.program().state.overlay, Overlay::Settings { .. }));
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert!(matches!(h.program().state.overlay, Overlay::None));
+}
+
+#[test]
+fn group_call_multi_participant_stage_and_active_banner() {
+    let (mut h, w) = demo_harness();
+    let group_id = h
+        .program()
+        .state
+        .conversations
+        .iter()
+        .find(|c| c.kind == aizu_protocol::ConversationKind::Group)
+        .expect("demo group conversation")
+        .id
+        .clone();
+
+    h.send(Msg::SelectConversation(group_id.clone()));
+
+    // Active group call banner renders when an active era is advertised.
+    h.send(Msg::CoreEvent(aizu_protocol::CoreEvent::GroupCallActive {
+        conversation_id: group_id.clone(),
+        era_id: Some("era-demo-1".into()),
+    }));
+    assert!(h.texts(w).iter().any(|t| t.contains("Group call in progress")));
+
+    // Joining/starting a group video call mounts the multi-participant stage.
+    h.send(Msg::StartVideoCall(group_id.clone()));
+    let call_id = h.program().state.active_call.as_ref().expect("active group call").call_id;
+    assert!(h.program().state.active_call.as_ref().unwrap().is_group_call);
+    assert_eq!(h.program().state.active_call.as_ref().unwrap().participants.len(), 3);
+
+    h.send(Msg::DemoCallConnected(call_id));
+    assert_eq!(h.program().state.active_call.as_ref().unwrap().phase, aizu_protocol::CallPhase::Connected);
+    assert!(h.program().state.participant_video_frames.contains_key(&0x20));
+    assert!(h.texts(w).iter().any(|t| t.contains("3 in call")));
+
+    // Toggle expand, mute, and leave cleanly.
+    h.send(Msg::ToggleVideoCallExpanded);
+    assert!(h.program().state.video_call_expanded);
+    h.send(Msg::ToggleCallMute);
+    assert!(h.program().state.active_call.as_ref().unwrap().muted);
+    h.send(Msg::HangupCall(call_id));
+    assert!(h.program().state.active_call.is_none());
+    assert!(h.program().state.participant_video_frames.is_empty());
+}

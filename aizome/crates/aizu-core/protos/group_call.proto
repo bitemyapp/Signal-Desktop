@@ -1,0 +1,128 @@
+// Signal RingRTC Group Call SFU & Device-to-Device wire protocol
+// (compatible with signalapp/ringrtc v2.75.0 & Signal-Calling-Service)
+
+syntax = "proto2";
+
+package group_call;
+
+message MrpHeader {
+  optional uint64 seqnum = 1;
+  optional uint64 ack_num = 2;
+  optional uint32 num_packets = 3;
+}
+
+message RemoteMuteRequest {
+  optional uint32 target_demux_id = 1;
+}
+
+message DeviceToDevice {
+  message MediaKey {
+    optional uint32 ratchet_counter = 1;
+    optional bytes secret = 2;
+    optional uint32 demux_id = 3;
+  }
+
+  message Heartbeat {
+    optional bool audio_muted = 1;
+    optional bool video_muted = 2;
+    optional bool presenting = 3;
+    optional bool sharing_screen = 4;
+    optional uint32 muted_by_demux_id = 5;
+  }
+
+  message Leaving {
+    optional uint32 demux_id = 1;
+  }
+
+  message Reaction {
+    optional string value = 1;
+  }
+
+  optional bytes group_id = 1;
+  optional MediaKey media_key = 2;
+  optional Heartbeat heartbeat = 3;
+  optional Leaving leaving = 4;
+  optional Reaction reaction = 5;
+  optional RemoteMuteRequest remote_mute_request = 6;
+}
+
+message DeviceToSfu {
+  message VideoRequestMessage {
+    message VideoRequest {
+      optional uint32 height = 2;
+      optional fixed32 demux_id = 3;
+    }
+
+    repeated VideoRequest requests = 1;
+    reserved 2;
+    optional uint32 max_kbps = 3;
+    optional uint32 active_speaker_height = 4;
+  }
+
+  message LeaveMessage {}
+
+  message RaiseHand {
+    optional bool raise = 1;
+    optional uint32 seqnum = 2;
+  }
+
+  optional VideoRequestMessage video_request = 1;
+  optional LeaveMessage leave = 2;
+  optional RaiseHand raise_hand = 7;
+  optional MrpHeader mrp_header = 8;
+  optional bytes content = 9;
+}
+
+message SfuToDevice {
+  message PeekInfo {
+    message PeekDeviceInfo {
+      optional fixed32 demux_id = 1;
+      optional string opaque_user_id = 2;
+      optional bool requires_svc = 3;
+    }
+
+    optional string era_id = 1;
+    optional uint32 max_devices = 2;
+    optional string creator = 3;
+    repeated PeekDeviceInfo devices = 4;
+    repeated PeekDeviceInfo pending_devices = 5;
+  }
+
+  message DeviceJoinedOrLeft {
+    optional PeekInfo peek_info = 1;
+  }
+
+  message Speaker {
+    optional fixed32 demux_id = 2;
+  }
+
+  message VideoRequest {
+    optional uint32 height = 1;
+  }
+
+  message CurrentDevices {
+    repeated uint32 demux_ids_with_video = 1;
+    repeated fixed32 all_demux_ids = 2;
+    repeated uint32 allocated_heights = 3;
+  }
+
+  message Removed {}
+
+  message RaisedHands {
+    repeated fixed32 demux_ids = 1;
+    repeated uint32 seqnums = 2;
+    optional uint32 target_seqnum = 3;
+  }
+
+  reserved 1;
+  optional VideoRequest video_request = 2;
+  reserved 3;
+  optional Speaker speaker = 4;
+  reserved 5;
+  optional DeviceJoinedOrLeft device_joined_or_left = 6;
+  optional CurrentDevices current_devices = 7;
+  optional Removed removed = 9;
+  optional RaisedHands raised_hands = 10;
+  optional MrpHeader mrp_header = 11;
+  optional bytes content = 12;
+}

@@ -20,10 +20,12 @@ fn main() {
         .expect("compile Signal protobuf definitions");
 
     let ringrtc_proto = local_protos_dir.join("ringrtc_v4.proto");
+    let group_call_proto = local_protos_dir.join("group_call.proto");
     println!("cargo:rerun-if-changed={}", ringrtc_proto.display());
+    println!("cargo:rerun-if-changed={}", group_call_proto.display());
     prost_build::Config::new()
-        .compile_protos(&[&ringrtc_proto], &[&local_protos_dir])
-        .expect("compile RingRTC V4 protobuf definitions");
+        .compile_protos(&[&ringrtc_proto, &group_call_proto], &[&local_protos_dir])
+        .expect("compile RingRTC V4 & Group Call protobuf definitions");
 
     // Link system libopus for native VOIP Opus encoding/decoding.
     pkg_config::Config::new()

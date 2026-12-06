@@ -7,6 +7,7 @@ pub mod db;
 pub mod fts;
 pub mod net;
 pub mod proto;
+pub mod provisioning;
 pub mod store;
 
 use std::fs;
@@ -25,7 +26,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::crypto::{read_local_attachment, safe_join_inside};
-use crate::db::{AccountCredentials, SignalDb, core_err};
+use crate::db::{SignalDb, core_err};
 use crate::net::{EventCallback, SignalNet};
 use crate::store::SignalDbStore;
 
@@ -34,7 +35,6 @@ const AIZU_SIGNAL_VERSION: &str = "8.37.0-rust";
 struct ActiveSession {
     db: Arc<Mutex<SignalDb>>,
     net: Arc<SignalNet>,
-    creds: Option<AccountCredentials>,
     temp_media: TempDir,
 }
 
@@ -121,7 +121,6 @@ impl NativeCore {
         *guard = Some(ActiveSession {
             db: db_arc,
             net,
-            creds,
             temp_media,
         });
 
@@ -399,16 +398,15 @@ impl NativeCore {
     }
 
     pub fn get_safety_number(&self, conversation_id: &str) -> Result<WireSafetyNumber, CoreError> {
-        let (db_arc, creds) = {
+        let (db_arc, net) = {
             let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
-            (
-                Arc::clone(&sess.db),
-                sess.creds
-                    .clone()
-                    .ok_or_else(|| core_err("Not linked".into()))?,
-            )
+            (Arc::clone(&sess.db), Arc::clone(&sess.net))
         };
+        let creds = self
+            .rt
+            .block_on(net.credentials())
+            .ok_or_else(|| core_err("Not linked".into()))?;
         let (remote_sid_str, verified) = {
             let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
             let c = db
@@ -480,15 +478,25 @@ impl NativeCore {
     pub fn start_audio_call(&self, conversation_id: &str) -> Result<WireCallState, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
-        self.rt
-            .block_on(async move { net.calls().start_outgoing_call(&net, &cid, false).await })
+        self.rt.block_on(async move {
+            if net.is_group_conversation(&cid) {
+                net.calls().start_or_join_group_call(&net, &cid, false).await
+            } else {
+                net.calls().start_outgoing_call(&net, &cid, false).await
+            }
+        })
     }
 
     pub fn start_video_call(&self, conversation_id: &str) -> Result<WireCallState, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
-        self.rt
-            .block_on(async move { net.calls().start_outgoing_call(&net, &cid, true).await })
+        self.rt.block_on(async move {
+            if net.is_group_conversation(&cid) {
+                net.calls().start_or_join_group_call(&net, &cid, true).await
+            } else {
+                net.calls().start_outgoing_call(&net, &cid, true).await
+            }
+        })
     }
 
     pub fn accept_call(&self, call_id: u64, with_video: bool) -> Result<(), CoreError> {
@@ -511,8 +519,12 @@ impl NativeCore {
         self.net()?.calls().set_video_enabled(enabled)
     }
 
-    pub fn take_call_video_frame(&self, is_local: bool) -> Option<aizu_protocol::WireVideoFrame> {
-        self.net().ok()?.calls().take_video_frame(is_local)
+    pub fn take_call_video_frame(
+        &self,
+        is_local: bool,
+        participant_id: u32,
+    ) -> Option<aizu_protocol::WireVideoFrame> {
+        self.net().ok()?.calls().take_video_frame(is_local, participant_id)
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {

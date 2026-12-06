@@ -340,6 +340,8 @@ pub struct AizuState {
     pub ended_call_ids: HashSet<u64>,
     pub remote_video_frame: Option<Image>,
     pub local_video_frame: Option<Image>,
+    pub participant_video_frames: HashMap<u32, Image>,
+    pub active_group_calls: HashMap<String, String>,
     pub video_call_expanded: bool,
 
     pub conversations: Vec<WireConversation>,
@@ -398,6 +400,8 @@ impl AizuState {
             ended_call_ids: HashSet::new(),
             remote_video_frame: None,
             local_video_frame: None,
+            participant_video_frames: HashMap::new(),
+            active_group_calls: HashMap::new(),
             video_call_expanded: false,
             conversations: Vec::new(),
             filter: ChatFilter::All,

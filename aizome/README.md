@@ -32,7 +32,7 @@ aizome-aizu --demo           # Launch offline UI demo with synthetic conversatio
 
 ## Current Limits
 
-- **1:1 Signal voice and video calls** are implemented natively in pure Rust (RingRTC V4 signaling, X25519 + HKDF-SHA256 key exchange, RFC 7714 `AEAD_AES_256_GCM` SRTP/SRTCP with PLI/FIR, ICE/STUN/TURN, Opus 48 kHz mono VOIP + PipeWire full-duplex audio, and `libvpx` VP8 + V4L2 camera capture). **Group calls** and **screen sharing** are not yet supported; those should be answered on a phone or secondary device.
+- **Voice and video calls** (1:1 RingRTC V4 and Group v2 SFU calls) are implemented natively in pure Rust (X25519 + HKDF-SHA256 key exchange, RFC 7714 `AEAD_AES_256_GCM` / `AEAD_AES_128_GCM` SRTP/SRTCP with PLI/FIR, RingRTC ratcheting E2EE group media frames, dual-stack IPv4/IPv6 ICE + UDP/TCP/TLS TURN relay fallback, Opus 48 kHz mono VOIP + PipeWire audio mixing, and `libvpx` VP8 + V4L2 camera capture). **Screen sharing** and **call links** are not yet supported.
+- **Standalone first-time QR device linking** is supported directly in-process via `libsignal-provisioning` (`PUT /v1/devices/link`, Signal + Kyber-1024 prekey generation & gRPC upload, encrypted SQLCipher profile bootstrap, and initial primary-device sync requests). Existing Signal Desktop profiles (`~/.config/Signal`) can still be unlocked and reused directly without re-linking.
 - **View-once media** shows a safe tombstone prompting you to open it on your phone.
 - **Stories** are not surfaced in the main chat workspace.
-- **First-time standalone QR device linking** is not yet completed; Aizu currently requires an existing linked Signal Desktop profile (`~/.config/Signal`), which it unlocks and reuses directly without re-linking.

@@ -24,12 +24,40 @@ pub fn view_conversation_pane(state: &AizuState) -> Element<Msg> {
     };
 
     let header = view_header(state, convo);
+    let group_call_banner: Element<Msg> = if convo.kind == ConversationKind::Group
+        && state.active_group_calls.contains_key(&convo.id)
+        && state.active_call.as_ref().is_none_or(|c| c.conversation_id != convo.id)
+    {
+        container(
+            row![
+                icon(Icon::Users).size(14.0).role(Role::Success),
+                text("Group call in progress").size(12.5).semibold(),
+                spacer(),
+                button("Join Audio")
+                    .icon(Icon::Phone)
+                    .on_press(Msg::StartAudioCall(convo.id.clone())),
+                button("Join Video")
+                    .primary()
+                    .icon(Icon::Video)
+                    .on_press(Msg::StartVideoCall(convo.id.clone())),
+            ]
+            .spacing(8.0),
+        )
+        .padding([6.0, 14.0])
+        .fill(Tone::Chrome)
+        .edges(Edge::Line, Sides::BOTTOM)
+        .left_bar(Edge::Color(Color::rgb(0.24, 0.72, 0.45)), 3.0)
+        .width(Fill)
+        .into()
+    } else {
+        space(0.0)
+    };
     let search_bar: Element<Msg> = if state.in_chat_search_open { view_in_chat_search(state) } else { space(0.0) };
 
     let timeline_stage = view_timeline_stage(state, convo);
     let composer = view_composer(state, convo);
 
-    let pane = column![header, search_bar, timeline_stage, composer].width(Fill).height(Fill);
+    let pane = column![header, group_call_banner, search_bar, timeline_stage, composer].width(Fill).height(Fill);
 
     // Drag files anywhere onto the active conversation to attach them immediately!
     mouse_area(pane)
@@ -150,18 +178,19 @@ fn view_header(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
             ]
             .spacing(1.0)
             .width(Fill),
-            if convo.kind == ConversationKind::Private && !convo.is_note_to_self {
+            if !convo.is_note_to_self {
+                let is_group = convo.kind == ConversationKind::Group;
                 Element::<Msg>::from(
                     row![
                         icon_button(Icon::Phone)
                             .toolbar()
                             .selected(state.active_call.as_ref().is_some_and(|c| c.conversation_id == convo.id && !c.is_video_call))
-                            .tooltip("Start Signal audio call")
+                            .tooltip(if is_group { "Start or join Signal group audio call" } else { "Start Signal audio call" })
                             .on_press(Msg::StartAudioCall(convo.id.clone())),
                         icon_button(Icon::Video)
                             .toolbar()
                             .selected(state.active_call.as_ref().is_some_and(|c| c.conversation_id == convo.id && c.is_video_call))
-                            .tooltip("Start Signal video call")
+                            .tooltip(if is_group { "Start or join Signal group video call" } else { "Start Signal video call" })
                             .on_press(Msg::StartVideoCall(convo.id.clone())),
                     ]
                     .spacing(4.0),
@@ -195,6 +224,7 @@ fn view_in_chat_search(state: &AizuState) -> Element<Msg> {
             search_field(&state.in_chat_query)
                 .placeholder("Search messages in this chat…")
                 .on_change(Msg::InChatSearchChanged)
+                .on_escape(Msg::InChatSearchToggle)
                 .id("in-chat-search")
                 .width(Fill),
             text(format!("{} matches", state.in_chat_results.len())).size(11.5).mono().role(Role::Text3),

@@ -107,6 +107,7 @@ pub struct SignalNet {
     on_event: EventCallback,
     calls: Arc<CallManager>,
     shutdown_tx: watch::Sender<bool>,
+    creds_notify: tokio::sync::Notify,
     link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
 }
 
@@ -148,6 +149,7 @@ impl SignalNet {
             on_event,
             calls,
             shutdown_tx,
+            creds_notify: tokio::sync::Notify::new(),
             link_cancel_tx: Mutex::new(None),
         })
     }
@@ -158,6 +160,218 @@ impl SignalNet {
 
     pub async fn credentials(&self) -> Option<AccountCredentials> {
         self.creds.read().await.clone()
+    }
+
+    pub fn is_group_conversation(&self, conversation_id: &str) -> bool {
+        let Ok(db) = self.db.lock() else { return false };
+        db.get_conversation_raw(conversation_id)
+            .is_some_and(|c| c.get("type").and_then(Value::as_str) == Some("group"))
+    }
+
+    pub fn resolve_group_call_context(
+        &self,
+        conversation_id: &str,
+    ) -> Result<crate::call::group::GroupCallContext, CoreError> {
+        let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+        let convo = db
+            .get_conversation_raw(conversation_id)
+            .ok_or_else(|| core_err("Group conversation not found".into()))?;
+        if convo.get("type").and_then(Value::as_str) != Some("group") {
+            return Err(core_err("Not a group conversation".into()));
+        }
+        let mk_b64 = convo
+            .get("masterKey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("Group missing Group v2 masterKey".into()))?;
+        let mk_vec = B64
+            .decode(mk_b64)
+            .or_else(|_| hex::decode(mk_b64))
+            .map_err(|e| core_err(format!("Decode group masterKey: {e}")))?;
+        let master_key: [u8; 32] = mk_vec
+            .try_into()
+            .map_err(|_| core_err("Group masterKey must be 32 bytes".into()))?;
+
+        let gmk = zkgroup::groups::GroupMasterKey::new(master_key);
+        let group_id_bytes = zkgroup::groups::GroupSecretParams::derive_from_master_key(gmk)
+            .get_group_identifier()
+            .to_vec();
+
+        let wire = db.get_conversation(conversation_id, true)?;
+        let members: Vec<(String, String)> = wire
+            .members
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| {
+                let sid = m.aci.filter(|s| !s.is_empty())?;
+                Some((sid.to_lowercase(), m.name))
+            })
+            .collect();
+
+        Ok(crate::call::group::GroupCallContext {
+            conversation_id: conversation_id.to_owned(),
+            group_name: wire.title,
+            group_id_bytes,
+            master_key,
+            members,
+        })
+    }
+
+    pub(crate) async fn fetch_today_group_auth_credential(
+        &self,
+        creds: &AccountCredentials,
+        server_pub: &zkgroup::ServerPublicParams,
+    ) -> Result<zkgroup::auth::AuthCredentialWithPni, CoreError> {
+        use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniResponse};
+
+        let now_secs = (now_ms() / 1000) as u64;
+        let today_start = now_secs - (now_secs % 86400);
+
+        // 1. Check cached `groupCredentials` in SQLCipher `items` table first.
+        if let Ok(db) = self.db.lock()
+            && let Some(arr) = db.get_item("groupCredentials").and_then(|v| v.as_array().cloned())
+        {
+            for entry in arr {
+                let ts = entry.get("redemptionTime").and_then(Value::as_u64).unwrap_or(0);
+                if ts == today_start
+                    && let Some(b64) = entry.get("credential").and_then(Value::as_str)
+                    && let Ok(bytes) = B64.decode(b64)
+                    && let Ok(parsed) = AuthCredentialWithPni::new(&bytes)
+                {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // 2. Fetch fresh daily zkgroup credentials over AuthenticatedChatConnection.
+        let conn = self
+            .auth_conn
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not connected to Signal".into()))?;
+        let tomorrow_start = today_start + 86400;
+        let path_str = format!("/v1/certificate/group/{today_start}/{tomorrow_start}");
+        let path: http::uri::PathAndQuery = path_str
+            .parse()
+            .map_err(|e| core_err(format!("Invalid group credential path: {e}")))?;
+        let resp = conn
+            .send(
+                chat::Request {
+                    method: Method::GET,
+                    path,
+                    headers: http::HeaderMap::new(),
+                    body: None,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| core_err(format!("Fetch group credentials failed: {e:?}")))?;
+        if !resp.status.is_success() {
+            return Err(core_err(format!(
+                "Signal rejected group credential fetch (HTTP {})",
+                resp.status.as_u16()
+            )));
+        }
+        #[derive(Deserialize)]
+        struct CredItem {
+            credential: String,
+            #[serde(rename = "redemptionTime")]
+            redemption_time: u64,
+        }
+        #[derive(Deserialize)]
+        struct CredResp {
+            credentials: Vec<CredItem>,
+            #[serde(rename = "pniSalt")]
+            pni_salt: Option<String>,
+        }
+        let parsed: CredResp = serde_json::from_slice(resp.body.as_deref().unwrap_or_default())
+            .map_err(|e| core_err(format!("Parse group credentials JSON: {e}")))?;
+        let item = parsed
+            .credentials
+            .iter()
+            .find(|c| c.redemption_time == today_start)
+            .or_else(|| parsed.credentials.first())
+            .ok_or_else(|| core_err("Server returned zero group credentials".into()))?;
+        let raw_resp = B64
+            .decode(&item.credential)
+            .map_err(|e| core_err(format!("Decode group credential base64: {e}")))?;
+        let aci = Aci::parse_from_service_id_string(&creds.aci)
+            .ok_or_else(|| core_err("Invalid local ACI".into()))?;
+        let cred_resp = AuthCredentialWithPniResponse::new(&raw_resp)
+            .map_err(|_| core_err("Malformed AuthCredentialWithPniResponse".into()))?;
+        let ts = zkgroup::Timestamp::from_epoch_seconds(item.redemption_time);
+
+        if let Some(pni_str) = creds.pni.as_deref()
+            && let Some(pni) = libsignal_core::Pni::parse_from_service_id_string(pni_str)
+        {
+            cred_resp
+                .receive(server_pub, aci, pni, ts)
+                .map_err(|_| core_err("Verify zkgroup AuthCredentialWithPni failed".into()))
+        } else {
+            let salt = parsed
+                .pni_salt
+                .as_deref()
+                .and_then(|s| B64.decode(s).ok())
+                .unwrap_or_default();
+            cred_resp
+                .receive_without_pni(server_pub, aci, &salt, ts)
+                .map_err(|_| core_err("Verify zkgroup AuthCredential (no PNI) failed".into()))
+        }
+    }
+
+    pub(crate) async fn http_get_with_basic_auth(
+        &self,
+        url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let resp = self
+            .http
+            .get(url)
+            .basic_auth(username, Some(password))
+            .send()
+            .await
+            .map_err(|e| core_err(format!("GET {url} failed: {e}")))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| core_err(format!("Read {url} response: {e}")))?;
+        if !status.is_success() {
+            return Err(core_err(format!("GET {url} returned HTTP {}", status.as_u16())));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    pub(crate) async fn http_put_sfu_json(
+        &self,
+        url: &str,
+        auth_header: &str,
+        json_body: Vec<u8>,
+    ) -> Result<Vec<u8>, CoreError> {
+        let resp = self
+            .http
+            .put(url)
+            .header(reqwest::header::AUTHORIZATION, auth_header)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json_body)
+            .send()
+            .await
+            .map_err(|e| core_err(format!("PUT {url} failed: {e}")))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| core_err(format!("Read SFU response: {e}")))?;
+        if !status.is_success() {
+            let snippet = String::from_utf8_lossy(&bytes);
+            return Err(core_err(format!(
+                "SFU rejected join (HTTP {}): {}",
+                status.as_u16(),
+                snippet.chars().take(180).collect::<String>()
+            )));
+        }
+        Ok(bytes.to_vec())
     }
 
     pub fn resolve_call_peer(&self, conversation_id: &str) -> Result<(String, String, Vec<u8>), CoreError> {
@@ -283,6 +497,7 @@ impl SignalNet {
                 let Some(creds) = creds_opt else {
                     tokio::select! {
                         _ = shutdown_rx.changed() => break,
+                        _ = this.creds_notify.notified() => continue,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
                     }
                 };
@@ -755,6 +970,18 @@ impl SignalNet {
         } else {
             return;
         };
+
+        // 0. Group Call Update banner notification (`DataMessage.groupCallUpdate`)
+        if let Some(gcu) = dm.group_call_update {
+            let era = gcu.era_id.filter(|s| !s.is_empty());
+            (self.on_event)(CoreEvent::GroupCallActive {
+                conversation_id: conversation_id.clone(),
+                era_id: era,
+            });
+            if dm.body.as_deref().unwrap_or("").is_empty() && dm.attachments.is_empty() {
+                return;
+            }
+        }
 
         // 1. Reaction update
         if let Some(reaction) = dm.reaction {
@@ -1657,7 +1884,7 @@ impl SignalNet {
     // Low-level Per-Device Encryption + MismatchedDevice PreKey Recovery
     // -------------------------------------------------------------------------
 
-    async fn send_content_to_service_id(
+    pub(crate) async fn send_content_to_service_id(
         &self,
         creds: &AccountCredentials,
         target_sid_str: &str,
@@ -2172,8 +2399,9 @@ impl SignalNet {
                 }
             };
 
-            let keypair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
-            let pub_b64 = B64.encode(keypair.public_key.serialize());
+            let prov_state =
+                libsignal_provisioning::RecvProvisionCiphertextState::generate(&mut rand::rng());
+            let pub_b64 = B64.encode(prov_state.public_key());
 
             enum ProvEv {
                 Address(String, ServerMessageAck),
@@ -2220,16 +2448,28 @@ impl SignalNet {
                                 error: None,
                             }));
                         }
-                        Some(ProvEv::Envelope(_env_bytes, ack)) => {
+                        Some(ProvEv::Envelope(env_bytes, ack)) => {
                             if let Some(send_ack) = ack.take() {
                                 let _ = send_ack(http::StatusCode::OK);
                             }
-                            (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
-                                step: "Completing device link…".into(),
-                                qr_code_uri: None,
-                                error: Some("QR envelope received — primary device finish-link not yet completed in standalone mode; link via Signal Desktop once or complete provisioning.".into()),
-                            }));
                             let _ = conn.disconnect().await;
+                            match this.finish_standalone_linking(&prov_state, &env_bytes).await {
+                                Ok(()) => {
+                                    (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                                        step: "Done".into(),
+                                        qr_code_uri: None,
+                                        error: None,
+                                    }));
+                                }
+                                Err(err) => {
+                                    log::error!("standalone QR device linking failed: {err}");
+                                    (this.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                                        step: "Error".into(),
+                                        qr_code_uri: None,
+                                        error: Some(err.to_string()),
+                                    }));
+                                }
+                            }
                             break;
                         }
                         Some(ProvEv::Stopped(err)) => {
@@ -2249,6 +2489,188 @@ impl SignalNet {
         });
 
         init_state
+    }
+
+    async fn finish_standalone_linking(
+        self: &Arc<Self>,
+        prov_state: &libsignal_provisioning::RecvProvisionCiphertextState,
+        env_bytes: &[u8],
+    ) -> Result<(), CoreError> {
+        use crate::provisioning;
+
+        let emit_step = |step: &str| {
+            (self.on_event)(CoreEvent::LinkingState(WireLinkingState {
+                step: step.into(),
+                qr_code_uri: None,
+                error: None,
+            }));
+        };
+
+        emit_step("Decrypting device provisioning envelope…");
+        let prov = provisioning::decrypt_and_parse_provision_envelope(prov_state, env_bytes)?;
+
+        emit_step("Generating Signal & Kyber-1024 prekeys…");
+        let aci_priv_clone = prov.aci_identity_priv.clone();
+        let pni_priv_clone = prov.pni_identity_priv.clone();
+        let (aci_keys, pni_keys) = tokio::task::spawn_blocking(move || {
+            let aci_k = provisioning::generate_identity_prekeys(
+                &aci_priv_clone,
+                provisioning::ONE_TIME_PREKEY_COUNT,
+            )?;
+            let pni_k = match pni_priv_clone.as_deref() {
+                Some(pk) => Some(provisioning::generate_identity_prekeys(
+                    pk,
+                    provisioning::ONE_TIME_PREKEY_COUNT,
+                )?),
+                None => None,
+            };
+            Ok::<_, CoreError>((aci_k, pni_k))
+        })
+        .await
+        .map_err(|e| core_err(format!("Prekey generation task failed: {e}")))??;
+
+        let device_name = provisioning::default_device_name();
+        let req_json = provisioning::build_link_device_request_json(
+            &prov,
+            &device_name,
+            &aci_keys,
+            pni_keys.as_ref(),
+        )?;
+        let new_password = provisioning::generate_device_password();
+
+        emit_step("Confirming linked device with Signal…");
+        let req_bytes = serde_json::to_vec(&req_json)
+            .map_err(|e| core_err(format!("Serialize link request JSON: {e}")))?;
+        let resp = self
+            .http
+            .put("https://chat.signal.org/v1/devices/link")
+            .basic_auth(&prov.aci, Some(&new_password))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(req_bytes)
+            .send()
+            .await
+            .map_err(|e| core_err(format!("PUT /v1/devices/link failed: {e}")))?;
+
+        let status = resp.status();
+        let body_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| core_err(format!("Read link response failed: {e}")))?;
+        if !status.is_success() {
+            let snippet = String::from_utf8_lossy(&body_bytes);
+            return Err(core_err(format!(
+                "Signal rejected device link (HTTP {}): {}",
+                status.as_u16(),
+                snippet.chars().take(240).collect::<String>()
+            )));
+        }
+
+        let linked: provisioning::LinkDeviceResponse = serde_json::from_slice(&body_bytes)
+            .map_err(|e| core_err(format!("Parse link response JSON: {e}")))?;
+
+        let final_aci = if linked.uuid.is_empty() {
+            prov.aci.clone()
+        } else {
+            linked.uuid.to_lowercase()
+        };
+        let final_pni = linked
+            .pni
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let t = s.strip_prefix("PNI:").or_else(|| s.strip_prefix("pni:")).unwrap_or(&s);
+                format!("PNI:{}", t.to_lowercase())
+            })
+            .or_else(|| prov.pni.clone());
+
+        let creds = AccountCredentials {
+            aci: final_aci,
+            device_id: linked.device_id,
+            pni: final_pni,
+            e164: prov.e164.clone(),
+            password: new_password,
+            profile_key: prov.profile_key.clone(),
+            aci_identity_pub: prov.aci_identity_pub.clone(),
+            aci_identity_priv: prov.aci_identity_priv.clone(),
+            aci_registration_id: aci_keys.registration_id,
+            pni_identity_pub: prov.pni_identity_pub.clone(),
+            pni_identity_priv: prov.pni_identity_priv.clone(),
+            pni_registration_id: pni_keys.as_ref().map(|k| k.registration_id),
+            sender_certificate: None,
+        };
+
+        emit_step("Saving encrypted account keys to SQLCipher…");
+        {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            provisioning::persist_linked_account(&db, &creds, &aci_keys, pni_keys.as_ref())?;
+            if let Ok(convos) = db.list_conversations() {
+                (self.on_event)(CoreEvent::ConversationsUpdated(convos));
+            }
+        }
+
+        // Activate credentials and wake the authenticated receive loop immediately.
+        *self.creds.write().await = Some(creds.clone());
+        self.creds_notify.notify_waiters();
+
+        emit_step("Connecting and uploading one-time prekeys…");
+        let mut live_conn = None;
+        for _ in 0..75 {
+            if let Some(c) = self.auth_conn.read().await.clone() {
+                live_conn = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if let Some(auth_conn) = live_conn {
+            if let Err(e) = provisioning::upload_one_time_prekeys(
+                &auth_conn,
+                libsignal_core::ServiceIdKind::Aci,
+                &aci_keys,
+            )
+            .await
+            {
+                log::warn!("ACI one-time prekey upload after link failed (will retry later): {e}");
+            }
+            if let Some(pk) = pni_keys.as_ref()
+                && let Err(e) = provisioning::upload_one_time_prekeys(
+                    &auth_conn,
+                    libsignal_core::ServiceIdKind::Pni,
+                    pk,
+                )
+                .await
+            {
+                log::warn!("PNI one-time prekey upload after link failed: {e}");
+            }
+
+            // Ask primary device to sync contacts, blocked list, and configuration.
+            emit_step("Requesting initial sync from primary device…");
+            let now = now_ms();
+            for req_type in [
+                signalservice::sync_message::request::Type::Contacts as i32,
+                signalservice::sync_message::request::Type::Blocked as i32,
+                signalservice::sync_message::request::Type::Configuration as i32,
+            ] {
+                let content = Content {
+                    content: Some(signalservice::content::Content::SyncMessage(
+                        signalservice::SyncMessage {
+                            content: Some(signalservice::sync_message::Content::Request(
+                                signalservice::sync_message::Request {
+                                    r#type: Some(req_type),
+                                },
+                            )),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                };
+                if let Err(e) = self.send_sync_content(&creds, &content, now).await {
+                    log::warn!("initial sync request {req_type} failed: {e}");
+                }
+            }
+        } else {
+            log::warn!("authenticated Signal WebSocket did not come up within 15s after link");
+        }
+
+        Ok(())
     }
 
     pub fn cancel_qr_linking(&self) {

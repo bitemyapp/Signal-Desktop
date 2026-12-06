@@ -492,7 +492,7 @@ impl Program for AizuApp {
     }
 
     fn window_state(&mut self, _window: WindowKey, state: WindowState, cx: &mut Cx<Msg>) {
-        let focused = !state.suspended;
+        let focused = state.activated && !state.suspended;
         if self.state.window_focused != focused {
             self.state.window_focused = focused;
             if let Some(core) = self.state.core.clone() {
@@ -605,6 +605,7 @@ impl Program for AizuApp {
                     self.state.ended_call_ids.clear();
                     self.state.remote_video_frame = None;
                     self.state.local_video_frame = None;
+                    self.state.participant_video_frames.clear();
                     self.state.video_call_expanded = false;
 
                     self.state.core = Some(handle.clone());
@@ -768,6 +769,7 @@ impl Program for AizuApp {
                         None => {
                             self.state.remote_video_frame = None;
                             self.state.local_video_frame = None;
+                            self.state.participant_video_frames.clear();
                             self.state.video_call_expanded = false;
                         }
                         Some(c) => {
@@ -777,23 +779,37 @@ impl Program for AizuApp {
                             if !c.remote_video_enabled {
                                 self.state.remote_video_frame = None;
                             }
+                            if c.is_group_call {
+                                let active_ids: std::collections::HashSet<u32> =
+                                    c.participants.iter().map(|p| p.demux_id).collect();
+                                self.state.participant_video_frames.retain(|id, _| active_ids.contains(id));
+                            }
                         }
                     }
                     self.state.active_call = call;
                     self.update_window_title(cx);
                 }
-                CoreEvent::CallVideoFrameReady { call_id, is_local } => {
+                CoreEvent::CallVideoFrameReady { call_id, is_local, participant_id } => {
                     if self.state.active_call.as_ref().is_some_and(|c| c.call_id == call_id)
                         && let Some(core) = &self.state.core
-                        && let Some(frame) = core.take_call_video_frame(is_local)
+                        && let Some(frame) = core.take_call_video_frame(is_local, participant_id)
                         && frame.call_id == call_id
                         && let Some(img) = Image::from_premultiplied_rgba(frame.width, frame.height, frame.rgba)
                     {
                         if is_local {
                             self.state.local_video_frame = Some(img);
+                        } else if participant_id != 0 {
+                            self.state.participant_video_frames.insert(participant_id, img);
                         } else {
                             self.state.remote_video_frame = Some(img);
                         }
+                    }
+                }
+                CoreEvent::GroupCallActive { conversation_id, era_id } => {
+                    if let Some(era) = era_id {
+                        self.state.active_group_calls.insert(conversation_id, era);
+                    } else {
+                        self.state.active_group_calls.remove(&conversation_id);
                     }
                 }
                 CoreEvent::CoreError(err) => {
@@ -1557,15 +1573,44 @@ impl Program for AizuApp {
                     return;
                 }
                 if self.state.options.demo {
-                    let peer_name = self
-                        .state
-                        .conversations
-                        .iter()
-                        .find(|c| c.id == cid)
-                        .map(|c| c.title.clone())
-                        .unwrap_or_else(|| "Contact".to_owned());
+                    let convo = self.state.conversations.iter().find(|c| c.id == cid);
+                    let peer_name = convo.map(|c| c.title.clone()).unwrap_or_else(|| "Contact".to_owned());
+                    let is_group = convo.is_some_and(|c| c.kind == aizu_protocol::ConversationKind::Group);
                     let call_id = self.state.demo_next_msg_id.wrapping_add(1);
                     self.state.demo_next_msg_id = call_id;
+                    let participants = if is_group {
+                        vec![
+                            aizu_protocol::WireCallParticipant {
+                                demux_id: 0x10,
+                                service_id: Some("self".into()),
+                                display_name: "You".into(),
+                                audio_muted: false,
+                                video_enabled: with_video,
+                                is_speaking: false,
+                                is_self: true,
+                            },
+                            aizu_protocol::WireCallParticipant {
+                                demux_id: 0x20,
+                                service_id: Some("demo-maya".into()),
+                                display_name: "Maya Lin".into(),
+                                audio_muted: false,
+                                video_enabled: with_video,
+                                is_speaking: true,
+                                is_self: false,
+                            },
+                            aizu_protocol::WireCallParticipant {
+                                demux_id: 0x30,
+                                service_id: Some("demo-devon".into()),
+                                display_name: "Devon Brooks".into(),
+                                audio_muted: true,
+                                video_enabled: false,
+                                is_speaking: false,
+                                is_self: false,
+                            },
+                        ]
+                    } else {
+                        Vec::new()
+                    };
                     self.state.active_call = Some(WireCallState {
                         call_id,
                         conversation_id: cid.clone(),
@@ -1573,19 +1618,32 @@ impl Program for AizuApp {
                         peer_id: cid,
                         phase: CallPhase::OutgoingRinging,
                         is_outgoing: true,
+                        is_group_call: is_group,
                         is_video_call: with_video,
                         muted: false,
                         remote_muted: false,
                         local_video_enabled: with_video,
-                        remote_video_enabled: false,
+                        remote_video_enabled: is_group && with_video,
                         camera_available: true,
                         connected_at_ms: None,
                         local_level: 0,
                         remote_level: 0,
-                        status_detail: Some(if with_video { "Demo video" } else { "Demo audio" }.into()),
+                        status_detail: Some(
+                            if is_group {
+                                "Joining group call…"
+                            } else if with_video {
+                                "Demo video"
+                            } else {
+                                "Demo audio"
+                            }
+                            .into(),
+                        ),
+                        era_id: is_group.then(|| format!("demo-era-{call_id}")),
+                        participants,
                     });
                     self.state.local_video_frame = with_video.then(|| generate_demo_photo(320, 240, 1));
                     self.state.remote_video_frame = None;
+                    self.state.participant_video_frames.clear();
                     self.state.video_call_expanded = false;
                     self.update_window_title(cx);
                     cx.after(Duration::from_millis(1200), Msg::DemoCallConnected(call_id));
@@ -1624,7 +1682,11 @@ impl Program for AizuApp {
                     call.local_level = 16;
                     if call.is_video_call {
                         call.remote_video_enabled = true;
-                        self.state.remote_video_frame = Some(generate_demo_photo(640, 360, 2));
+                        if call.is_group_call {
+                            self.state.participant_video_frames.insert(0x20, generate_demo_photo(480, 270, 2));
+                        } else {
+                            self.state.remote_video_frame = Some(generate_demo_photo(640, 360, 2));
+                        }
                     }
                     self.update_window_title(cx);
                 }
@@ -1671,6 +1733,7 @@ impl Program for AizuApp {
                     self.state.active_call = None;
                     self.state.remote_video_frame = None;
                     self.state.local_video_frame = None;
+                    self.state.participant_video_frames.clear();
                     self.state.video_call_expanded = false;
                     self.update_window_title(cx);
                 }
@@ -1690,6 +1753,7 @@ impl Program for AizuApp {
                     self.state.active_call = None;
                     self.state.remote_video_frame = None;
                     self.state.local_video_frame = None;
+                    self.state.participant_video_frames.clear();
                     self.state.video_call_expanded = false;
                     self.update_window_title(cx);
                 }

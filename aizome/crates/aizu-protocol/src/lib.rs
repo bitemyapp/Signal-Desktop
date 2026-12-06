@@ -445,7 +445,25 @@ pub enum CallPhase {
     Ended,
 }
 
-/// Snapshot of the active 1:1 Signal voice/video call surfaced to the UI.
+/// Participant state in a Signal SFU group call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireCallParticipant {
+    pub demux_id: u32,
+    #[serde(default)]
+    pub service_id: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub audio_muted: bool,
+    #[serde(default)]
+    pub video_enabled: bool,
+    #[serde(default)]
+    pub is_speaking: bool,
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+/// Snapshot of the active 1:1 or group Signal voice/video call surfaced to the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireCallState {
@@ -455,6 +473,8 @@ pub struct WireCallState {
     pub peer_id: String,
     pub phase: CallPhase,
     pub is_outgoing: bool,
+    #[serde(default)]
+    pub is_group_call: bool,
     #[serde(default)]
     pub is_video_call: bool,
     pub muted: bool,
@@ -473,6 +493,10 @@ pub struct WireCallState {
     pub remote_level: u8,
     #[serde(default)]
     pub status_detail: Option<String>,
+    #[serde(default)]
+    pub era_id: Option<String>,
+    #[serde(default)]
+    pub participants: Vec<WireCallParticipant>,
 }
 
 /// Decoded or captured video frame ready for zero-copy `aizome-kit` blitting.
@@ -481,6 +505,8 @@ pub struct WireCallState {
 pub struct WireVideoFrame {
     pub call_id: u64,
     pub is_local: bool,
+    /// `0` for 1:1 remote peer or local self-view; remote participant `demux_id` for group calls.
+    pub participant_id: u32,
     pub width: u32,
     pub height: u32,
     pub rgba: std::sync::Arc<[u8]>,
@@ -491,6 +517,7 @@ impl std::fmt::Debug for WireVideoFrame {
         f.debug_struct("WireVideoFrame")
             .field("call_id", &self.call_id)
             .field("is_local", &self.is_local)
+            .field("participant_id", &self.participant_id)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("bytes", &self.rgba.len())
@@ -511,8 +538,10 @@ pub enum CoreEvent {
     LinkingState(WireLinkingState),
     CallStateChanged(Option<WireCallState>),
     /// Coalesced notification that a fresh overwrite-latest video frame is ready
-    /// to fetch via `NativeCore::take_call_video_frame(is_local)`.
-    CallVideoFrameReady { call_id: u64, is_local: bool },
+    /// to fetch via `NativeCore::take_call_video_frame(is_local, participant_id)`.
+    CallVideoFrameReady { call_id: u64, is_local: bool, participant_id: u32 },
+    /// Signals that a Group v2 conversation has an active (or ended) group call.
+    GroupCallActive { conversation_id: String, era_id: Option<String> },
     CoreError(String),
     Exited(Option<i32>),
 }

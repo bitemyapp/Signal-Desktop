@@ -1,10 +1,10 @@
 //! Signal RingRTC V4 X25519 + HKDF-SHA256 key negotiation and
 //! RFC 7714 `AEAD_AES_256_GCM` SRTP packet protection/unprotection.
 
-use aes::Aes256;
+use aes::{Aes128, Aes256};
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit, generic_array::GenericArray};
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit as GcmKeyInit};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit as GcmKeyInit};
 use hmac::{Hmac, Mac};
 use libsignal_protocol::{KeyPair, PublicKey};
 use sha2::Sha256;
@@ -13,7 +13,9 @@ use thiserror::Error;
 type HmacSha256 = Hmac<Sha256>;
 
 const SIGNAL_V4_KDF_INFO_PREFIX: &[u8] = b"Signal_Calling_20200807_SignallingDH_SRTPKey_KDF";
+const SIGNAL_GROUP_KDF_INFO_PREFIX: &[u8] = b"Signal_Group_Call_20211105_SignallingDH_SRTPKey_KDF";
 pub const SRTP_KEY_LEN: usize = 32;
+pub const SRTP_AES128_KEY_LEN: usize = 16;
 pub const SRTP_SALT_LEN: usize = 12;
 pub const SRTP_GCM_TAG_LEN: usize = 16;
 
@@ -102,6 +104,58 @@ impl CallKeyPair {
             answer: SrtpMasterKey { key: answer_key, salt: answer_salt },
         })
     }
+
+    /// Derive Signal Group Call SFU transport `AEAD_AES_128_GCM` SRTP keys
+    /// per `signalapp/ringrtc` `core/group_call.rs` (`DheState::negotiate`).
+    pub fn negotiate_group_sfu_srtp_keys(
+        &self,
+        server_dhe_pub_key: &[u8; 32],
+        hkdf_extra_info: &[u8],
+    ) -> Result<NegotiatedGroupSrtpKeys, SrtpError> {
+        let remote_pk = PublicKey::from_djb_public_key_bytes(server_dhe_pub_key)
+            .map_err(|_| SrtpError::InvalidRemotePublicKey)?;
+        let shared = self
+            .inner
+            .private_key
+            .calculate_agreement(&remote_pk)
+            .map_err(|_| SrtpError::KeyAgreementFailed)?;
+        if shared.iter().all(|&b| b == 0) {
+            return Err(SrtpError::InvalidRemotePublicKey);
+        }
+
+        let mut info = Vec::with_capacity(SIGNAL_GROUP_KDF_INFO_PREFIX.len() + hkdf_extra_info.len());
+        info.extend_from_slice(SIGNAL_GROUP_KDF_INFO_PREFIX);
+        info.extend_from_slice(hkdf_extra_info);
+
+        let salt = [0u8; 32];
+        let okm = hkdf_sha256(&salt, &shared, &info, (SRTP_AES128_KEY_LEN + SRTP_SALT_LEN) * 2);
+
+        let mut client_key = [0u8; SRTP_AES128_KEY_LEN];
+        let mut client_salt = [0u8; SRTP_SALT_LEN];
+        let mut server_key = [0u8; SRTP_AES128_KEY_LEN];
+        let mut server_salt = [0u8; SRTP_SALT_LEN];
+        client_key.copy_from_slice(&okm[0..16]);
+        client_salt.copy_from_slice(&okm[16..28]);
+        server_key.copy_from_slice(&okm[28..44]);
+        server_salt.copy_from_slice(&okm[44..56]);
+
+        Ok(NegotiatedGroupSrtpKeys {
+            client: SrtpMasterKey128 { key: client_key, salt: client_salt },
+            server: SrtpMasterKey128 { key: server_key, salt: server_salt },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SrtpMasterKey128 {
+    pub key: [u8; SRTP_AES128_KEY_LEN],
+    pub salt: [u8; SRTP_SALT_LEN],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegotiatedGroupSrtpKeys {
+    pub client: SrtpMasterKey128,
+    pub server: SrtpMasterKey128,
 }
 
 pub fn strip_signal_key_prefix(key: &[u8]) -> &[u8] {
@@ -179,11 +233,32 @@ impl SsrcState {
     }
 }
 
-/// RFC 7714 `AEAD_AES_256_GCM` SRTP/SRTCP directional cipher state.
+enum SrtpAead {
+    Aes256(Aes256Gcm),
+    Aes128(Aes128Gcm),
+}
+
+impl SrtpAead {
+    fn encrypt(&self, iv: &[u8; 12], payload: Payload<'_, '_>) -> Result<Vec<u8>, SrtpError> {
+        match self {
+            Self::Aes256(c) => c.encrypt(iv.into(), payload).map_err(|_| SrtpError::AuthFailed),
+            Self::Aes128(c) => c.encrypt(iv.into(), payload).map_err(|_| SrtpError::AuthFailed),
+        }
+    }
+
+    fn decrypt(&self, iv: &[u8; 12], payload: Payload<'_, '_>) -> Result<Vec<u8>, SrtpError> {
+        match self {
+            Self::Aes256(c) => c.decrypt(iv.into(), payload).map_err(|_| SrtpError::AuthFailed),
+            Self::Aes128(c) => c.decrypt(iv.into(), payload).map_err(|_| SrtpError::AuthFailed),
+        }
+    }
+}
+
+/// RFC 7714 `AEAD_AES_256_GCM` / `AEAD_AES_128_GCM` SRTP/SRTCP directional cipher state.
 pub struct SrtpDirection {
-    rtp_cipher: Aes256Gcm,
+    rtp_cipher: SrtpAead,
     rtp_salt: [u8; SRTP_SALT_LEN],
-    rtcp_cipher: Aes256Gcm,
+    rtcp_cipher: SrtpAead,
     rtcp_salt: [u8; SRTP_SALT_LEN],
     ssrc_state: std::collections::HashMap<u32, SsrcState>,
     rtcp_index: u32,
@@ -205,9 +280,9 @@ impl SrtpDirection {
         srtp_kdf_aes256_ctr(&master.key, &master.salt, 0x05, &mut rtcp_salt);
 
         Self {
-            rtp_cipher: Aes256Gcm::new(&rtp_key.into()),
+            rtp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&rtp_key.into())),
             rtp_salt,
-            rtcp_cipher: Aes256Gcm::new(&rtcp_key.into()),
+            rtcp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&rtcp_key.into())),
             rtcp_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,
@@ -217,7 +292,31 @@ impl SrtpDirection {
         }
     }
 
-    /// Protect a plaintext RTP packet into an RFC 7714 `AEAD_AES_256_GCM` SRTP packet.
+    pub fn from_master_aes128(master: &SrtpMasterKey128) -> Self {
+        let mut rtp_key = [0u8; SRTP_AES128_KEY_LEN];
+        let mut rtp_salt = [0u8; SRTP_SALT_LEN];
+        let mut rtcp_key = [0u8; SRTP_AES128_KEY_LEN];
+        let mut rtcp_salt = [0u8; SRTP_SALT_LEN];
+
+        srtp_kdf_aes128_ctr(&master.key, &master.salt, 0x00, &mut rtp_key);
+        srtp_kdf_aes128_ctr(&master.key, &master.salt, 0x02, &mut rtp_salt);
+        srtp_kdf_aes128_ctr(&master.key, &master.salt, 0x03, &mut rtcp_key);
+        srtp_kdf_aes128_ctr(&master.key, &master.salt, 0x05, &mut rtcp_salt);
+
+        Self {
+            rtp_cipher: SrtpAead::Aes128(Aes128Gcm::new(&rtp_key.into())),
+            rtp_salt,
+            rtcp_cipher: SrtpAead::Aes128(Aes128Gcm::new(&rtcp_key.into())),
+            rtcp_salt,
+            ssrc_state: std::collections::HashMap::new(),
+            rtcp_index: 0,
+            rtcp_recv_init: false,
+            rtcp_recv_max: 0,
+            rtcp_replay_mask: 0,
+        }
+    }
+
+    /// Protect a plaintext RTP packet into an RFC 7714 AEAD-AES-GCM SRTP packet.
     pub fn protect_rtp(&mut self, rtp: &[u8]) -> Result<Vec<u8>, SrtpError> {
         let header_len = rtp_header_len(rtp)?;
         let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
@@ -231,8 +330,7 @@ impl SrtpDirection {
 
         let ct = self
             .rtp_cipher
-            .encrypt(&iv.into(), Payload { msg: payload, aad: header })
-            .map_err(|_| SrtpError::AuthFailed)?;
+            .encrypt(&iv, Payload { msg: payload, aad: header })?;
 
         let mut out = Vec::with_capacity(header_len + ct.len());
         out.extend_from_slice(header);
@@ -240,7 +338,7 @@ impl SrtpDirection {
         Ok(out)
     }
 
-    /// Unprotect an RFC 7714 `AEAD_AES_256_GCM` SRTP packet back into a plaintext RTP packet.
+    /// Unprotect an RFC 7714 AEAD-AES-GCM SRTP packet back into a plaintext RTP packet.
     pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> Result<Vec<u8>, SrtpError> {
         let header_len = rtp_header_len(srtp)?;
         if srtp.len() < header_len + SRTP_GCM_TAG_LEN {
@@ -262,8 +360,7 @@ impl SrtpDirection {
 
         let plain = self
             .rtp_cipher
-            .decrypt(&iv.into(), Payload { msg: ciphertext, aad: header })
-            .map_err(|_| SrtpError::AuthFailed)?;
+            .decrypt(&iv, Payload { msg: ciphertext, aad: header })?;
 
         self.ssrc_state.entry(ssrc).or_default().accept_index(packet_index);
 
@@ -273,7 +370,7 @@ impl SrtpDirection {
         Ok(out)
     }
 
-    /// Protect an RTCP packet into an RFC 7714 `AEAD_AES_256_GCM` SRTCP packet.
+    /// Protect an RTCP packet into an RFC 7714 AEAD-AES-GCM SRTCP packet.
     pub fn protect_rtcp(&mut self, rtcp: &[u8]) -> Result<Vec<u8>, SrtpError> {
         if rtcp.len() < 8 {
             return Err(SrtpError::PacketTooShort(rtcp.len()));
@@ -296,8 +393,7 @@ impl SrtpDirection {
 
         let ct = self
             .rtcp_cipher
-            .encrypt(&iv.into(), Payload { msg: &rtcp[8..], aad: &aad })
-            .map_err(|_| SrtpError::AuthFailed)?;
+            .encrypt(&iv, Payload { msg: &rtcp[8..], aad: &aad })?;
 
         let mut out = Vec::with_capacity(8 + ct.len() + 4);
         out.extend_from_slice(&rtcp[..8]);
@@ -306,7 +402,7 @@ impl SrtpDirection {
         Ok(out)
     }
 
-    /// Unprotect an RFC 7714 `AEAD_AES_256_GCM` SRTCP packet back into plaintext RTCP.
+    /// Unprotect an RFC 7714 AEAD-AES-GCM SRTCP packet back into plaintext RTCP.
     pub fn unprotect_rtcp(&mut self, srtcp: &[u8]) -> Result<Vec<u8>, SrtpError> {
         // Minimum: 8B RTCP header + 16B GCM tag + 4B E|SRTCP_index = 28 bytes.
         if srtcp.len() < 8 + SRTP_GCM_TAG_LEN + 4 {
@@ -345,8 +441,7 @@ impl SrtpDirection {
 
             let plain = self
                 .rtcp_cipher
-                .decrypt(&iv.into(), Payload { msg: &srtcp[8..trailer_off], aad: &aad })
-                .map_err(|_| SrtpError::AuthFailed)?;
+                .decrypt(&iv, Payload { msg: &srtcp[8..trailer_off], aad: &aad })?;
 
             let mut out = Vec::with_capacity(8 + plain.len());
             out.extend_from_slice(&srtcp[..8]);
@@ -361,8 +456,7 @@ impl SrtpDirection {
             let tag = &srtcp[body_end..trailer_off];
 
             self.rtcp_cipher
-                .decrypt(&iv.into(), Payload { msg: tag, aad: &aad })
-                .map_err(|_| SrtpError::AuthFailed)?;
+                .decrypt(&iv, Payload { msg: tag, aad: &aad })?;
 
             srtcp[..body_end].to_vec()
         };
@@ -447,6 +541,13 @@ impl SrtpSession {
             }
         }
     }
+
+    pub fn new_group_sfu(keys: &NegotiatedGroupSrtpKeys) -> Self {
+        Self {
+            send: SrtpDirection::from_master_aes128(&keys.client),
+            recv: SrtpDirection::from_master_aes128(&keys.server),
+        }
+    }
 }
 
 /// Compute the byte length of an RTP header (12B fixed + CSRC list + optional extension).
@@ -517,8 +618,34 @@ fn srtp_kdf_aes256_ctr(
     }
 }
 
+fn srtp_kdf_aes128_ctr(
+    master_key: &[u8; SRTP_AES128_KEY_LEN],
+    master_salt: &[u8; SRTP_SALT_LEN],
+    label: u8,
+    out: &mut [u8],
+) {
+    let cipher = Aes128::new(GenericArray::from_slice(master_key));
+    let mut base = [0u8; 16];
+    base[..12].copy_from_slice(master_salt);
+    base[7] ^= label;
+
+    let mut written = 0usize;
+    let mut ctr = 0u16;
+    while written < out.len() {
+        let mut block = GenericArray::clone_from_slice(&base);
+        let ctr_be = ctr.to_be_bytes();
+        block[14] = ctr_be[0];
+        block[15] = ctr_be[1];
+        cipher.encrypt_block(&mut block);
+        let take = (out.len() - written).min(16);
+        out[written..written + take].copy_from_slice(&block[..take]);
+        written += take;
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
 /// RFC 5869 HKDF-SHA256 (extract + expand).
-fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(salt).expect("HMAC key");
     mac.update(ikm);
     let prk = mac.finalize().into_bytes();
@@ -654,9 +781,9 @@ mod tests {
         .unwrap();
 
         let mut dir = SrtpDirection {
-            rtp_cipher: Aes256Gcm::new(&session_key.into()),
+            rtp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&session_key.into())),
             rtp_salt: session_salt,
-            rtcp_cipher: Aes256Gcm::new(&session_key.into()),
+            rtcp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&session_key.into())),
             rtcp_salt: session_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,
@@ -668,9 +795,9 @@ mod tests {
         assert_eq!(protected, expected_srtp);
 
         let mut recv = SrtpDirection {
-            rtp_cipher: Aes256Gcm::new(&session_key.into()),
+            rtp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&session_key.into())),
             rtp_salt: session_salt,
-            rtcp_cipher: Aes256Gcm::new(&session_key.into()),
+            rtcp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&session_key.into())),
             rtcp_salt: session_salt,
             ssrc_state: std::collections::HashMap::new(),
             rtcp_index: 0,

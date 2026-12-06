@@ -11,7 +11,12 @@ pub mod keyring_ui;
 pub mod sidebar;
 pub mod timeline;
 
-use aizome_kit::{column, prelude::*, row, stack};
+use std::rc::Rc;
+
+use aizome_kit::element::MsgFn;
+use aizome_kit::sidestep_ui::KeyEvent;
+use aizome_kit::widget::{Event, EventCx, LayoutCx, Status, Widget};
+use aizome_kit::{Constraints, column, prelude::*, row, stack};
 use aizu_protocol::{CallPhase, WireCallState};
 
 use crate::format::{format_bytes, format_duration_ms, format_sidebar_time};
@@ -60,28 +65,110 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
     };
 
     let with_call: Element<Msg> = if let Some(call) = &state.active_call {
-        let show_video_stage = call.phase != CallPhase::IncomingRinging
-            && (call.is_video_call
-                || call.local_video_enabled
-                || call.remote_video_enabled
-                || state.remote_video_frame.is_some()
-                || state.local_video_frame.is_some());
-        if show_video_stage {
+        if call.is_group_call {
             if state.video_call_expanded {
-                view_video_stage(state, call, true)
+                view_group_call_stage(state, call, true)
             } else {
-                column![view_video_stage(state, call, false), with_banner].width(Fill).height(Fill).into()
+                column![view_group_call_stage(state, call, false), with_banner].width(Fill).height(Fill).into()
             }
         } else {
-            column![view_call_bar(call), with_banner].width(Fill).height(Fill).into()
+            let show_video_stage = call.phase != CallPhase::IncomingRinging
+                && (call.is_video_call
+                    || call.local_video_enabled
+                    || call.remote_video_enabled
+                    || state.remote_video_frame.is_some()
+                    || state.local_video_frame.is_some());
+            if show_video_stage {
+                if state.video_call_expanded {
+                    view_video_stage(state, call, true)
+                } else {
+                    column![view_video_stage(state, call, false), with_banner].width(Fill).height(Fill).into()
+                }
+            } else {
+                column![view_call_bar(call), with_banner].width(Fill).height(Fill).into()
+            }
         }
     } else {
         with_banner
     };
 
-    match &state.overlay {
+    let root: Element<Msg> = match &state.overlay {
         Overlay::None => with_call,
         overlay => stack![with_call, view_overlay(state, overlay)].width(Fill).height(Fill).into(),
+    };
+
+    let overlay_open = !matches!(state.overlay, Overlay::None);
+    let quick_switcher_open = matches!(state.overlay, Overlay::QuickSwitcher { .. });
+    let emoji_open = state.emoji_popover_open;
+    keys(root, move |k| {
+        let m = k.modifiers;
+        if m.super_key() || m.control() || m.alt() {
+            return None;
+        }
+        match &k.key {
+            aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape) => {
+                if overlay_open {
+                    Some(Msg::CloseOverlay)
+                } else if emoji_open {
+                    Some(Msg::ToggleEmojiPopover)
+                } else {
+                    None
+                }
+            }
+            aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::ArrowUp)
+                if quick_switcher_open =>
+            {
+                Some(Msg::QuickSwitcherMove(-1))
+            }
+            aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::ArrowDown)
+                if quick_switcher_open =>
+            {
+                Some(Msg::QuickSwitcherMove(1))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Window-level key catcher for unhandled keys (global Escape overlay close,
+/// Quick Switcher arrow navigation when the search box isn't focused).
+fn keys<Msg: Clone + Send + 'static>(
+    child: impl Into<Element<Msg>>,
+    on_key: impl Fn(&KeyEvent) -> Option<Msg> + 'static,
+) -> Element<Msg> {
+    Element::new(KeyCatcher { on_key: Rc::new(on_key) }, vec![child.into()])
+        .width(Length::Fill)
+        .height(Length::Fill)
+}
+
+struct KeyCatcher<Msg> {
+    on_key: Rc<dyn Fn(&KeyEvent) -> Option<Msg>>,
+}
+
+impl<Msg: Clone + Send + 'static> Widget for KeyCatcher<Msg> {
+    fn name(&self) -> &'static str {
+        "aizu-keys"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        let mut size = Size::ZERO;
+        for i in 0..cx.child_count() {
+            let s = cx.layout_child(i, bc);
+            cx.place_child(i, Point::ZERO);
+            size = Size::new(size.width.max(s.width), size.height.max(s.height));
+        }
+        bc.constrain(size)
+    }
+
+    fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        if let Event::Key(k) = event
+            && k.pressed
+            && let Some(msg) = (self.on_key)(k)
+        {
+            cx.emit(&MsgFn::new(msg));
+            return Status::Handled;
+        }
+        Status::Ignored
     }
 }
 
@@ -206,6 +293,131 @@ fn view_call_bar(call: &WireCallState) -> Element<Msg> {
     .left_bar(bar_edge, 3.0)
     .width(Fill)
     .into()
+}
+
+fn view_group_call_stage(state: &AizuState, call: &WireCallState, expanded: bool) -> Element<Msg> {
+    let status_text = call_status_text(call);
+    let theater_bg = Tone::Color(Color::rgb(0.06, 0.07, 0.10));
+    let participant_count = call.participants.len().max(1);
+
+    // Build responsive 2-per-row (docked) or 3-per-row (expanded) participant tile grid.
+    let cols = if expanded { 3 } else { 2 }.min(participant_count).max(1);
+    let mut tile_rows: Vec<Element<Msg>> = Vec::new();
+    for chunk in call.participants.chunks(cols) {
+        let tiles: Vec<Element<Msg>> = chunk
+            .iter()
+            .map(|p| {
+                let video_img = if p.is_self {
+                    state.local_video_frame.clone()
+                } else {
+                    state.participant_video_frames.get(&p.demux_id).cloned()
+                };
+                let tile_body: Element<Msg> = if let Some(img) = video_img {
+                    image(img).fit(Fit::Cover).width(Fill).height(Fill).into()
+                } else {
+                    container(
+                        column![
+                            icon(if p.video_enabled { Icon::Video } else { Icon::User })
+                                .size(24.0)
+                                .role(if p.is_speaking { Role::Success } else { Role::Text3 }),
+                            text(p.display_name.clone()).size(13.5).semibold(),
+                            text(if p.audio_muted { "Muted" } else if p.is_speaking { "Speaking" } else { "Connected" })
+                                .size(11.0)
+                                .role(if p.is_speaking { Role::Success } else { Role::Text3 }),
+                        ]
+                        .spacing(4.0)
+                        .align(Align::Center),
+                    )
+                    .fill(Tone::Color(Color::rgb(0.10, 0.12, 0.16)))
+                    .center()
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+                };
+
+                let badge = container(
+                    row![
+                        icon(if p.audio_muted { Icon::MicOff } else { Icon::Mic })
+                            .size(11.0)
+                            .role(if p.audio_muted { Role::Danger } else if p.is_speaking { Role::Success } else { Role::Text2 }),
+                        text(p.display_name.clone()).size(11.5).semibold(),
+                    ]
+                    .spacing(5.0),
+                )
+                .padding([3.0, 7.0])
+                .fill(Tone::Chrome)
+                .border(Edge::Line);
+
+                let border_edge = if p.is_speaking {
+                    Edge::Color(Color::rgb(0.24, 0.78, 0.48))
+                } else {
+                    Edge::Line
+                };
+
+                container(
+                    stack![
+                        tile_body,
+                        container(container(badge).padding(6.0))
+                            .align_x(Align::Start)
+                            .align_y(Align::End)
+                            .width(Fill)
+                            .height(Fill),
+                    ]
+                    .width(Fill)
+                    .height(Fill),
+                )
+                .border(border_edge)
+                .width(Fill)
+                .height(Fill)
+                .into()
+            })
+            .collect();
+        tile_rows.push(row(tiles).spacing(8.0).width(Fill).height(Fill).into());
+    }
+
+    let grid = container(column(tile_rows).spacing(8.0).width(Fill).height(Fill))
+        .padding(10.0)
+        .fill(theater_bg)
+        .width(Fill)
+        .height(Fill);
+
+    let controls = container(
+        row![
+            icon(Icon::Users)
+                .size(15.0)
+                .role(if call.phase == CallPhase::Connected { Role::Success } else { Role::Accent }),
+            text(call.peer_name.clone()).size(13.0).semibold(),
+            text(format!("{participant_count} in call")).size(11.5).role(Role::Text3),
+            text(status_text).size(12.0).mono().role(Role::Text2),
+            spacer(),
+            button(if call.local_video_enabled { "Camera Off" } else { "Camera On" })
+                .icon(if call.local_video_enabled { Icon::EyeOff } else { Icon::Video })
+                .on_press(Msg::ToggleCallVideo),
+            button(if call.muted { "Unmute" } else { "Mute" })
+                .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
+                .on_press(Msg::ToggleCallMute),
+            icon_button(if expanded { Icon::Minimize2 } else { Icon::Maximize2 })
+                .toolbar()
+                .tooltip(if expanded { "Dock group call above chat" } else { "Expand group call" })
+                .on_press(Msg::ToggleVideoCallExpanded),
+            button("Leave")
+                .icon(Icon::X)
+                .destructive()
+                .on_press(Msg::HangupCall(call.call_id)),
+        ]
+        .spacing(8.0),
+    )
+    .padding([8.0, 14.0])
+    .fill(Tone::Chrome)
+    .edges(Edge::Line, Sides::BOTTOM)
+    .width(Fill);
+
+    let stage = column![grid, controls].width(Fill);
+    if expanded {
+        stage.height(Fill).into()
+    } else {
+        stage.height(270.0).into()
+    }
 }
 
 fn view_video_stage(state: &AizuState, call: &WireCallState, expanded: bool) -> Element<Msg> {
@@ -423,6 +635,9 @@ fn view_quick_switcher(state: &AizuState, query: &str, selected: usize) -> Eleme
                 .placeholder("Jump to conversation by name, @username, or number…")
                 .on_change(Msg::QuickSwitcherQuery)
                 .on_submit(Msg::QuickSwitcherConfirm)
+                .on_up(Msg::QuickSwitcherMove(-1))
+                .on_down(Msg::QuickSwitcherMove(1))
+                .on_escape(Msg::CloseOverlay)
                 .id("quick-switcher-input")
                 .width(Fill),
             divider(),
@@ -502,6 +717,7 @@ fn view_global_search(query: &str, results: &[aizu_protocol::WireSearchResult], 
             search_field(query)
                 .placeholder("Full-text search across all Signal history…")
                 .on_change(Msg::GlobalSearchQuery)
+                .on_escape(Msg::CloseOverlay)
                 .id("global-search-input")
                 .width(Fill),
             divider(),

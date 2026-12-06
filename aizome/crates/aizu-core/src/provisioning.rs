@@ -1,0 +1,528 @@
+//! Standalone Signal QR device linking & account bootstrap:
+//! - Decrypts `ProvisionEnvelope` via official `libsignal-provisioning`
+//! - Parses `ProvisionMessage` (ACI/PNI identity keys, UUIDs, profile key, code)
+//! - Generates EC signed prekey, Kyber-1024 last-resort prekey, and one-time EC & Kyber-1024 prekeys
+//! - Builds Signal v8.37 `PUT /v1/devices/link` payload with encrypted `DeviceName`
+//! - Persists credentials + prekey material into SQLCipher (`SignalDb`)
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use libsignal_core::ServiceIdKind;
+use libsignal_net_chat::grpc::keys::{PublicEcPreKey, PublicKemPreKey};
+use libsignal_protocol::{
+    GenericSignedPreKey, KeyPair, KyberPreKeyId, KyberPreKeyRecord, PreKeyId, PreKeyRecord,
+    PrivateKey, PublicKey, SignedPreKeyId, SignedPreKeyRecord, Timestamp, kem,
+};
+use prost::Message as _;
+use rand::RngCore as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::crypto::encrypt_device_name;
+use crate::db::{AccountCredentials, SignalDb, core_err, now_ms};
+use crate::proto::signalservice::ProvisionMessage;
+use aizu_protocol::CoreError;
+
+pub const ONE_TIME_PREKEY_COUNT: u32 = 100;
+
+/// Parsed fields extracted from a decrypted `ProvisionMessage`.
+pub struct ParsedProvisioning {
+    pub aci: String,
+    pub aci_identity_pub: Vec<u8>,
+    pub aci_identity_priv: Vec<u8>,
+    pub pni: Option<String>,
+    pub pni_identity_pub: Option<Vec<u8>>,
+    pub pni_identity_priv: Option<Vec<u8>>,
+    pub e164: Option<String>,
+    pub profile_key: Option<Vec<u8>>,
+    pub provisioning_code: String,
+}
+
+/// Complete generated prekey set for one identity (ACI or PNI).
+pub struct GeneratedIdentityPreKeys {
+    pub registration_id: u32,
+    pub signed_pre_key: SignedPreKeyRecord,
+    pub last_resort_kyber_key: KyberPreKeyRecord,
+    pub one_time_ec_keys: Vec<PreKeyRecord>,
+    pub one_time_kyber_keys: Vec<KyberPreKeyRecord>,
+}
+
+/// Response returned by `PUT /v1/devices/link`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkDeviceResponse {
+    pub uuid: String,
+    pub pni: Option<String>,
+    pub device_id: u32,
+}
+
+/// Generate a random 14-bit Signal registration ID in `[1, 16380]`.
+pub fn generate_registration_id() -> u32 {
+    let mut b = [0u8; 4];
+    rand::rng().fill_bytes(&mut b);
+    (u32::from_be_bytes(b) % 16380) + 1
+}
+
+/// Generate a random 24-character base64 Signal device password (18 random bytes).
+pub fn generate_device_password() -> String {
+    let mut b = [0u8; 18];
+    rand::rng().fill_bytes(&mut b);
+    B64.encode(b)
+}
+
+/// Decrypt a `ProvisionEnvelope` with `state` and parse its `ProvisionMessage`.
+pub fn decrypt_and_parse_provision_envelope(
+    state: &libsignal_provisioning::RecvProvisionCiphertextState,
+    envelope_bytes: &[u8],
+) -> Result<ParsedProvisioning, CoreError> {
+    let plaintext = state
+        .decrypt_envelope(envelope_bytes)
+        .map_err(|e| core_err(format!("Failed to decrypt ProvisionEnvelope: {e:?}")))?;
+    let msg = ProvisionMessage::decode(plaintext.as_slice())
+        .map_err(|e| core_err(format!("Malformed ProvisionMessage protobuf: {e}")))?;
+
+    let aci = if let Some(bin) = msg.aci_binary.as_deref()
+        && bin.len() == 16
+    {
+        Uuid::from_slice(bin)
+            .map(|u| u.hyphenated().to_string())
+            .map_err(|e| core_err(format!("Invalid aciBinary UUID: {e}")))?
+    } else if let Some(s) = msg.aci.as_deref()
+        && !s.is_empty()
+    {
+        s.to_lowercase()
+    } else {
+        return Err(core_err("ProvisionMessage missing ACI".into()));
+    };
+
+    let aci_priv_raw = msg
+        .aci_identity_key_private
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| core_err("ProvisionMessage missing aciIdentityKeyPrivate".into()))?;
+    let aci_priv = PrivateKey::deserialize(aci_priv_raw)
+        .map_err(|e| core_err(format!("Invalid ACI private key: {e}")))?;
+    let aci_pub = aci_priv
+        .public_key()
+        .map_err(|e| core_err(format!("Derive ACI public key: {e}")))?;
+
+    let pni = if let Some(bin) = msg.pni_binary.as_deref()
+        && bin.len() == 16
+    {
+        let u = Uuid::from_slice(bin)
+            .map_err(|e| core_err(format!("Invalid pniBinary UUID: {e}")))?;
+        Some(format!("PNI:{}", u.hyphenated()))
+    } else if let Some(s) = msg.pni.as_deref()
+        && !s.is_empty()
+    {
+        let trimmed = s.strip_prefix("PNI:").or_else(|| s.strip_prefix("pni:")).unwrap_or(s);
+        Some(format!("PNI:{}", trimmed.to_lowercase()))
+    } else {
+        None
+    };
+
+    let (pni_identity_pub, pni_identity_priv) = if pni.is_some() {
+        let raw = msg
+            .pni_identity_key_private
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| core_err("ProvisionMessage has PNI but missing pniIdentityKeyPrivate".into()))?;
+        let pk = PrivateKey::deserialize(raw)
+            .map_err(|e| core_err(format!("Invalid PNI private key: {e}")))?;
+        let pubk = pk
+            .public_key()
+            .map_err(|e| core_err(format!("Derive PNI public key: {e}")))?;
+        (Some(pubk.serialize().into_vec()), Some(pk.serialize()))
+    } else {
+        (None, None)
+    };
+
+    let provisioning_code = msg
+        .provisioning_code
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| core_err("ProvisionMessage missing provisioningCode".into()))?;
+
+    let e164 = msg.number.filter(|s| !s.is_empty());
+    let profile_key = msg.profile_key.filter(|b| !b.is_empty());
+
+    Ok(ParsedProvisioning {
+        aci,
+        aci_identity_pub: aci_pub.serialize().into_vec(),
+        aci_identity_priv: aci_priv.serialize(),
+        pni,
+        pni_identity_pub,
+        pni_identity_priv,
+        e164,
+        profile_key,
+        provisioning_code,
+    })
+}
+
+/// Generate a fresh signed EC prekey, last-resort Kyber-1024 prekey, and `one_time_count`
+/// one-time EC + Kyber-1024 prekeys signed with `identity_priv_bytes`.
+pub fn generate_identity_prekeys(
+    identity_priv_bytes: &[u8],
+    one_time_count: u32,
+) -> Result<GeneratedIdentityPreKeys, CoreError> {
+    let mut rng = rand::rng();
+    let id_priv = PrivateKey::deserialize(identity_priv_bytes)
+        .map_err(|e| core_err(format!("Deserialize identity private key: {e}")))?;
+    let registration_id = generate_registration_id();
+
+    let spk_kp = KeyPair::generate(&mut rng);
+    let spk_sig = id_priv
+        .calculate_signature(&spk_kp.public_key.serialize(), &mut rng)
+        .map_err(|e| core_err(format!("Sign EC prekey: {e}")))?;
+    let signed_pre_key = SignedPreKeyRecord::new(
+        SignedPreKeyId::from(1u32),
+        Timestamp::from_epoch_millis(now_ms()),
+        &spk_kp,
+        &spk_sig,
+    );
+
+    let last_resort_kyber_key = KyberPreKeyRecord::generate(
+        kem::KeyType::Kyber1024,
+        KyberPreKeyId::from(1u32),
+        &id_priv,
+    )
+    .map_err(|e| core_err(format!("Generate last-resort Kyber-1024 prekey: {e}")))?;
+
+    let mut one_time_ec_keys = Vec::with_capacity(one_time_count as usize);
+    let mut one_time_kyber_keys = Vec::with_capacity(one_time_count as usize);
+    for i in 1..=one_time_count {
+        let kp = KeyPair::generate(&mut rng);
+        one_time_ec_keys.push(PreKeyRecord::new(PreKeyId::from(i), &kp));
+
+        let kyber_id = KyberPreKeyId::from(i + 1);
+        let kpk = KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, kyber_id, &id_priv)
+            .map_err(|e| core_err(format!("Generate one-time Kyber-1024 prekey {i}: {e}")))?;
+        one_time_kyber_keys.push(kpk);
+    }
+
+    Ok(GeneratedIdentityPreKeys {
+        registration_id,
+        signed_pre_key,
+        last_resort_kyber_key,
+        one_time_ec_keys,
+        one_time_kyber_keys,
+    })
+}
+
+fn serialize_ec_signed_prekey_json(rec: &SignedPreKeyRecord) -> Result<Value, CoreError> {
+    let key_id: u32 = rec.id().map_err(|e| core_err(e.to_string()))?.into();
+    let pub_key = rec.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+    let sig = rec.signature().map_err(|e| core_err(e.to_string()))?;
+    Ok(json!({
+        "keyId": key_id,
+        "publicKey": B64.encode(pub_key),
+        "signature": B64.encode(sig),
+    }))
+}
+
+fn serialize_kyber_signed_prekey_json(rec: &KyberPreKeyRecord) -> Result<Value, CoreError> {
+    let key_id: u32 = rec.id().map_err(|e| core_err(e.to_string()))?.into();
+    let pub_key = rec.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+    let sig = rec.signature().map_err(|e| core_err(e.to_string()))?;
+    Ok(json!({
+        "keyId": key_id,
+        "publicKey": B64.encode(pub_key),
+        "signature": B64.encode(sig),
+    }))
+}
+
+/// Build the Signal v8.37 `PUT /v1/devices/link` JSON request payload.
+pub fn build_link_device_request_json(
+    prov: &ParsedProvisioning,
+    device_name: &str,
+    aci_keys: &GeneratedIdentityPreKeys,
+    pni_keys: Option<&GeneratedIdentityPreKeys>,
+) -> Result<Value, CoreError> {
+    let aci_pub = PublicKey::deserialize(&prov.aci_identity_pub)
+        .map_err(|e| core_err(format!("Deserialize ACI public key: {e}")))?;
+    let trimmed_name: String = device_name.chars().take(50).collect();
+    let encrypted_name_b64 = if trimmed_name.is_empty() {
+        None
+    } else {
+        let bytes = encrypt_device_name(&trimmed_name, &aci_pub)
+            .map_err(|e| core_err(format!("Encrypt device name: {e}")))?;
+        Some(B64.encode(bytes))
+    };
+
+    let has_e164 = prov.e164.is_some();
+    let mut attrs = serde_json::Map::new();
+    attrs.insert("fetchesMessages".into(), json!(true));
+    if let Some(name) = encrypted_name_b64 {
+        attrs.insert("name".into(), json!(name));
+    }
+    attrs.insert("registrationId".into(), json!(aci_keys.registration_id));
+    if has_e164 && let Some(pk) = pni_keys {
+        attrs.insert("pniRegistrationId".into(), json!(pk.registration_id));
+    }
+    attrs.insert(
+        "capabilities".into(),
+        json!({
+            "attachmentBackfill": false,
+            "spqr": true,
+            "usernameChangeSyncMessage": true,
+            "optionalPhoneNumber": !has_e164,
+            "storage": false,
+        }),
+    );
+
+    let mut body = serde_json::Map::new();
+    body.insert("verificationCode".into(), json!(prov.provisioning_code));
+    body.insert("accountAttributes".into(), Value::Object(attrs));
+    body.insert(
+        "aciSignedPreKey".into(),
+        serialize_ec_signed_prekey_json(&aci_keys.signed_pre_key)?,
+    );
+    body.insert(
+        "aciPqLastResortPreKey".into(),
+        serialize_kyber_signed_prekey_json(&aci_keys.last_resort_kyber_key)?,
+    );
+    if has_e164 && let Some(pk) = pni_keys {
+        body.insert(
+            "pniSignedPreKey".into(),
+            serialize_ec_signed_prekey_json(&pk.signed_pre_key)?,
+        );
+        body.insert(
+            "pniPqLastResortPreKey".into(),
+            serialize_kyber_signed_prekey_json(&pk.last_resort_kyber_key)?,
+        );
+    }
+
+    Ok(Value::Object(body))
+}
+
+/// Persist the newly linked account credentials and all generated EC & Kyber-1024 prekeys
+/// into SQLCipher (`SignalDb`).
+pub fn persist_linked_account(
+    db: &SignalDb,
+    creds: &AccountCredentials,
+    aci_keys: &GeneratedIdentityPreKeys,
+    pni_keys: Option<&GeneratedIdentityPreKeys>,
+) -> Result<(), CoreError> {
+    db.save_account_credentials(creds)?;
+    persist_identity_prekeys(db, &creds.aci.to_lowercase(), aci_keys)?;
+    if let (Some(pni), Some(pk)) = (&creds.pni, pni_keys) {
+        persist_identity_prekeys(db, &pni.to_lowercase(), pk)?;
+    }
+    Ok(())
+}
+
+fn persist_identity_prekeys(
+    db: &SignalDb,
+    service_id: &str,
+    keys: &GeneratedIdentityPreKeys,
+) -> Result<(), CoreError> {
+    let spk_id: u32 = keys.signed_pre_key.id().map_err(|e| core_err(e.to_string()))?.into();
+    let spk_ts = keys
+        .signed_pre_key
+        .timestamp()
+        .map_err(|e| core_err(e.to_string()))?
+        .epoch_millis();
+    let spk_pub = keys.signed_pre_key.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+    let spk_priv = keys.signed_pre_key.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
+    let spk_sig = keys.signed_pre_key.signature().map_err(|e| core_err(e.to_string()))?;
+    db.save_signed_pre_key(service_id, spk_id, spk_ts, &spk_pub, &spk_priv, &spk_sig)?;
+
+    let lr_id: u32 = keys.last_resort_kyber_key.id().map_err(|e| core_err(e.to_string()))?.into();
+    let lr_ser = keys.last_resort_kyber_key.serialize().map_err(|e| core_err(e.to_string()))?;
+    db.save_kyber_pre_key(service_id, lr_id, &lr_ser, true)?;
+
+    for pk in &keys.one_time_ec_keys {
+        let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
+        let pub_b = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+        let priv_b = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
+        db.save_pre_key(service_id, id, &pub_b, &priv_b)?;
+    }
+    for kpk in &keys.one_time_kyber_keys {
+        let id: u32 = kpk.id().map_err(|e| core_err(e.to_string()))?.into();
+        let ser = kpk.serialize().map_err(|e| core_err(e.to_string()))?;
+        db.save_kyber_pre_key(service_id, id, &ser, false)?;
+    }
+    Ok(())
+}
+
+/// Upload one-time EC and Kyber-1024 prekeys for one identity over an authenticated
+/// Signal chat gRPC connection (`libsignal-net-chat`).
+pub async fn upload_one_time_prekeys(
+    conn: &libsignal_bridge_types::net::chat::AuthenticatedChatConnection,
+    kind: ServiceIdKind,
+    keys: &GeneratedIdentityPreKeys,
+) -> Result<(), CoreError> {
+    let ec_owned: Vec<(PreKeyId, PublicKey)> = keys
+        .one_time_ec_keys
+        .iter()
+        .map(|k| Ok((k.id()?, k.public_key()?)))
+        .collect::<Result<Vec<_>, libsignal_protocol::SignalProtocolError>>()
+        .map_err(|e| core_err(format!("Extract EC prekeys: {e}")))?;
+
+    let ec_refs: Vec<PublicEcPreKey<'_>> = ec_owned
+        .iter()
+        .map(|(id, pk)| PublicEcPreKey {
+            key_id: *id,
+            public_key: pk,
+        })
+        .collect();
+
+    conn.require_grpc()
+        .await
+        .set_one_time_ec_pre_keys(kind, ec_refs)
+        .await
+        .map_err(|e| core_err(format!("Upload {kind:?} one-time EC prekeys failed: {e:?}")))?;
+
+    let kem_owned: Vec<(KyberPreKeyId, kem::PublicKey, Vec<u8>)> = keys
+        .one_time_kyber_keys
+        .iter()
+        .map(|k| Ok((k.id()?, k.public_key()?, k.signature()?)))
+        .collect::<Result<Vec<_>, libsignal_protocol::SignalProtocolError>>()
+        .map_err(|e| core_err(format!("Extract Kyber prekeys: {e}")))?;
+
+    let kem_refs: Vec<PublicKemPreKey<'_>> = kem_owned
+        .iter()
+        .map(|(id, pk, sig)| PublicKemPreKey {
+            key_id: *id,
+            public_key: pk,
+            signature: std::borrow::Cow::Borrowed(sig.as_slice()),
+        })
+        .collect();
+
+    conn.require_grpc()
+        .await
+        .set_one_time_kem_pre_keys(kind, kem_refs)
+        .await
+        .map_err(|e| core_err(format!("Upload {kind:?} one-time Kyber prekeys failed: {e:?}")))?;
+
+    Ok(())
+}
+
+/// Choose a sensible linked-device label (e.g. `"Aizu (hostname)"`).
+pub fn default_device_name() -> String {
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match host {
+        Some(h) => format!("Aizu ({h})"),
+        None => "Aizu".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SignalDbStore;
+    use aizu_keyring::os_crypt::SecretHexKey;
+    use libsignal_protocol::{KyberPreKeyStore, PreKeyStore, SignedPreKeyStore};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn provision_envelope_decrypt_prekey_gen_and_db_bootstrap_roundtrip() {
+        let mut rng = rand::rng();
+        let recv_state = libsignal_provisioning::RecvProvisionCiphertextState::generate(&mut rng);
+        let qr_pub = recv_state.public_key();
+
+        let aci_uuid = Uuid::new_v4();
+        let pni_uuid = Uuid::new_v4();
+        let aci_kp = KeyPair::generate(&mut rng);
+        let pni_kp = KeyPair::generate(&mut rng);
+        let profile_key = vec![0x42u8; 32];
+
+        let prov_msg = ProvisionMessage {
+            aci_identity_key_public: Some(aci_kp.public_key.serialize().into_vec()),
+            aci_identity_key_private: Some(aci_kp.private_key.serialize()),
+            pni_identity_key_public: Some(pni_kp.public_key.serialize().into_vec()),
+            pni_identity_key_private: Some(pni_kp.private_key.serialize()),
+            aci_binary: Some(aci_uuid.as_bytes().to_vec()),
+            pni_binary: Some(pni_uuid.as_bytes().to_vec()),
+            number: Some("+15551234567".into()),
+            provisioning_code: Some("123456".into()),
+            profile_key: Some(profile_key.clone()),
+            ..Default::default()
+        };
+
+        let envelope = libsignal_provisioning::encrypt_provision_message(
+            &mut rng,
+            &qr_pub,
+            &prov_msg.encode_to_vec(),
+        )
+        .expect("encrypt provision envelope");
+
+        let parsed = decrypt_and_parse_provision_envelope(&recv_state, &envelope)
+            .expect("decrypt provision envelope");
+        assert_eq!(parsed.aci, aci_uuid.hyphenated().to_string());
+        assert_eq!(parsed.pni.as_deref(), Some(format!("PNI:{}", pni_uuid.hyphenated()).as_str()));
+        assert_eq!(parsed.e164.as_deref(), Some("+15551234567"));
+        assert_eq!(parsed.provisioning_code, "123456");
+        assert_eq!(parsed.profile_key.as_deref(), Some(profile_key.as_slice()));
+
+        let aci_keys = generate_identity_prekeys(&parsed.aci_identity_priv, 8).expect("aci prekeys");
+        let pni_keys = generate_identity_prekeys(
+            parsed.pni_identity_priv.as_deref().unwrap(),
+            8,
+        )
+        .expect("pni prekeys");
+
+        let req_json = build_link_device_request_json(&parsed, "Aizu Test", &aci_keys, Some(&pni_keys))
+            .expect("link json");
+        assert_eq!(req_json["verificationCode"], "123456");
+        assert!(req_json["accountAttributes"]["name"].as_str().is_some());
+        assert!(req_json["aciSignedPreKey"]["signature"].as_str().is_some());
+        assert!(req_json["aciPqLastResortPreKey"]["publicKey"].as_str().is_some());
+        assert!(req_json["pniPqLastResortPreKey"]["publicKey"].as_str().is_some());
+
+        // Persist into a fresh SQLCipher database and verify credentials + stores reload cleanly!
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = SecretHexKey::generate();
+        let db = SignalDb::open(dir.path(), &key).expect("open db");
+        let creds = AccountCredentials {
+            aci: parsed.aci.clone(),
+            device_id: 2,
+            pni: parsed.pni.clone(),
+            e164: parsed.e164.clone(),
+            password: generate_device_password(),
+            profile_key: parsed.profile_key.clone(),
+            aci_identity_pub: parsed.aci_identity_pub.clone(),
+            aci_identity_priv: parsed.aci_identity_priv.clone(),
+            aci_registration_id: aci_keys.registration_id,
+            pni_identity_pub: parsed.pni_identity_pub.clone(),
+            pni_identity_priv: parsed.pni_identity_priv.clone(),
+            pni_registration_id: Some(pni_keys.registration_id),
+            sender_certificate: None,
+        };
+        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys)).expect("persist");
+
+        let reloaded = db.account_credentials().expect("reload credentials");
+        assert_eq!(reloaded.aci, creds.aci);
+        assert_eq!(reloaded.device_id, 2);
+        assert_eq!(reloaded.pni, creds.pni);
+        assert_eq!(reloaded.aci_registration_id, aci_keys.registration_id);
+        assert!(db.find_conversation_id_by_service_id(&creds.aci).is_some(), "Note to Self created");
+
+        let db_arc = Arc::new(Mutex::new(db));
+        let aci_store = SignalDbStore::for_aci(Arc::clone(&db_arc), &reloaded).expect("aci store");
+        let pni_store = SignalDbStore::for_pni(Arc::clone(&db_arc), &reloaded)
+            .expect("pni present")
+            .expect("pni store");
+        futures_lite_poll(async {
+            assert!(aci_store.get_signed_pre_key(SignedPreKeyId::from(1u32)).await.is_ok());
+            assert!(aci_store.get_pre_key(PreKeyId::from(8u32)).await.is_ok());
+            assert!(aci_store.get_kyber_pre_key(KyberPreKeyId::from(1u32)).await.is_ok());
+            assert!(aci_store.get_kyber_pre_key(KyberPreKeyId::from(9u32)).await.is_ok());
+            assert!(pni_store.get_signed_pre_key(SignedPreKeyId::from(1u32)).await.is_ok());
+            assert!(pni_store.get_kyber_pre_key(KyberPreKeyId::from(1u32)).await.is_ok());
+        });
+    }
+
+    fn futures_lite_poll<F: std::future::Future<Output = ()>>(fut: F) {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(()) => {}
+            std::task::Poll::Pending => panic!("store futures must resolve synchronously"),
+        }
+    }
+}

@@ -221,9 +221,128 @@ pub fn safe_join_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(root.join(clean))
 }
 
+/// AES-256-CTR with a big-endian 128-bit counter starting at `initial_counter`
+/// (matching Node.js `crypto.createCipheriv('aes-256-ctr', key, iv)` used by Signal).
+fn aes256_ctr_xor(key: &[u8; 32], initial_counter: [u8; 16], data: &[u8]) -> Vec<u8> {
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    let cipher = Aes256::new(GenericArray::from_slice(key));
+    let mut counter = u128::from_be_bytes(initial_counter);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        let mut block = GenericArray::from(counter.to_be_bytes());
+        cipher.encrypt_block(&mut block);
+        for (b, k) in chunk.iter().zip(block.iter()) {
+            out.push(b ^ k);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+/// Encrypt a linked device's display name to the account's ACI identity public key,
+/// returning a serialized `signalservice::DeviceName` protobuf (matching Signal Desktop's
+/// `encryptDeviceName` in `ts/Crypto.node.ts`).
+pub fn encrypt_device_name(
+    device_name: &str,
+    identity_public: &libsignal_protocol::PublicKey,
+) -> Result<Vec<u8>, CryptoError> {
+    use prost::Message as _;
+    let plaintext = device_name.as_bytes();
+    let eph = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+    let master_secret = eph
+        .private_key
+        .calculate_agreement(identity_public)
+        .map_err(|_| CryptoError::DecryptFailed)?;
+
+    let mut h1 = HmacSha256::new_from_slice(&master_secret).expect("hmac");
+    h1.update(b"auth");
+    let key1 = h1.finalize().into_bytes();
+
+    let mut h_iv = HmacSha256::new_from_slice(&key1).expect("hmac");
+    h_iv.update(plaintext);
+    let synthetic_iv = h_iv.finalize().into_bytes()[..16].to_vec();
+
+    let mut h2 = HmacSha256::new_from_slice(&master_secret).expect("hmac");
+    h2.update(b"cipher");
+    let key2 = h2.finalize().into_bytes();
+
+    let mut h_ck = HmacSha256::new_from_slice(&key2).expect("hmac");
+    h_ck.update(&synthetic_iv);
+    let cipher_key: [u8; 32] = h_ck.finalize().into_bytes().into();
+
+    let ciphertext = aes256_ctr_xor(&cipher_key, [0u8; 16], plaintext);
+    let proto = crate::proto::signalservice::DeviceName {
+        ephemeral_public: Some(eph.public_key.serialize().into_vec()),
+        synthetic_iv: Some(synthetic_iv),
+        ciphertext: Some(ciphertext),
+    };
+    Ok(proto.encode_to_vec())
+}
+
+/// Decrypt a `signalservice::DeviceName` protobuf using the account's ACI identity private key.
+pub fn decrypt_device_name(
+    encoded: &[u8],
+    identity_private: &libsignal_protocol::PrivateKey,
+) -> Result<String, CryptoError> {
+    use prost::Message as _;
+    let proto = crate::proto::signalservice::DeviceName::decode(encoded)
+        .map_err(|_| CryptoError::DecryptFailed)?;
+    let eph_pub = libsignal_protocol::PublicKey::deserialize(
+        proto.ephemeral_public.as_deref().ok_or(CryptoError::DecryptFailed)?,
+    )
+    .map_err(|_| CryptoError::DecryptFailed)?;
+    let synthetic_iv = proto.synthetic_iv.as_deref().ok_or(CryptoError::DecryptFailed)?;
+    let ciphertext = proto.ciphertext.as_deref().ok_or(CryptoError::DecryptFailed)?;
+    if synthetic_iv.len() != 16 {
+        return Err(CryptoError::DecryptFailed);
+    }
+
+    let master_secret = identity_private
+        .calculate_agreement(&eph_pub)
+        .map_err(|_| CryptoError::DecryptFailed)?;
+
+    let mut h2 = HmacSha256::new_from_slice(&master_secret).expect("hmac");
+    h2.update(b"cipher");
+    let key2 = h2.finalize().into_bytes();
+
+    let mut h_ck = HmacSha256::new_from_slice(&key2).expect("hmac");
+    h_ck.update(synthetic_iv);
+    let cipher_key: [u8; 32] = h_ck.finalize().into_bytes().into();
+
+    let plaintext = aes256_ctr_xor(&cipher_key, [0u8; 16], ciphertext);
+
+    let mut h1 = HmacSha256::new_from_slice(&master_secret).expect("hmac");
+    h1.update(b"auth");
+    let key1 = h1.finalize().into_bytes();
+
+    let mut h_iv = HmacSha256::new_from_slice(&key1).expect("hmac");
+    h_iv.update(&plaintext);
+    let expected_iv = &h_iv.finalize().into_bytes()[..16];
+    let mut diff = 0u8;
+    for (a, b) in expected_iv.iter().zip(synthetic_iv.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CryptoError::BadMac);
+    }
+    String::from_utf8(plaintext).map_err(|_| CryptoError::DecryptFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_name_encrypt_decrypt_round_trip() {
+        let id_kp = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+        let enc = encrypt_device_name("Aizu Linux", &id_kp.public_key).expect("encrypt");
+        let dec = decrypt_device_name(&enc, &id_kp.private_key).expect("decrypt");
+        assert_eq!(dec, "Aizu Linux");
+
+        // Wrong identity key must fail synthetic-IV verification.
+        let other = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+        assert!(matches!(decrypt_device_name(&enc, &other.private_key), Err(CryptoError::BadMac)));
+    }
 
     #[test]
     fn padding_round_trip() {

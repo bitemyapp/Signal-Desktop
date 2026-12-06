@@ -1,11 +1,17 @@
-//! Pure-Rust ICE / STUN (RFC 5389 / 8489) + TURN UDP relay (RFC 5766)
+//! Pure-Rust ICE / STUN (RFC 5389 / 8489) + IPv4/IPv6 + TURN UDP/TCP/TLS relay (RFC 5766)
 //! compatible with Signal RingRTC V3/V4 ICE candidate exchange.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha1::Sha1;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -171,6 +177,23 @@ pub fn discover_local_ipv4() -> Option<Ipv4Addr> {
     sock.connect("1.1.1.1:80").ok()?;
     match sock.local_addr().ok()?.ip() {
         IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+/// Discover primary outbound globally-routable local IPv6 address without sending any packets.
+/// Filters out loopback (`::1`), unspecified (`::`), and link-local (`fe80::/10`).
+pub fn discover_local_ipv6() -> Option<Ipv6Addr> {
+    let sock = StdUdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect("[2606:4700:4700::1111]:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V6(v6)
+            if !v6.is_loopback()
+                && !v6.is_unspecified()
+                && (v6.segments()[0] & 0xFFC0) != 0xFE80 =>
+        {
+            Some(v6)
+        }
         _ => None,
     }
 }
@@ -553,12 +576,22 @@ fn decode_xor_addr(val: &[u8], tx_id: &[u8; 12]) -> Option<SocketAddr> {
 }
 
 fn decode_plain_addr(val: &[u8]) -> Option<SocketAddr> {
-    if val.len() < 8 || val[1] != 0x01 {
+    if val.len() < 4 {
         return None;
     }
     let port = u16::from_be_bytes([val[2], val[3]]);
-    let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
-    Some(SocketAddr::new(IpAddr::V4(ip), port))
+    match val[1] {
+        0x01 if val.len() >= 8 => {
+            let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        0x02 if val.len() >= 20 => {
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&val[4..20]);
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(oct)), port))
+        }
+        _ => None,
+    }
 }
 
 /// RFC 5389 §15.4 TURN long-term credential key = MD5(username ":" realm ":" password).
@@ -633,9 +666,493 @@ fn md5_digest(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// RFC 5766 §11.5 STUN / ChannelData stream framer over TCP or TLS.
+/// Handles arbitrarily fragmented or coalesced stream reads safely.
+#[derive(Default)]
+pub struct StunTcpFramer {
+    buf: Vec<u8>,
+}
+
+impl StunTcpFramer {
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+        // Hard cap against unbounded memory growth from malformed stream peers.
+        if self.buf.len() > 256 * 1024 {
+            self.buf.clear();
+        }
+    }
+
+    pub fn next_frame(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if self.buf.len() < 4 {
+                return None;
+            }
+            let first_two = self.buf[0] & 0xC0;
+            if first_two == 0x00 {
+                // STUN message: 20-byte header + msg_len (must be multiple of 4).
+                if self.buf.len() < 20 {
+                    return None;
+                }
+                if u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]])
+                    != STUN_MAGIC_COOKIE
+                {
+                    // Re-sync past corrupt byte.
+                    self.buf.remove(0);
+                    continue;
+                }
+                let msg_len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                let total = 20 + msg_len;
+                if self.buf.len() < total {
+                    return None;
+                }
+                let frame: Vec<u8> = self.buf.drain(..total).collect();
+                return Some(frame);
+            } else if first_two == 0x40 {
+                // TURN ChannelData over TCP (RFC 5766 §11.5): 4-byte header + payload padded to 4 bytes.
+                let data_len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                let total = 4 + ((data_len + 3) & !3);
+                if self.buf.len() < total {
+                    return None;
+                }
+                let frame: Vec<u8> = self.buf.drain(..total).collect();
+                return Some(frame);
+            } else {
+                // Unexpected framing byte; skip to re-sync.
+                self.buf.remove(0);
+            }
+        }
+    }
+}
+
+/// Parsed TURN-over-TCP or TURN-over-TLS (`turns:`) relay endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnTcpRelaySpec {
+    pub connect_host: String,
+    pub tls_server_name: String,
+    pub port: u16,
+    pub use_tls: bool,
+    pub username: String,
+    pub password: String,
+}
+
+/// Extract TURN-over-TLS (`turns:`) and TURN-over-TCP (`turn:...?transport=tcp`) endpoints
+/// from Signal's `/v2/calling/relays` response, preferring `turns:` (TLS) first.
+pub fn parse_tcp_turn_relays(relays: &[super::IceRelay]) -> Vec<TurnTcpRelaySpec> {
+    let mut tls_specs = Vec::new();
+    let mut tcp_specs = Vec::new();
+    let mut seen: HashSet<(String, u16, bool)> = HashSet::new();
+
+    for r in relays {
+        let sni_fallback = r.hostname.clone().unwrap_or_default();
+        for url in r.urls.iter().chain(r.urls_with_ips.iter()) {
+            let (use_tls, rest) = if let Some(s) = url.strip_prefix("turns:") {
+                (true, s)
+            } else if let Some(s) = url.strip_prefix("turn:") {
+                if !s.contains("transport=tcp") {
+                    continue;
+                }
+                (false, s)
+            } else {
+                continue;
+            };
+            let host_port = rest.split('?').next().unwrap_or(rest);
+            let (host, port) = split_host_port(host_port, if use_tls { 443 } else { 3478 });
+            if host.is_empty() {
+                continue;
+            }
+            if !seen.insert((host.clone(), port, use_tls)) {
+                continue;
+            }
+            let tls_name = if host.parse::<IpAddr>().is_ok() && !sni_fallback.is_empty() {
+                sni_fallback.clone()
+            } else {
+                host.clone()
+            };
+            let spec = TurnTcpRelaySpec {
+                connect_host: host,
+                tls_server_name: tls_name,
+                port,
+                use_tls,
+                username: r.username.clone(),
+                password: r.password.clone(),
+            };
+            if use_tls {
+                tls_specs.push(spec);
+            } else {
+                tcp_specs.push(spec);
+            }
+        }
+    }
+    tls_specs.extend(tcp_specs);
+    tls_specs
+}
+
+pub(crate) fn split_host_port(host_port: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((ip, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return (ip.to_owned(), port);
+        }
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.to_owned(), port);
+    }
+    (host_port.to_owned(), default_port)
+}
+
+pub enum TurnTcpOutbound {
+    CreatePermission(SocketAddr),
+    SendPacket { peer: SocketAddr, payload: Vec<u8> },
+}
+
+pub enum TurnTcpInbound {
+    Allocated(SocketAddr),
+    Data { peer: SocketAddr, payload: Vec<u8> },
+    Closed,
+}
+
+enum TcpOrTls {
+    Tcp(TcpStream),
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl TcpOrTls {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf).await,
+            Self::Tls(s) => s.read(buf).await,
+        }
+    }
+
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.write_all(buf).await,
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+}
+
+/// Asynchronous TURN-over-TCP / TURN-over-TLS (`turns:`) fallback relay client.
+pub struct TurnTcpClient {
+    pub tx: mpsc::UnboundedSender<TurnTcpOutbound>,
+    pub rx: mpsc::UnboundedReceiver<TurnTcpInbound>,
+    pub relayed_addr: Option<SocketAddr>,
+    pub permitted_ips: HashSet<IpAddr>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TurnTcpClient {
+    pub fn spawn(specs: Vec<TurnTcpRelaySpec>) -> Self {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<TurnTcpOutbound>();
+        let (in_tx, in_rx) = mpsc::unbounded_channel::<TurnTcpInbound>();
+
+        let task = tokio::spawn(async move {
+            let Some((mut stream, spec)) = connect_first_turn_tcp(&specs).await else {
+                let _ = in_tx.send(TurnTcpInbound::Closed);
+                return;
+            };
+
+            let alloc = build_turn_allocate_request(random_tx_id());
+            if stream.write_all(&alloc).await.is_err() {
+                let _ = in_tx.send(TurnTcpInbound::Closed);
+                return;
+            }
+
+            let mut framer = StunTcpFramer::default();
+            let mut read_buf = vec![0u8; 4096];
+            let mut realm: Option<String> = None;
+            let mut nonce: Option<String> = None;
+            let mut allocated = false;
+            let mut known_peers: Vec<SocketAddr> = Vec::new();
+            let mut permitted: HashSet<IpAddr> = HashSet::new();
+            let mut last_refresh = Instant::now();
+            let mut refresh_tick = tokio::time::interval(Duration::from_secs(30));
+
+            loop {
+                tokio::select! {
+                    rd = stream.read(&mut read_buf) => {
+                        let Ok(n) = rd else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        framer.push(&read_buf[..n]);
+                        while let Some(frame) = framer.next_frame() {
+                            if !is_stun_packet(&frame) {
+                                continue;
+                            }
+                            let Some(stun) = parse_stun_message(&frame) else { continue };
+                            match stun.msg_type {
+                                TURN_ALLOCATE_ERROR => {
+                                    if matches!(stun.error_code, Some(401 | 438))
+                                        && let (Some(r), Some(nc)) = (stun.realm, stun.nonce)
+                                    {
+                                        realm = Some(r.clone());
+                                        nonce = Some(nc.clone());
+                                        let req = build_turn_allocate_auth(
+                                            random_tx_id(), &spec.username, &r, &nc, &spec.password,
+                                        );
+                                        if stream.write_all(&req).await.is_err() {
+                                            let _ = in_tx.send(TurnTcpInbound::Closed);
+                                            return;
+                                        }
+                                    }
+                                }
+                                TURN_ALLOCATE_RESPONSE => {
+                                    if let Some(relayed) = stun.xor_relayed_address {
+                                        allocated = true;
+                                        last_refresh = Instant::now();
+                                        let _ = in_tx.send(TurnTcpInbound::Allocated(relayed));
+                                        if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
+                                            for &p in &known_peers {
+                                                if permitted.insert(p.ip()) {
+                                                    let perm = build_turn_create_permission(
+                                                        random_tx_id(), p, &spec.username, r, nc, &spec.password,
+                                                    );
+                                                    let _ = stream.write_all(&perm).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                TURN_REFRESH_ERROR | TURN_CREATE_PERMISSION_ERROR => {
+                                    if matches!(stun.error_code, Some(401 | 438))
+                                        && let Some(nc) = stun.nonce
+                                    {
+                                        if let Some(r) = stun.realm {
+                                            realm = Some(r);
+                                        }
+                                        nonce = Some(nc.clone());
+                                        if let Some(r) = realm.as_deref() {
+                                            let ref_pkt = build_turn_refresh(
+                                                random_tx_id(), &spec.username, r, &nc, &spec.password,
+                                            );
+                                            let _ = stream.write_all(&ref_pkt).await;
+                                            for &p in &known_peers {
+                                                let perm = build_turn_create_permission(
+                                                    random_tx_id(), p, &spec.username, r, &nc, &spec.password,
+                                                );
+                                                let _ = stream.write_all(&perm).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                TURN_DATA_INDICATION => {
+                                    if let (Some(peer), Some(payload)) = (stun.xor_peer_address, stun.data) {
+                                        let _ = in_tx.send(TurnTcpInbound::Data { peer, payload });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    cmd = out_rx.recv() => match cmd {
+                        Some(TurnTcpOutbound::CreatePermission(peer)) => {
+                            if !known_peers.contains(&peer) {
+                                known_peers.push(peer);
+                            }
+                            if allocated
+                                && permitted.insert(peer.ip())
+                                && let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref())
+                            {
+                                let perm = build_turn_create_permission(
+                                    random_tx_id(), peer, &spec.username, r, nc, &spec.password,
+                                );
+                                if stream.write_all(&perm).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(TurnTcpOutbound::SendPacket { peer, payload }) => {
+                            if allocated {
+                                if permitted.insert(peer.ip()) {
+                                    if !known_peers.contains(&peer) {
+                                        known_peers.push(peer);
+                                    }
+                                    if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
+                                        let perm = build_turn_create_permission(
+                                            random_tx_id(), peer, &spec.username, r, nc, &spec.password,
+                                        );
+                                        let _ = stream.write_all(&perm).await;
+                                    }
+                                }
+                                let ind = build_turn_send_indication(peer, &payload);
+                                if stream.write_all(&ind).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = refresh_tick.tick() => {
+                        if allocated
+                            && last_refresh.elapsed() >= Duration::from_secs(240)
+                            && let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref())
+                        {
+                            last_refresh = Instant::now();
+                            let ref_pkt = build_turn_refresh(
+                                random_tx_id(), &spec.username, r, nc, &spec.password,
+                            );
+                            if stream.write_all(&ref_pkt).await.is_err() {
+                                break;
+                            }
+                            for &p in &known_peers {
+                                let perm = build_turn_create_permission(
+                                    random_tx_id(), p, &spec.username, r, nc, &spec.password,
+                                );
+                                let _ = stream.write_all(&perm).await;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = in_tx.send(TurnTcpInbound::Closed);
+        });
+
+        Self {
+            tx: out_tx,
+            rx: in_rx,
+            relayed_addr: None,
+            permitted_ips: HashSet::new(),
+            task,
+        }
+    }
+
+    pub fn create_permission(&mut self, peer: SocketAddr) {
+        if self.permitted_ips.insert(peer.ip()) {
+            let _ = self.tx.send(TurnTcpOutbound::CreatePermission(peer));
+        }
+    }
+
+    pub fn send_packet(&self, peer: SocketAddr, payload: &[u8]) {
+        let _ = self.tx.send(TurnTcpOutbound::SendPacket {
+            peer,
+            payload: payload.to_vec(),
+        });
+    }
+}
+
+impl Drop for TurnTcpClient {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn connect_first_turn_tcp(specs: &[TurnTcpRelaySpec]) -> Option<(TcpOrTls, TurnTcpRelaySpec)> {
+    let mut root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let libsignal_net::certs::RootCertificates::FromStaticDers(ders) =
+        libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES
+    {
+        for der in ders {
+            let _ = root_store.add(rustls_pki_types::CertificateDer::from(der.as_ref()).into_owned());
+        }
+    }
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    );
+
+    for spec in specs {
+        let target = format!("{}:{}", spec.connect_host, spec.port);
+        let Ok(Ok(tcp)) = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&target)).await else {
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+        if spec.use_tls {
+            let Ok(server_name) = rustls_pki_types::ServerName::try_from(spec.tls_server_name.clone()) else {
+                continue;
+            };
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_cfg));
+            if let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp)).await
+            {
+                return Some((TcpOrTls::Tls(tls), spec.clone()));
+            }
+        } else {
+            return Some((TcpOrTls::Tcp(tcp), spec.clone()));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_xor_mapped_and_candidate_sdp_roundtrip() {
+        let tx = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
+        let v6_peer: SocketAddr = "[2001:db8:85a3::8a2e:370:7334]:54321".parse().unwrap();
+        let resp = build_ice_binding_response(tx, v6_peer, "localpwd_v6");
+        let parsed = parse_stun_message(&resp).expect("parse v6 resp");
+        assert_eq!(parsed.xor_mapped_address, Some(v6_peer));
+        assert!(verify_stun_integrity(&resp, b"localpwd_v6"));
+
+        let cand = ParsedCandidate {
+            foundation: "4".into(),
+            component: 1,
+            addr: v6_peer,
+            priority: compute_priority(&CandidateKind::Host, 65535),
+            kind: CandidateKind::Host,
+        };
+        let line = cand.to_sdp_line(None);
+        let reparsed = ParsedCandidate::parse_sdp_line(&line).expect("reparse v6 candidate");
+        assert_eq!(reparsed, cand);
+    }
+
+    #[test]
+    fn stun_tcp_framer_handles_split_and_coalesced_frames() {
+        let tx1 = [1u8; 12];
+        let p1 = build_stun_binding_request(tx1);
+        let p2 = build_turn_send_indication("203.0.113.5:5000".parse().unwrap(), b"hello-srtp-over-tls");
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&p1);
+        combined.extend_from_slice(&p2);
+
+        let mut framer = StunTcpFramer::default();
+        let mut out = Vec::new();
+        // Feed 7 bytes at a time to exercise split header + split body + coalesced boundary.
+        for chunk in combined.chunks(7) {
+            framer.push(chunk);
+            while let Some(frame) = framer.next_frame() {
+                out.push(frame);
+            }
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], p1);
+        assert_eq!(out[1], p2);
+    }
+
+    #[test]
+    fn parse_tcp_and_tls_turn_relay_urls() {
+        let relays = vec![super::super::IceRelay {
+            username: "u".into(),
+            password: "p".into(),
+            urls: vec![
+                "turn:turn1.voip.signal.org:3478?transport=udp".into(),
+                "turn:turn1.voip.signal.org:80?transport=tcp".into(),
+                "turns:turn1.voip.signal.org:443?transport=tcp".into(),
+            ],
+            urls_with_ips: vec!["turns:198.51.100.10:443?transport=tcp".into()],
+            hostname: Some("turn1.voip.signal.org".into()),
+        }];
+        let specs = parse_tcp_turn_relays(&relays);
+        assert_eq!(specs.len(), 3);
+        // TLS relays come before plain TCP.
+        assert!(specs[0].use_tls);
+        assert_eq!(specs[0].port, 443);
+        assert!(specs[1].use_tls);
+        assert_eq!(specs[1].tls_server_name, "turn1.voip.signal.org");
+        assert!(!specs[2].use_tls);
+        assert_eq!(specs[2].port, 80);
+    }
 
     #[test]
     fn stun_ice_roundtrip_and_candidate_sdp() {
