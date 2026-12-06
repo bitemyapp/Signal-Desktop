@@ -1,22 +1,24 @@
-//! Pure-Rust Signal 1:1 Voice Call engine (RingRTC V4 wire-compatible).
+//! Pure-Rust Signal 1:1 Voice & Video Call engine (RingRTC V4 wire-compatible).
 //!
 //! Orchestrates:
 //! - Signaling (`CallMessage::{Offer, Answer, IceUpdate, Hangup, Busy}` over `SignalNet`)
-//! - Ephemeral X25519 + HKDF-SHA256 -> RFC 7714 `AEAD_AES_256_GCM` SRTP (`srtp.rs`)
+//! - Ephemeral X25519 + HKDF-SHA256 -> RFC 7714 `AEAD_AES_256_GCM` SRTP/SRTCP (`srtp.rs`)
 //! - UDP ICE + STUN + TURN relay via `GET /v2/calling/relays` (`ice.rs`)
-//! - In-band RTP Data Channel (PT=101, SSRC=0xD: `Accepted`, `Hangup`, `SenderStatus`)
+//! - In-band RTP Data Channel (PT=101, SSRC=0xD: `Accepted`, `Hangup`, `SenderStatus`, `ReceiverStatus`)
 //! - Native PipeWire full-duplex audio + `libopus` VOIP 48 kHz mono 60 ms (`audio.rs`)
+//! - Native V4L2 camera capture + `libvpx` VP8 real-time encode/decode + RFC 7741 RTP + PLI/FIR (`video.rs`)
 
 pub mod audio;
 pub mod ice;
 pub mod srtp;
+pub mod video;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aizu_protocol::{CallPhase, CoreError, CoreEvent, NotificationEvent, WireCallState};
+use aizu_protocol::{CallPhase, CoreError, CoreEvent, NotificationEvent, WireCallState, WireVideoFrame};
 use prost::Message as _;
 use rand::RngCore;
 use serde::Deserialize;
@@ -32,7 +34,16 @@ use crate::call::ice::{
     build_turn_send_indication, compute_priority, discover_local_ipv4, is_stun_packet,
     parse_stun_message, random_ice_pwd, random_ice_ufrag, random_tx_id,
 };
-use crate::call::srtp::{CallKeyPair, SrtpSession, build_rtp_packet, rtp_header_len};
+use crate::call::srtp::{
+    CallKeyPair, SrtpSession, build_rtcp_fir, build_rtcp_pli, build_rtp_packet, is_rtcp_packet,
+    rtcp_contains_keyframe_request, rtp_header_len,
+};
+use crate::call::video::{
+    CALLEE_VIDEO_SSRC, CALLER_VIDEO_SSRC, CameraCapture, DEFAULT_VIDEO_BITRATE_KBPS,
+    DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_WIDTH, MAX_VP8_RTP_PAYLOAD, RED_PT,
+    VIDEO_CLOCK_HZ, VP8_PT, Vp8Decoder, Vp8Depacketizer, Vp8Encoder, packetize_vp8,
+    unwrap_red_primary,
+};
 use crate::db::{AccountCredentials, core_err, now_ms};
 use crate::net::{EventCallback, SignalNet};
 use crate::proto::ringrtc_v4::{
@@ -67,8 +78,11 @@ enum CallCmd {
         v4: ConnectionParametersV4,
     },
     RemoteIce(Vec<ParsedCandidate>),
-    LocalAccept,
+    LocalAccept {
+        with_video: bool,
+    },
     SetMuted(bool),
+    SetVideoEnabled(bool),
     LocalHangup {
         hangup_type: i32,
         send_signaling: bool,
@@ -121,11 +135,16 @@ impl CallManager {
         }
     }
 
-    /// Initiate an outgoing 1:1 Signal voice call to `conversation_id`.
+    fn emit_video_frame(&self, frame: WireVideoFrame) {
+        (self.on_event)(CoreEvent::CallVideoFrame(frame));
+    }
+
+    /// Initiate an outgoing 1:1 Signal voice or video call to `conversation_id`.
     pub async fn start_outgoing_call(
         self: &Arc<Self>,
         net: &Arc<SignalNet>,
         conversation_id: &str,
+        with_video: bool,
     ) -> Result<WireCallState, CoreError> {
         if self.active.lock().ok().is_some_and(|g| g.is_some()) {
             return Err(core_err("Already in an active call".into()));
@@ -152,7 +171,7 @@ impl CallManager {
         let call_msg = CallMessage {
             offer: Some(signalservice::call_message::Offer {
                 id: Some(call_id),
-                r#type: Some(0), // OFFER_AUDIO_CALL
+                r#type: Some(if with_video { 1 } else { 0 }), // 0 = AUDIO_CALL, 1 = VIDEO_CALL
                 opaque: Some(offer_opaque),
             }),
             ..Default::default()
@@ -167,12 +186,16 @@ impl CallManager {
             peer_id: peer_sid.clone(),
             phase: CallPhase::OutgoingRinging,
             is_outgoing: true,
+            is_video_call: with_video,
             muted: false,
             remote_muted: false,
+            local_video_enabled: with_video,
+            remote_video_enabled: false,
+            camera_available: true,
             connected_at_ms: None,
             local_level: 0,
             remote_level: 0,
-            status_detail: Some("Ringing…".into()),
+            status_detail: Some(if with_video { "Calling (video)…" } else { "Ringing…" }.into()),
         };
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -186,9 +209,12 @@ impl CallManager {
         self.set_snapshot(Some(init_state.clone()));
 
         // Send encrypted CallMessage::Offer to peer.
-        net.send_call_message(&creds, &peer_sid, call_msg, true).await?;
+        if let Err(e) = net.send_call_message(&creds, &peer_sid, call_msg, true).await {
+            self.clear_if_matches(call_id);
+            return Err(e);
+        }
 
-        // Spawn the UDP/ICE/TURN/SRTP/PipeWire session loop.
+        // Spawn the UDP/ICE/TURN/SRTP/PipeWire/VP8 session loop.
         let mgr = Arc::clone(self);
         let net_c = Arc::clone(net);
         let cid = conversation_id.to_owned();
@@ -202,6 +228,7 @@ impl CallManager {
                 peer_sid,
                 peer_name,
                 is_caller: true,
+                is_video_call: with_video,
                 keypair,
                 local_ufrag,
                 local_pwd,
@@ -284,6 +311,7 @@ impl CallManager {
                 return;
             }
 
+            let is_video_call = offer.r#type == Some(1); // OFFER_VIDEO_CALL
             let relays = net.fetch_ice_relays().await;
 
             let init_state = WireCallState {
@@ -293,12 +321,18 @@ impl CallManager {
                 peer_id: source_sid.to_owned(),
                 phase: CallPhase::IncomingRinging,
                 is_outgoing: false,
+                is_video_call,
                 muted: false,
                 remote_muted: false,
+                local_video_enabled: false,
+                remote_video_enabled: is_video_call,
+                camera_available: true,
                 connected_at_ms: None,
                 local_level: 0,
                 remote_level: 0,
-                status_detail: Some("Incoming audio call…".into()),
+                status_detail: Some(
+                    if is_video_call { "Incoming video call…" } else { "Incoming audio call…" }.into(),
+                ),
             };
 
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -311,7 +345,10 @@ impl CallManager {
             self.set_snapshot(Some(init_state));
 
             (self.on_event)(CoreEvent::Notification(NotificationEvent {
-                title: format!("Incoming Signal Call — {peer_name}"),
+                title: format!(
+                    "Incoming Signal {} — {peer_name}",
+                    if is_video_call { "Video Call" } else { "Call" }
+                ),
                 body: Some("Click to answer in Aizu".into()),
                 tag: Some(format!("call-{call_id}")),
                 silent: false,
@@ -331,6 +368,7 @@ impl CallManager {
                     peer_sid,
                     peer_name,
                     is_caller: false,
+                    is_video_call,
                     keypair,
                     local_ufrag,
                     local_pwd,
@@ -392,8 +430,8 @@ impl CallManager {
         }
     }
 
-    pub fn accept_call(&self, call_id: u64) -> Result<(), CoreError> {
-        if self.send_cmd(call_id, CallCmd::LocalAccept) {
+    pub fn accept_call(&self, call_id: u64, with_video: bool) -> Result<(), CoreError> {
+        if self.send_cmd(call_id, CallCmd::LocalAccept { with_video }) {
             Ok(())
         } else {
             Err(core_err("No matching incoming call".into()))
@@ -431,6 +469,18 @@ impl CallManager {
             .and_then(|g| g.as_ref().map(|a| a.call_id));
         if let Some(cid) = active_id {
             self.send_cmd(cid, CallCmd::SetMuted(muted));
+        }
+        Ok(())
+    }
+
+    pub fn set_video_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        let active_id = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.call_id));
+        if let Some(cid) = active_id {
+            self.send_cmd(cid, CallCmd::SetVideoEnabled(enabled));
         }
         Ok(())
     }
@@ -482,6 +532,7 @@ struct CallSessionArgs {
     peer_sid: String,
     peer_name: String,
     is_caller: bool,
+    is_video_call: bool,
     keypair: CallKeyPair,
     local_ufrag: String,
     local_pwd: String,
@@ -490,6 +541,98 @@ struct CallSessionArgs {
     initial_remote_device: Option<u32>,
     relays: Vec<IceRelay>,
     cmd_rx: mpsc::UnboundedReceiver<CallCmd>,
+}
+
+struct VideoSessionState {
+    is_video_call: bool,
+    local_video_enabled: bool,
+    remote_video_enabled: bool,
+    camera_available: bool,
+    camera: Option<CameraCapture>,
+    vp8_enc: Option<Vp8Encoder>,
+    vp8_dec: Option<Vp8Decoder>,
+    depack: Vp8Depacketizer,
+    our_video_ssrc: u32,
+    peer_video_ssrc: u32,
+    video_seq: u16,
+    video_ts: u32,
+    video_pic_id: u16,
+    video_pts: i64,
+    force_keyframe: bool,
+    needs_remote_pli: bool,
+    last_pli_sent: Instant,
+    fir_seq: u8,
+}
+
+impl VideoSessionState {
+    fn new(is_caller: bool, is_video_call: bool) -> Self {
+        let mut st = Self {
+            is_video_call,
+            local_video_enabled: false,
+            remote_video_enabled: !is_caller && is_video_call,
+            camera_available: true,
+            camera: None,
+            vp8_enc: None,
+            vp8_dec: Vp8Decoder::new().ok(),
+            depack: Vp8Depacketizer::new(),
+            our_video_ssrc: if is_caller { CALLER_VIDEO_SSRC } else { CALLEE_VIDEO_SSRC },
+            peer_video_ssrc: if is_caller { CALLEE_VIDEO_SSRC } else { CALLER_VIDEO_SSRC },
+            video_seq: 1,
+            video_ts: 0,
+            video_pic_id: 1,
+            video_pts: 0,
+            force_keyframe: true,
+            needs_remote_pli: false,
+            last_pli_sent: Instant::now() - Duration::from_secs(5),
+            fir_seq: 1,
+        };
+        if is_caller && is_video_call {
+            st.enable_local_camera();
+        }
+        st
+    }
+
+    fn enable_local_camera(&mut self) {
+        self.is_video_call = true;
+        if self.camera.is_none() {
+            match CameraCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS) {
+                Some(cam) => {
+                    self.camera_available = true;
+                    if self.vp8_enc.is_none() {
+                        self.vp8_enc = Vp8Encoder::new(
+                            cam.width,
+                            cam.height,
+                            DEFAULT_VIDEO_FPS,
+                            DEFAULT_VIDEO_BITRATE_KBPS,
+                        )
+                        .ok();
+                    }
+                    self.camera = Some(cam);
+                    self.local_video_enabled = true;
+                    self.force_keyframe = true;
+                }
+                None => {
+                    log::info!("no V4L2 camera device available; video call will be receive-only");
+                    self.camera_available = false;
+                    self.local_video_enabled = false;
+                }
+            }
+        } else {
+            self.local_video_enabled = true;
+            self.force_keyframe = true;
+        }
+    }
+
+    fn disable_local_camera(&mut self) {
+        self.local_video_enabled = false;
+        if let Some(mut cam) = self.camera.take() {
+            cam.stop();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.disable_local_camera();
+    }
 }
 
 struct TurnState {
@@ -594,6 +737,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
     let mut audio_io: Option<PipeWireCallAudio> = None;
     let mut opus_enc = OpusVoiceEncoder::new().ok();
     let mut opus_dec = OpusVoiceDecoder::new().ok();
+    let mut video = VideoSessionState::new(args.is_caller, args.is_video_call);
 
     let our_audio_ssrc = if args.is_caller { CALLER_AUDIO_SSRC } else { CALLEE_AUDIO_SSRC };
     let mut audio_seq: u16 = 1;
@@ -610,6 +754,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
     let emit_state = |phase: CallPhase,
                       muted: bool,
                       remote_muted: bool,
+                      video: &VideoSessionState,
                       connected_at_ms: Option<u64>,
                       local_level: u8,
                       remote_level: u8,
@@ -621,14 +766,32 @@ async fn run_call_session(mut args: CallSessionArgs) {
             peer_id: args.peer_sid.clone(),
             phase,
             is_outgoing: args.is_caller,
+            is_video_call: video.is_video_call,
             muted,
             remote_muted,
+            local_video_enabled: video.local_video_enabled,
+            remote_video_enabled: video.remote_video_enabled,
+            camera_available: video.camera_available,
             connected_at_ms,
             local_level,
             remote_level,
             status_detail: detail,
         }));
     };
+
+    // Emit initial state if camera probe changed `camera_available` or `local_video_enabled`.
+    if args.is_caller && args.is_video_call {
+        emit_state(
+            phase,
+            muted,
+            remote_muted,
+            &video,
+            connected_at_ms,
+            0,
+            0,
+            Some(if video.camera_available { "Calling (video)…" } else { "Calling (no camera)…" }.into()),
+        );
+    }
 
     loop {
         tokio::select! {
@@ -673,7 +836,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                         let io = PipeWireCallAudio::start(&args.peer_name);
                                         io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                                         audio_io = Some(io);
-                                        emit_state(phase, muted, remote_muted, connected_at_ms, 0, 0, Some("Connected".into()));
+                                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, Some("Connected".into()));
                                     }
                                 }
                             }
@@ -779,6 +942,8 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                         &mut srtp,
                                         &mut opus_dec,
                                         &mut audio_io,
+                                        &mut video,
+                                        &args.mgr,
                                         args.call_id,
                                         &args.peer_name,
                                         &mut phase,
@@ -789,6 +954,11 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                         &mut last_remote_rtp_data_ts,
                                         &emit_state,
                                     );
+                                    if video.needs_remote_pli && video.last_pli_sent.elapsed() >= Duration::from_millis(1200) {
+                                        video.needs_remote_pli = false;
+                                        video.last_pli_sent = Instant::now();
+                                        send_rtcp_keyframe_request(&sock, selected_peer, turn_state.as_ref(), srtp.as_mut(), &mut video).await;
+                                    }
                                     if phase == CallPhase::Ended {
                                         break;
                                     }
@@ -808,6 +978,8 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         &mut srtp,
                         &mut opus_dec,
                         &mut audio_io,
+                        &mut video,
+                        &args.mgr,
                         args.call_id,
                         &args.peer_name,
                         &mut phase,
@@ -818,6 +990,11 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         &mut last_remote_rtp_data_ts,
                         &emit_state,
                     );
+                    if video.needs_remote_pli && video.last_pli_sent.elapsed() >= Duration::from_millis(1200) {
+                        video.needs_remote_pli = false;
+                        video.last_pli_sent = Instant::now();
+                        send_rtcp_keyframe_request(&sock, selected_peer, turn_state.as_ref(), srtp.as_mut(), &mut video).await;
+                    }
                     if phase == CallPhase::Ended {
                         break;
                     }
@@ -859,7 +1036,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 args.call_id, remote_device_id, &cand, local_host_addr,
                             ).await;
                         }
-                        emit_state(phase, muted, remote_muted, connected_at_ms, 0, 0, Some("Ringing…".into()));
+                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, Some("Ringing…".into()));
                     }
                     Some(CallCmd::RemoteIce(cands)) => {
                         for c in cands {
@@ -878,9 +1055,14 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             }
                         }
                     }
-                    Some(CallCmd::LocalAccept) => {
+                    Some(CallCmd::LocalAccept { with_video }) => {
                         local_accepted = true;
                         phase = if ice_connected { CallPhase::Connected } else { CallPhase::Connecting };
+                        if with_video {
+                            video.enable_local_camera();
+                        } else {
+                            video.disable_local_camera();
+                        }
                         if audio_io.is_none() {
                             connected_at_ms.get_or_insert_with(now_ms);
                             let io = PipeWireCallAudio::start(&args.peer_name);
@@ -898,7 +1080,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 accepted: Some(RtpAccepted { id: Some(args.call_id) }),
                                 sender_status: Some(RtpSenderStatus {
                                     id: Some(args.call_id),
-                                    video_enabled: Some(false),
+                                    video_enabled: Some(video.local_video_enabled),
                                     sharing_screen: Some(false),
                                     audio_enabled: Some(!muted),
                                 }),
@@ -910,6 +1092,9 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             },
                         )
                         .await;
+                        if video.remote_video_enabled {
+                            send_rtcp_keyframe_request(&sock, selected_peer, turn_state.as_ref(), srtp.as_mut(), &mut video).await;
+                        }
                         // Notify our other linked devices that we accepted so phone stops ringing.
                         let accepted_sync = CallMessage {
                             hangup: Some(signalservice::call_message::Hangup {
@@ -917,13 +1102,14 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 r#type: Some(1), // HANGUP_ACCEPTED
                                 device_id: Some(args.creds.device_id),
                             }),
-                                            ..Default::default()
+                            ..Default::default()
                         };
                         let _ = args.net.send_call_message(&args.creds, &args.creds.aci, accepted_sync, true).await;
                         emit_state(
                             phase,
                             muted,
                             remote_muted,
+                            &video,
                             connected_at_ms,
                             0,
                             0,
@@ -944,7 +1130,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             RtpDataMessage {
                                 sender_status: Some(RtpSenderStatus {
                                     id: Some(args.call_id),
-                                    video_enabled: Some(false),
+                                    video_enabled: Some(video.local_video_enabled),
                                     sharing_screen: Some(false),
                                     audio_enabled: Some(!muted),
                                 }),
@@ -952,7 +1138,37 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             },
                         )
                         .await;
-                        emit_state(phase, muted, remote_muted, connected_at_ms, 0, 0, None);
+                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
+                    }
+                    Some(CallCmd::SetVideoEnabled(enabled)) => {
+                        if enabled {
+                            video.enable_local_camera();
+                        } else {
+                            video.disable_local_camera();
+                        }
+                        send_rtp_data(
+                            &sock,
+                            selected_peer,
+                            turn_state.as_ref(),
+                            srtp.as_mut(),
+                            &mut rtp_data_seq,
+                            RtpDataMessage {
+                                sender_status: Some(RtpSenderStatus {
+                                    id: Some(args.call_id),
+                                    video_enabled: Some(video.local_video_enabled),
+                                    sharing_screen: Some(false),
+                                    audio_enabled: Some(!muted),
+                                }),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                        let detail = if enabled && !video.camera_available {
+                            Some("No camera detected".into())
+                        } else {
+                            None
+                        };
+                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, detail);
                     }
                     Some(CallCmd::LocalHangup { hangup_type, send_signaling }) => {
                         // Send in-band RTP Data Hangup first for instant peer teardown.
@@ -1034,7 +1250,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                 }
             }
 
-            // 4. 20ms media loop: pop 60ms PipeWire mic frames -> Opus -> SRTP -> UDP/TURN
+            // 4. 20ms media loop: PipeWire mic -> Opus SRTP AND V4L2 camera -> VP8 SRTP
             _ = media_tick.tick() => {
                 if phase == CallPhase::Connected
                     && !muted
@@ -1055,6 +1271,49 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             audio_ts = audio_ts.wrapping_add(OPUS_FRAME_SAMPLES as u32);
                             if let Ok(protected) = s.send.protect_rtp(&rtp) {
                                 send_udp_or_turn(&sock, peer, via_turn, turn_state.as_ref(), &protected).await;
+                            }
+                        }
+                    }
+                }
+
+                // Local camera frame: always show self-view preview, and send VP8 SRTP when connected.
+                if video.local_video_enabled
+                    && let Some(captured) = video.camera.as_ref().and_then(CameraCapture::take_latest)
+                {
+                    args.mgr.emit_video_frame(WireVideoFrame {
+                        call_id: args.call_id,
+                        is_local: true,
+                        width: captured.preview_rgba.width,
+                        height: captured.preview_rgba.height,
+                        rgba: captured.preview_rgba.rgba,
+                    });
+
+                    if phase == CallPhase::Connected
+                        && let (Some(enc), Some(s), Some((peer, via_turn))) =
+                            (video.vp8_enc.as_mut(), srtp.as_mut(), selected_peer)
+                    {
+                        let force_kf = std::mem::take(&mut video.force_keyframe);
+                        if let Ok(Some((vp8_bytes, _is_kf))) = enc.encode(&captured.i420, video.video_pts, force_kf) {
+                            video.video_pts += 1;
+                            let pic_id = video.video_pic_id;
+                            video.video_pic_id = (video.video_pic_id + 1) & 0x7FFF;
+                            let packets = packetize_vp8(&vp8_bytes, pic_id, MAX_VP8_RTP_PAYLOAD);
+                            let ts = video.video_ts;
+                            video.video_ts = video.video_ts.wrapping_add(VIDEO_CLOCK_HZ / DEFAULT_VIDEO_FPS);
+
+                            for (payload, marker) in packets {
+                                let rtp = build_rtp_packet(
+                                    VP8_PT,
+                                    marker,
+                                    video.video_seq,
+                                    ts,
+                                    video.our_video_ssrc,
+                                    &payload,
+                                );
+                                video.video_seq = video.video_seq.wrapping_add(1);
+                                if let Ok(protected) = s.send.protect_rtp(&rtp) {
+                                    send_udp_or_turn(&sock, peer, via_turn, turn_state.as_ref(), &protected).await;
+                                }
                             }
                         }
                     }
@@ -1087,7 +1346,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             .then_some(RtpAccepted { id: Some(args.call_id) }),
                         sender_status: Some(RtpSenderStatus {
                             id: Some(args.call_id),
-                            video_enabled: Some(false),
+                            video_enabled: Some(video.local_video_enabled),
                             sharing_screen: Some(false),
                             audio_enabled: Some(!muted),
                         }),
@@ -1119,11 +1378,12 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         io.buffers.remote_level.load(std::sync::atomic::Ordering::Relaxed),
                     )
                 });
-                emit_state(phase, muted, remote_muted, connected_at_ms, ll, rl, None);
+                emit_state(phase, muted, remote_muted, &video, connected_at_ms, ll, rl, None);
             }
         }
     }
 
+    video.stop();
     if let Some(mut io) = audio_io {
         io.stop();
     }
@@ -1136,6 +1396,8 @@ fn handle_srtp_packet(
     srtp: &mut Option<SrtpSession>,
     opus_dec: &mut Option<OpusVoiceDecoder>,
     audio_io: &mut Option<PipeWireCallAudio>,
+    video: &mut VideoSessionState,
+    mgr: &Arc<CallManager>,
     call_id: u64,
     peer_name: &str,
     phase: &mut CallPhase,
@@ -1144,25 +1406,34 @@ fn handle_srtp_packet(
     connected_at_ms: &mut Option<u64>,
     muted: bool,
     last_remote_rtp_data_ts: &mut u32,
-    emit_state: &impl Fn(CallPhase, bool, bool, Option<u64>, u8, u8, Option<String>),
+    emit_state: &impl Fn(CallPhase, bool, bool, &VideoSessionState, Option<u64>, u8, u8, Option<String>),
 ) {
+    let Some(s) = srtp.as_mut() else { return };
+
+    // Handle SRTCP feedback packets (PLI / FIR keyframe requests from remote peer).
+    if is_rtcp_packet(pkt) {
+        if let Ok(plain_rtcp) = s.recv.unprotect_rtcp(pkt)
+            && rtcp_contains_keyframe_request(&plain_rtcp, video.our_video_ssrc)
+        {
+            video.force_keyframe = true;
+        }
+        return;
+    }
+
     if pkt.len() < 12 {
         return;
     }
     let pt = pkt[1] & 0x7F;
-    // Skip RTCP (PT 200..=204 -> masked 72..=76)
-    if (72..=76).contains(&pt) {
-        return;
-    }
-    let Some(s) = srtp.as_mut() else { return };
+    let marker = (pkt[1] & 0x80) != 0;
     let Ok(plain_rtp) = s.recv.unprotect_rtp(pkt) else {
         return;
     };
     let Ok(hdr_len) = rtp_header_len(&plain_rtp) else {
         return;
     };
-    let ssrc = u32::from_be_bytes([plain_rtp[8], plain_rtp[9], plain_rtp[10], plain_rtp[11]]);
+    let seq = u16::from_be_bytes([plain_rtp[2], plain_rtp[3]]);
     let ts = u32::from_be_bytes([plain_rtp[4], plain_rtp[5], plain_rtp[6], plain_rtp[7]]);
+    let ssrc = u32::from_be_bytes([plain_rtp[8], plain_rtp[9], plain_rtp[10], plain_rtp[11]]);
     let payload = &plain_rtp[hdr_len..];
 
     if pt == RTP_DATA_PT && ssrc == RTP_DATA_SSRC {
@@ -1180,19 +1451,46 @@ fn handle_srtp_packet(
             *remote_accepted = true;
             *phase = CallPhase::Connected;
             connected_at_ms.get_or_insert_with(now_ms);
+            video.force_keyframe = true;
             if audio_io.is_none() {
                 let io = PipeWireCallAudio::start(peer_name);
                 io.buffers.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
                 *audio_io = Some(io);
             }
-            emit_state(*phase, muted, *remote_muted, *connected_at_ms, 0, 0, Some("Connected".into()));
+            emit_state(*phase, muted, *remote_muted, video, *connected_at_ms, 0, 0, Some("Connected".into()));
         }
         if let Some(st) = msg.sender_status
             && st.id == Some(call_id)
-            && let Some(ae) = st.audio_enabled
         {
-            *remote_muted = !ae;
-            emit_state(*phase, muted, *remote_muted, *connected_at_ms, 0, 0, None);
+            let mut changed = false;
+            if let Some(ae) = st.audio_enabled {
+                let next = !ae;
+                if *remote_muted != next {
+                    *remote_muted = next;
+                    changed = true;
+                }
+            }
+            if let Some(ve) = st.video_enabled {
+                if video.remote_video_enabled != ve {
+                    video.remote_video_enabled = ve;
+                    if ve {
+                        video.is_video_call = true;
+                        video.needs_remote_pli = true;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                emit_state(*phase, muted, *remote_muted, video, *connected_at_ms, 0, 0, None);
+            }
+        }
+        if let Some(rs) = msg.receiver_status
+            && rs.id == Some(call_id)
+            && let Some(bps) = rs.max_bitrate_bps
+            && let Some(enc) = video.vp8_enc.as_mut()
+        {
+            let kbps = ((bps / 1000) as u32).clamp(150, 1500);
+            enc.set_bitrate_kbps(kbps);
         }
         if let Some(h) = msg.hangup
             && h.id == Some(call_id)
@@ -1206,6 +1504,65 @@ fn handle_srtp_packet(
         {
             io.buffers.push_playback(&pcm);
         }
+    } else if pt == VP8_PT || pt == RED_PT {
+        let vp8_payload = if pt == RED_PT {
+            match unwrap_red_primary(payload) {
+                Some((VP8_PT, data)) => data,
+                _ => return,
+            }
+        } else {
+            payload
+        };
+
+        let out = video.depack.push(seq, ts, marker, vp8_payload);
+        if out.request_keyframe {
+            video.needs_remote_pli = true;
+        }
+        if let Some(vp8_frame) = out.frame
+            && let Some(dec) = video.vp8_dec.as_mut()
+        {
+            match dec.decode_rgba(&vp8_frame) {
+                Ok(Some(frame)) => {
+                    if !video.remote_video_enabled {
+                        video.remote_video_enabled = true;
+                        video.is_video_call = true;
+                        emit_state(*phase, muted, *remote_muted, video, *connected_at_ms, 0, 0, None);
+                    }
+                    mgr.emit_video_frame(WireVideoFrame {
+                        call_id,
+                        is_local: false,
+                        width: frame.width,
+                        height: frame.height,
+                        rgba: frame.rgba,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    video.needs_remote_pli = true;
+                }
+            }
+        }
+    }
+}
+
+async fn send_rtcp_keyframe_request(
+    sock: &UdpSocket,
+    selected_peer: Option<(SocketAddr, bool)>,
+    turn_state: Option<&TurnState>,
+    srtp: Option<&mut SrtpSession>,
+    video: &mut VideoSessionState,
+) {
+    let (Some((peer, via_turn)), Some(s)) = (selected_peer, srtp) else {
+        return;
+    };
+    let pli = build_rtcp_pli(video.our_video_ssrc, video.peer_video_ssrc);
+    if let Ok(enc) = s.send.protect_rtcp(&pli) {
+        send_udp_or_turn(sock, peer, via_turn, turn_state, &enc).await;
+    }
+    let fir = build_rtcp_fir(video.our_video_ssrc, video.peer_video_ssrc, video.fir_seq);
+    video.fir_seq = video.fir_seq.wrapping_add(1);
+    if let Ok(enc) = s.send.protect_rtcp(&fir) {
+        send_udp_or_turn(sock, peer, via_turn, turn_state, &enc).await;
     }
 }
 

@@ -152,11 +152,19 @@ fn view_header(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
             .width(Fill),
             if convo.kind == ConversationKind::Private && !convo.is_note_to_self {
                 Element::<Msg>::from(
-                    icon_button(Icon::Phone)
-                        .toolbar()
-                        .selected(state.active_call.as_ref().is_some_and(|c| c.conversation_id == convo.id))
-                        .tooltip("Start Signal audio call")
-                        .on_press(Msg::StartAudioCall(convo.id.clone())),
+                    row![
+                        icon_button(Icon::Phone)
+                            .toolbar()
+                            .selected(state.active_call.as_ref().is_some_and(|c| c.conversation_id == convo.id && !c.is_video_call))
+                            .tooltip("Start Signal audio call")
+                            .on_press(Msg::StartAudioCall(convo.id.clone())),
+                        icon_button(Icon::Video)
+                            .toolbar()
+                            .selected(state.active_call.as_ref().is_some_and(|c| c.conversation_id == convo.id && c.is_video_call))
+                            .tooltip("Start Signal video call")
+                            .on_press(Msg::StartVideoCall(convo.id.clone())),
+                    ]
+                    .spacing(4.0),
                 )
             } else {
                 space(0.0)

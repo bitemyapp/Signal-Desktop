@@ -30,4 +30,26 @@ fn main() {
         .atleast_version("1.3")
         .probe("opus")
         .expect("libopus (opus.pc) is required for Signal voice calls");
+
+    // Probe system libvpx headers first, compile our static VP8 shim, and THEN emit
+    // `-lvpx` link metadata so GNU ld (`--as-needed`) resolves shim symbols against libvpx.
+    let vpx = pkg_config::Config::new()
+        .atleast_version("1.10")
+        .cargo_metadata(false)
+        .probe("vpx")
+        .expect("libvpx (vpx.pc) is required for Signal video calls");
+
+    let vpx_shim = manifest_dir.join("csrc/vpx_shim.c");
+    println!("cargo:rerun-if-changed={}", vpx_shim.display());
+    let mut build = cc::Build::new();
+    build.file(&vpx_shim).opt_level(2);
+    for inc in &vpx.include_paths {
+        build.include(inc);
+    }
+    build.compile("aizu_vpx_shim");
+
+    pkg_config::Config::new()
+        .atleast_version("1.10")
+        .probe("vpx")
+        .expect("libvpx (vpx.pc) is required for Signal video calls");
 }

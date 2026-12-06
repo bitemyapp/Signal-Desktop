@@ -22,8 +22,8 @@ There is **zero Node.js, zero V8, zero Electron, and zero JavaScript** at build 
 │      ├─ rusqlite (bundled-sqlcipher) + native FTS5 `signal_tokenizer`   │
 │      │  reading & writing Signal-Desktop's `sql/db.sqlite` directly     │
 │      ├─ Attachment V2 AES-256-CBC + HMAC-SHA256 local & CDN2/CDN3 I/O   │
-│      ├─ Pure-Rust 1:1 RingRTC V4 voice calls (X25519/HKDF-SHA256,       │
-│      │  RFC 7714 AEAD_AES_256_GCM SRTP, ICE/STUN/TURN, Opus + PipeWire) │
+│      ├─ Pure-Rust 1:1 RingRTC V4 voice & video calls (X25519/HKDF,      │
+│      │  RFC 7714 SRTP/SRTCP PLI/FIR, ICE/TURN, Opus+PipeWire, VP8+V4L2) │
 │      └─ Compact 2-thread Tokio runtime for live WebSocket & send fanout │
 └─────────────────────────────────────────────────────────────────────────┘
 ```

@@ -467,11 +467,18 @@ impl NativeCore {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
         self.rt
-            .block_on(async move { net.calls().start_outgoing_call(&net, &cid).await })
+            .block_on(async move { net.calls().start_outgoing_call(&net, &cid, false).await })
     }
 
-    pub fn accept_call(&self, call_id: u64) -> Result<(), CoreError> {
-        self.net()?.calls().accept_call(call_id)
+    pub fn start_video_call(&self, conversation_id: &str) -> Result<WireCallState, CoreError> {
+        let net = self.net()?;
+        let cid = conversation_id.to_owned();
+        self.rt
+            .block_on(async move { net.calls().start_outgoing_call(&net, &cid, true).await })
+    }
+
+    pub fn accept_call(&self, call_id: u64, with_video: bool) -> Result<(), CoreError> {
+        self.net()?.calls().accept_call(call_id, with_video)
     }
 
     pub fn decline_call(&self, call_id: u64) -> Result<(), CoreError> {
@@ -484,6 +491,10 @@ impl NativeCore {
 
     pub fn set_call_muted(&self, muted: bool) -> Result<(), CoreError> {
         self.net()?.calls().set_muted(muted)
+    }
+
+    pub fn set_call_video_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        self.net()?.calls().set_video_enabled(enabled)
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {

@@ -208,7 +208,6 @@ impl SrtpDirection {
     }
 
     /// Protect an RTCP packet into an RFC 7714 `AEAD_AES_256_GCM` SRTCP packet.
-    #[allow(dead_code)]
     pub fn protect_rtcp(&mut self, rtcp: &[u8]) -> Result<Vec<u8>, SrtpError> {
         if rtcp.len() < 8 {
             return Err(SrtpError::PacketTooShort(rtcp.len()));
@@ -239,6 +238,60 @@ impl SrtpDirection {
         out.extend_from_slice(&ct);
         out.extend_from_slice(&e_and_idx.to_be_bytes());
         Ok(out)
+    }
+
+    /// Unprotect an RFC 7714 `AEAD_AES_256_GCM` SRTCP packet back into plaintext RTCP.
+    pub fn unprotect_rtcp(&mut self, srtcp: &[u8]) -> Result<Vec<u8>, SrtpError> {
+        // Minimum: 8B RTCP header + 16B GCM tag + 4B E|SRTCP_index = 28 bytes.
+        if srtcp.len() < 8 + SRTP_GCM_TAG_LEN + 4 {
+            return Err(SrtpError::PacketTooShort(srtcp.len()));
+        }
+        let trailer_off = srtcp.len() - 4;
+        let e_and_idx = u32::from_be_bytes([
+            srtcp[trailer_off],
+            srtcp[trailer_off + 1],
+            srtcp[trailer_off + 2],
+            srtcp[trailer_off + 3],
+        ]);
+        let encrypted = (e_and_idx & 0x8000_0000) != 0;
+        let idx = e_and_idx & 0x7FFF_FFFF;
+        let ssrc = u32::from_be_bytes([srtcp[4], srtcp[5], srtcp[6], srtcp[7]]);
+
+        let mut iv = [0u8; 12];
+        iv[2..6].copy_from_slice(&ssrc.to_be_bytes());
+        iv[8..12].copy_from_slice(&idx.to_be_bytes());
+        for i in 0..12 {
+            iv[i] ^= self.rtcp_salt[i];
+        }
+
+        if encrypted {
+            let mut aad = Vec::with_capacity(12);
+            aad.extend_from_slice(&srtcp[..8]);
+            aad.extend_from_slice(&e_and_idx.to_be_bytes());
+
+            let plain = self
+                .rtcp_cipher
+                .decrypt(&iv.into(), Payload { msg: &srtcp[8..trailer_off], aad: &aad })
+                .map_err(|_| SrtpError::AuthFailed)?;
+
+            let mut out = Vec::with_capacity(8 + plain.len());
+            out.extend_from_slice(&srtcp[..8]);
+            out.extend_from_slice(&plain);
+            Ok(out)
+        } else {
+            // Unencrypted SRTCP (E=0): header + plaintext body + E|index authenticated, empty msg.
+            let body_end = trailer_off - SRTP_GCM_TAG_LEN;
+            let mut aad = Vec::with_capacity(body_end + 4);
+            aad.extend_from_slice(&srtcp[..body_end]);
+            aad.extend_from_slice(&e_and_idx.to_be_bytes());
+            let tag = &srtcp[body_end..trailer_off];
+
+            self.rtcp_cipher
+                .decrypt(&iv.into(), Payload { msg: tag, aad: &aad })
+                .map_err(|_| SrtpError::AuthFailed)?;
+
+            Ok(srtcp[..body_end].to_vec())
+        }
     }
 
     fn advance_send_roc(&mut self, ssrc: u32, seq: u16) -> u32 {
@@ -408,6 +461,81 @@ pub fn build_rtp_packet(pt: u8, marker: bool, seq: u16, timestamp: u32, ssrc: u3
     pkt
 }
 
+/// Demux check per RFC 5761: RTCP packet types 200..=211 (SR, RR, SDES, BYE, APP, RTPFB, PSFB).
+pub fn is_rtcp_packet(pkt: &[u8]) -> bool {
+    pkt.len() >= 8 && (pkt[0] & 0xC0) == 0x80 && (200..=211).contains(&pkt[1])
+}
+
+/// Build an RFC 4585 §6.3.1 Picture Loss Indication (PLI, PT=206, FMT=1) RTCP packet.
+pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(12);
+    pkt.push(0x81); // V=2, P=0, FMT=1 (PLI)
+    pkt.push(206);  // PSFB
+    pkt.extend_from_slice(&2u16.to_be_bytes()); // length = 2 (3 words - 1)
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+    pkt.extend_from_slice(&media_ssrc.to_be_bytes());
+    pkt
+}
+
+/// Build an RFC 5104 §4.3.1 Full Intra Request (FIR, PT=206, FMT=4) RTCP packet.
+pub fn build_rtcp_fir(sender_ssrc: u32, media_ssrc: u32, seq_nr: u8) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(20);
+    pkt.push(0x84); // V=2, P=0, FMT=4 (FIR)
+    pkt.push(206);  // PSFB
+    pkt.extend_from_slice(&4u16.to_be_bytes()); // length = 4 (5 words - 1)
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+    pkt.extend_from_slice(&0u32.to_be_bytes()); // media source SSRC = 0 for FIR
+    pkt.extend_from_slice(&media_ssrc.to_be_bytes());
+    pkt.push(seq_nr);
+    pkt.extend_from_slice(&[0, 0, 0]);
+    pkt
+}
+
+/// Walk a compound RTCP packet and return `true` if it contains a PLI or FIR requesting
+/// a keyframe for `target_ssrc`.
+pub fn rtcp_contains_keyframe_request(rtcp: &[u8], target_ssrc: u32) -> bool {
+    let mut off = 0usize;
+    while off + 4 <= rtcp.len() {
+        let v = (rtcp[off] >> 6) & 0x03;
+        if v != 2 {
+            break;
+        }
+        let fmt = rtcp[off] & 0x1F;
+        let pt = rtcp[off + 1];
+        let words = u16::from_be_bytes([rtcp[off + 2], rtcp[off + 3]]) as usize;
+        let pkt_len = (words + 1) * 4;
+        if off + pkt_len > rtcp.len() {
+            break;
+        }
+        let chunk = &rtcp[off..off + pkt_len];
+        if pt == 206 {
+            // PSFB: FMT=1 is PLI, FMT=4 is FIR.
+            if fmt == 1 && chunk.len() >= 12 {
+                let media_ssrc = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                if media_ssrc == target_ssrc || media_ssrc == 0 {
+                    return true;
+                }
+            } else if fmt == 4 && chunk.len() >= 20 {
+                let mut fci = 12;
+                while fci + 8 <= chunk.len() {
+                    let ssrc = u32::from_be_bytes([
+                        chunk[fci],
+                        chunk[fci + 1],
+                        chunk[fci + 2],
+                        chunk[fci + 3],
+                    ]);
+                    if ssrc == target_ssrc {
+                        return true;
+                    }
+                    fci += 8;
+                }
+            }
+        }
+        off += pkt_len;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +617,21 @@ mod tests {
         let denc = callee_srtp.send.protect_rtp(&dpkt).expect("callee protect");
         let ddec = caller_srtp.recv.unprotect_rtp(&denc).expect("caller unprotect");
         assert_eq!(ddec, dpkt);
+
+        // SRTCP PLI + FIR round-trip
+        let pli = build_rtcp_pli(2003, 1003);
+        assert!(is_rtcp_packet(&pli));
+        let enc_pli = callee_srtp.send.protect_rtcp(&pli).expect("protect pli");
+        assert!(is_rtcp_packet(&enc_pli));
+        let dec_pli = caller_srtp.recv.unprotect_rtcp(&enc_pli).expect("unprotect pli");
+        assert_eq!(dec_pli, pli);
+        assert!(rtcp_contains_keyframe_request(&dec_pli, 1003));
+        assert!(!rtcp_contains_keyframe_request(&dec_pli, 2003));
+
+        let fir = build_rtcp_fir(1003, 2003, 7);
+        let enc_fir = caller_srtp.send.protect_rtcp(&fir).expect("protect fir");
+        let dec_fir = callee_srtp.recv.unprotect_rtcp(&enc_fir).expect("unprotect fir");
+        assert_eq!(dec_fir, fir);
+        assert!(rtcp_contains_keyframe_request(&dec_fir, 2003));
     }
 }

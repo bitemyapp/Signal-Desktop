@@ -286,13 +286,19 @@ pub enum Msg {
     },
     OpenExternalUrl(String),
 
-    // 1:1 Voice Calls
+    // 1:1 Voice & Video Calls
     StartAudioCall(String),
+    StartVideoCall(String),
     CallStarted(Result<WireCallState, String>),
-    AcceptCall(u64),
+    AcceptCall {
+        call_id: u64,
+        with_video: bool,
+    },
     DeclineCall(u64),
     HangupCall(u64),
     ToggleCallMute,
+    ToggleCallVideo,
+    ToggleVideoCallExpanded,
     DemoCallConnected(u64),
 
     // Overlays, Menus & Desktop Integration
@@ -329,6 +335,9 @@ pub struct AizuState {
     pub socket_status: SocketStatusSnapshot,
     pub core_metrics: Option<CoreMetrics>,
     pub active_call: Option<WireCallState>,
+    pub remote_video_frame: Option<Image>,
+    pub local_video_frame: Option<Image>,
+    pub video_call_expanded: bool,
 
     pub conversations: Vec<WireConversation>,
     pub filter: ChatFilter,
@@ -383,6 +392,9 @@ impl AizuState {
             socket_status: SocketStatusSnapshot::default(),
             core_metrics: None,
             active_call: None,
+            remote_video_frame: None,
+            local_video_frame: None,
+            video_call_expanded: false,
             conversations: Vec::new(),
             filter: ChatFilter::All,
             sidebar_query: String::new(),

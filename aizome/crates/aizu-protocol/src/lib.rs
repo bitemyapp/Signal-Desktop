@@ -445,7 +445,7 @@ pub enum CallPhase {
     Ended,
 }
 
-/// Snapshot of the active 1:1 Signal audio call surfaced to the UI.
+/// Snapshot of the active 1:1 Signal voice/video call surfaced to the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireCallState {
@@ -455,8 +455,16 @@ pub struct WireCallState {
     pub peer_id: String,
     pub phase: CallPhase,
     pub is_outgoing: bool,
+    #[serde(default)]
+    pub is_video_call: bool,
     pub muted: bool,
     pub remote_muted: bool,
+    #[serde(default)]
+    pub local_video_enabled: bool,
+    #[serde(default)]
+    pub remote_video_enabled: bool,
+    #[serde(default)]
+    pub camera_available: bool,
     #[serde(default)]
     pub connected_at_ms: Option<u64>,
     #[serde(default)]
@@ -465,6 +473,29 @@ pub struct WireCallState {
     pub remote_level: u8,
     #[serde(default)]
     pub status_detail: Option<String>,
+}
+
+/// Decoded or captured video frame ready for zero-copy `aizome-kit` blitting.
+/// Pixels are opaque premultiplied RGBA (`alpha == 255`), `width * height * 4` bytes.
+#[derive(Clone)]
+pub struct WireVideoFrame {
+    pub call_id: u64,
+    pub is_local: bool,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for WireVideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireVideoFrame")
+            .field("call_id", &self.call_id)
+            .field("is_local", &self.is_local)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes", &self.rgba.len())
+            .finish()
+    }
 }
 
 /// Real-time push events emitted by the Signal core to the UI.
@@ -479,6 +510,7 @@ pub enum CoreEvent {
     BadgeCount(u32),
     LinkingState(WireLinkingState),
     CallStateChanged(Option<WireCallState>),
+    CallVideoFrame(WireVideoFrame),
     CoreError(String),
     Exited(Option<i32>),
 }

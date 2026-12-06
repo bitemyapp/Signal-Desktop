@@ -60,7 +60,21 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
     };
 
     let with_call: Element<Msg> = if let Some(call) = &state.active_call {
-        column![view_call_bar(call), with_banner].width(Fill).height(Fill).into()
+        let show_video_stage = call.phase != CallPhase::IncomingRinging
+            && (call.is_video_call
+                || call.local_video_enabled
+                || call.remote_video_enabled
+                || state.remote_video_frame.is_some()
+                || state.local_video_frame.is_some());
+        if show_video_stage {
+            if state.video_call_expanded {
+                view_video_stage(state, call, true)
+            } else {
+                column![view_video_stage(state, call, false), with_banner].width(Fill).height(Fill).into()
+            }
+        } else {
+            column![view_call_bar(call), with_banner].width(Fill).height(Fill).into()
+        }
     } else {
         with_banner
     };
@@ -71,12 +85,16 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
     }
 }
 
-fn view_call_bar(call: &WireCallState) -> Element<Msg> {
+fn call_status_text(call: &WireCallState) -> String {
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    let status_text = match call.phase {
-        CallPhase::IncomingRinging => "Incoming audio call…".to_owned(),
-        CallPhase::OutgoingRinging => "Ringing…".to_owned(),
-        CallPhase::Connecting => "Connecting encrypted audio…".to_owned(),
+    match call.phase {
+        CallPhase::IncomingRinging => {
+            if call.is_video_call { "Incoming video call…" } else { "Incoming audio call…" }.to_owned()
+        }
+        CallPhase::OutgoingRinging => {
+            if call.is_video_call { "Calling (video)…" } else { "Ringing…" }.to_owned()
+        }
+        CallPhase::Connecting => "Connecting encrypted media…".to_owned(),
         CallPhase::Reconnecting => "Reconnecting…".to_owned(),
         CallPhase::Ended => "Call ended".to_owned(),
         CallPhase::Connected => {
@@ -90,15 +108,11 @@ fn view_call_bar(call: &WireCallState) -> Element<Msg> {
             }
             parts.join(" · ")
         }
-    };
+    }
+}
 
-    let (bar_edge, icon_role) = match call.phase {
-        CallPhase::Connected => (Edge::Color(Color::rgb(0.24, 0.68, 0.42)), Role::Success),
-        CallPhase::IncomingRinging => (Edge::Focus, Role::Accent),
-        _ => (Edge::Focus, Role::Accent),
-    };
-
-    let speaking_indicator: Element<Msg> = if call.phase == CallPhase::Connected {
+fn view_speaking_indicator(call: &WireCallState) -> Element<Msg> {
+    if call.phase == CallPhase::Connected {
         let remote_active = call.remote_level > 6;
         let local_active = !call.muted && call.local_level > 6;
         row![
@@ -119,17 +133,46 @@ fn view_call_bar(call: &WireCallState) -> Element<Msg> {
         .into()
     } else {
         space(0.0)
+    }
+}
+
+fn view_call_bar(call: &WireCallState) -> Element<Msg> {
+    let status_text = call_status_text(call);
+    let (bar_edge, icon_role) = match call.phase {
+        CallPhase::Connected => (Edge::Color(Color::rgb(0.24, 0.68, 0.42)), Role::Success),
+        _ => (Edge::Focus, Role::Accent),
     };
 
     let actions: Element<Msg> = if call.phase == CallPhase::IncomingRinging {
-        row![
-            button("Accept").icon(Icon::Phone).primary().on_press(Msg::AcceptCall(call.call_id)),
-            button("Decline").icon(Icon::X).destructive().on_press(Msg::DeclineCall(call.call_id)),
-        ]
-        .spacing(8.0)
-        .into()
+        if call.is_video_call {
+            row![
+                button("Accept Video")
+                    .icon(Icon::Video)
+                    .primary()
+                    .on_press(Msg::AcceptCall { call_id: call.call_id, with_video: true }),
+                button("Audio Only")
+                    .icon(Icon::Phone)
+                    .on_press(Msg::AcceptCall { call_id: call.call_id, with_video: false }),
+                button("Decline").icon(Icon::X).destructive().on_press(Msg::DeclineCall(call.call_id)),
+            ]
+            .spacing(8.0)
+            .into()
+        } else {
+            row![
+                button("Accept")
+                    .icon(Icon::Phone)
+                    .primary()
+                    .on_press(Msg::AcceptCall { call_id: call.call_id, with_video: false }),
+                button("Decline").icon(Icon::X).destructive().on_press(Msg::DeclineCall(call.call_id)),
+            ]
+            .spacing(8.0)
+            .into()
+        }
     } else {
         row![
+            button(if call.local_video_enabled { "Camera Off" } else { "Camera" })
+                .icon(if call.local_video_enabled { Icon::EyeOff } else { Icon::Video })
+                .on_press(Msg::ToggleCallVideo),
             button(if call.muted { "Unmute" } else { "Mute" })
                 .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
                 .on_press(Msg::ToggleCallMute),
@@ -147,11 +190,11 @@ fn view_call_bar(call: &WireCallState) -> Element<Msg> {
 
     container(
         row![
-            icon(Icon::Phone).size(15.0).role(icon_role),
+            icon(if call.is_video_call { Icon::Video } else { Icon::Phone }).size(15.0).role(icon_role),
             text(call.peer_name.clone()).size(13.0).semibold(),
             text(status_text).size(12.0).mono().role(Role::Text2),
             detail_note,
-            speaking_indicator,
+            view_speaking_indicator(call),
             spacer(),
             actions,
         ]
@@ -163,6 +206,117 @@ fn view_call_bar(call: &WireCallState) -> Element<Msg> {
     .left_bar(bar_edge, 3.0)
     .width(Fill)
     .into()
+}
+
+fn view_video_stage(state: &AizuState, call: &WireCallState, expanded: bool) -> Element<Msg> {
+    let status_text = call_status_text(call);
+    let theater_bg = Tone::Color(Color::rgb(0.06, 0.07, 0.10));
+
+    let remote_view: Element<Msg> = if let Some(img) = &state.remote_video_frame {
+        container(image(img.clone()).fit(Fit::Contain).width(Fill).height(Fill))
+            .fill(theater_bg)
+            .center()
+            .width(Fill)
+            .height(Fill)
+            .into()
+    } else {
+        let subtitle = if call.phase != CallPhase::Connected {
+            status_text.clone()
+        } else if call.remote_video_enabled {
+            "Waiting for peer video keyframe…".to_owned()
+        } else {
+            "Peer camera is off".to_owned()
+        };
+        container(
+            column![
+                icon(Icon::Video).size(28.0).role(Role::Text3),
+                text(call.peer_name.clone()).size(16.0).semibold(),
+                text(subtitle).size(12.0).role(Role::Text3),
+            ]
+            .spacing(6.0)
+            .align(Align::Center),
+        )
+        .fill(theater_bg)
+        .center()
+        .width(Fill)
+        .height(Fill)
+        .into()
+    };
+
+    let stage_with_pip: Element<Msg> = if let Some(local_img) = &state.local_video_frame {
+        let pip_w = if expanded { 224.0 } else { 160.0 };
+        let pip_h = if expanded { 140.0 } else { 100.0 };
+        let pip = container(image(local_img.clone()).fit(Fit::Cover).width(pip_w).height(pip_h))
+            .fill(Tone::Sunk)
+            .border(Edge::Focus);
+        stack![
+            remote_view,
+            container(container(pip).padding(12.0)).align_x(Align::End).align_y(Align::End).width(Fill).height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    } else if !call.camera_available {
+        let note = container(
+            row![icon(Icon::EyeOff).size(12.0).role(Role::Text3), text("No camera detected").size(11.5).role(Role::Text3)]
+                .spacing(6.0),
+        )
+        .padding([4.0, 8.0])
+        .fill(Tone::Chrome)
+        .border(Edge::Line);
+        stack![
+            remote_view,
+            container(container(note).padding(10.0)).align_x(Align::End).align_y(Align::End).width(Fill).height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
+    } else {
+        remote_view
+    };
+
+    let controls = container(
+        row![
+            icon(Icon::Video)
+                .size(15.0)
+                .role(if call.phase == CallPhase::Connected { Role::Success } else { Role::Accent }),
+            text(call.peer_name.clone()).size(13.0).semibold(),
+            text(status_text).size(12.0).mono().role(Role::Text2),
+            view_speaking_indicator(call),
+            spacer(),
+            button(if call.local_video_enabled { "Camera Off" } else { "Camera On" })
+                .icon(if call.local_video_enabled { Icon::EyeOff } else { Icon::Video })
+                .on_press(Msg::ToggleCallVideo),
+            button(if call.muted { "Unmute" } else { "Mute" })
+                .icon(if call.muted { Icon::MicOff } else { Icon::Mic })
+                .on_press(Msg::ToggleCallMute),
+            icon_button(if expanded { Icon::Minimize2 } else { Icon::Maximize2 })
+                .toolbar()
+                .tooltip(if expanded { "Dock video above chat" } else { "Expand video call" })
+                .on_press(Msg::ToggleVideoCallExpanded),
+            button("End Call").icon(Icon::X).destructive().on_press(Msg::HangupCall(call.call_id)),
+        ]
+        .spacing(8.0),
+    )
+    .padding([8.0, 14.0])
+    .fill(Tone::Chrome)
+    .edges(Edge::Line, Sides::BOTTOM)
+    .left_bar(
+        if call.phase == CallPhase::Connected {
+            Edge::Color(Color::rgb(0.24, 0.68, 0.42))
+        } else {
+            Edge::Focus
+        },
+        3.0,
+    )
+    .width(Fill);
+
+    let stage = column![stage_with_pip, controls].width(Fill);
+    if expanded {
+        stage.height(Fill).into()
+    } else {
+        stage.height(330.0).into()
+    }
 }
 
 fn view_workspace(state: &AizuState) -> Element<Msg> {
