@@ -2,7 +2,6 @@
 //! (48 kHz mono, 60 ms / 2880-sample frames, 32 kbps CBR, in-band FEC, DTX)
 //! matching Signal RingRTC's Opus audio parameters.
 
-use std::collections::VecDeque;
 use std::ffi::{c_float, c_int, c_uchar, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,12 +150,54 @@ impl Drop for OpusVoiceDecoder {
     }
 }
 
+/// Preallocated fixed-capacity PCM ring buffer (zero heap reallocations on the RT audio thread).
+struct FixedPcmRing {
+    buf: Vec<f32>,
+    read: usize,
+    write: usize,
+    len: usize,
+}
+
+impl FixedPcmRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: vec![0.0; cap.max(1)],
+            read: 0,
+            write: 0,
+            len: 0,
+        }
+    }
+
+    fn push_slice(&mut self, samples: &[f32]) {
+        let cap = self.buf.len();
+        for &s in samples {
+            if self.len == cap {
+                self.read = (self.read + 1) % cap;
+                self.len -= 1;
+            }
+            self.buf[self.write] = s;
+            self.write = (self.write + 1) % cap;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<f32> {
+        if self.len == 0 {
+            return None;
+        }
+        let s = self.buf[self.read];
+        self.read = (self.read + 1) % self.buf.len();
+        self.len -= 1;
+        Some(s)
+    }
+}
+
 /// Shared audio buffers & live level meters between the PipeWire RT thread and the call task.
 pub struct AudioBuffers {
     /// Captured mic samples waiting to be Opus-encoded (48 kHz mono f32).
-    capture_q: Mutex<VecDeque<f32>>,
+    capture_q: Mutex<FixedPcmRing>,
     /// Decoded remote voice samples waiting to be played via PipeWire (48 kHz mono f32).
-    playback_q: Mutex<VecDeque<f32>>,
+    playback_q: Mutex<FixedPcmRing>,
     pub muted: AtomicBool,
     pub local_level: AtomicU8,
     pub remote_level: AtomicU8,
@@ -165,8 +206,8 @@ pub struct AudioBuffers {
 impl AudioBuffers {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            capture_q: Mutex::new(VecDeque::with_capacity(OPUS_FRAME_SAMPLES * 4)),
-            playback_q: Mutex::new(VecDeque::with_capacity(OPUS_FRAME_SAMPLES * 8)),
+            capture_q: Mutex::new(FixedPcmRing::new(OPUS_FRAME_SAMPLES * 4)),
+            playback_q: Mutex::new(FixedPcmRing::new(OPUS_FRAME_SAMPLES * 6)),
             muted: AtomicBool::new(false),
             local_level: AtomicU8::new(0),
             remote_level: AtomicU8::new(0),
@@ -176,49 +217,43 @@ impl AudioBuffers {
     /// Pop a full 60 ms (`OPUS_FRAME_SAMPLES`) captured mic frame if available.
     pub fn take_capture_frame(&self) -> Option<Vec<f32>> {
         let mut q = self.capture_q.lock().ok()?;
-        if q.len() < OPUS_FRAME_SAMPLES {
+        if q.len < OPUS_FRAME_SAMPLES {
             return None;
         }
         let mut frame = Vec::with_capacity(OPUS_FRAME_SAMPLES);
         for _ in 0..OPUS_FRAME_SAMPLES {
-            if let Some(s) = q.pop_front() {
+            if let Some(s) = q.pop() {
                 frame.push(s);
             }
         }
         Some(frame)
     }
 
-    /// Push decoded remote PCM samples into the adaptive playout buffer (capped at ~360 ms).
+    /// Push decoded remote PCM samples into the fixed-capacity playout ring (~360 ms).
     pub fn push_playback(&self, samples: &[f32]) {
         self.remote_level.store(compute_level_u8(samples), Ordering::Relaxed);
         if let Ok(mut q) = self.playback_q.lock() {
-            let max_buf = OPUS_FRAME_SAMPLES * 6;
-            while q.len() + samples.len() > max_buf {
-                q.pop_front();
-            }
-            q.extend(samples.iter().copied());
+            q.push_slice(samples);
         }
     }
 
-    fn push_capture(&self, samples: &[f32]) {
+    /// Called on PipeWire RT thread: non-blocking `try_lock` and zero allocations.
+    fn push_capture_rt(&self, samples: &[f32]) {
         if self.muted.load(Ordering::Relaxed) {
             self.local_level.store(0, Ordering::Relaxed);
             return;
         }
         self.local_level.store(compute_level_u8(samples), Ordering::Relaxed);
-        if let Ok(mut q) = self.capture_q.lock() {
-            let max_buf = OPUS_FRAME_SAMPLES * 4;
-            while q.len() + samples.len() > max_buf {
-                q.pop_front();
-            }
-            q.extend(samples.iter().copied());
+        if let Ok(mut q) = self.capture_q.try_lock() {
+            q.push_slice(samples);
         }
     }
 
-    fn drain_playback(&self, out: &mut [f32]) {
-        if let Ok(mut q) = self.playback_q.lock() {
+    /// Called on PipeWire RT thread: non-blocking `try_lock` and zero allocations.
+    fn drain_playback_rt(&self, out: &mut [f32]) {
+        if let Ok(mut q) = self.playback_q.try_lock() {
             for slot in out.iter_mut() {
-                *slot = q.pop_front().unwrap_or(0.0);
+                *slot = q.pop().unwrap_or(0.0);
             }
         } else {
             out.fill(0.0);
@@ -346,22 +381,39 @@ fn run_pipewire_duplex(
                 return;
             }
             let buf = (*b).buffer;
-            let d = &mut *(*buf).datas;
-            if !d.data.is_null() {
-                let stride = std::mem::size_of::<f32>();
-                let room = (d.maxsize as usize) / stride;
-                let want = if (*b).requested > 0 {
-                    ((*b).requested as usize).min(room)
-                } else {
-                    960.min(room)
-                };
-                let out = std::slice::from_raw_parts_mut(d.data as *mut f32, want);
-                play_bufs.drain_playback(out);
-                let chunk = &mut *d.chunk;
-                chunk.offset = 0;
-                chunk.stride = stride as i32;
-                chunk.size = (want * stride) as u32;
-                (*b).size = want as u64;
+            if !buf.is_null() && (*buf).n_datas > 0 && !(*buf).datas.is_null() {
+                let d = &mut *(*buf).datas;
+                if !d.data.is_null() && !d.chunk.is_null() {
+                    let stride = std::mem::size_of::<f32>();
+                    let room = (d.maxsize as usize) / stride;
+                    let want = if (*b).requested > 0 {
+                        ((*b).requested as usize).min(room)
+                    } else {
+                        960.min(room)
+                    };
+                    if want > 0 && (d.data as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                        let out = std::slice::from_raw_parts_mut(d.data as *mut f32, want);
+                        play_bufs.drain_playback_rt(out);
+                    } else if want > 0 {
+                        let raw = std::slice::from_raw_parts_mut(d.data as *mut u8, want * stride);
+                        let mut tmp = [0.0f32; 960];
+                        let mut done = 0;
+                        while done < want {
+                            let n = (want - done).min(tmp.len());
+                            play_bufs.drain_playback_rt(&mut tmp[..n]);
+                            for (i, &s) in tmp[..n].iter().enumerate() {
+                                let o = (done + i) * stride;
+                                raw[o..o + stride].copy_from_slice(&s.to_ne_bytes());
+                            }
+                            done += n;
+                        }
+                    }
+                    let chunk = &mut *d.chunk;
+                    chunk.offset = 0;
+                    chunk.stride = stride as i32;
+                    chunk.size = (want * stride) as u32;
+                    (*b).size = want as u64;
+                }
             }
             stream.queue_raw_buffer(b);
         })
@@ -401,16 +453,36 @@ fn run_pipewire_duplex(
                 return;
             }
             let buf = (*b).buffer;
-            let d = &*(*buf).datas;
-            if !d.data.is_null() {
-                let chunk = &*d.chunk;
-                let offset = chunk.offset as usize;
-                let size = chunk.size as usize;
-                if offset + size <= d.maxsize as usize {
-                    let count = size / std::mem::size_of::<f32>();
-                    let ptr = (d.data as *const u8).add(offset) as *const f32;
-                    let samples = std::slice::from_raw_parts(ptr, count);
-                    cap_bufs.push_capture(samples);
+            if !buf.is_null() && (*buf).n_datas > 0 && !(*buf).datas.is_null() {
+                let d = &*(*buf).datas;
+                if !d.data.is_null() && !d.chunk.is_null() {
+                    let chunk = &*d.chunk;
+                    let offset = chunk.offset as usize;
+                    let size = chunk.size as usize;
+                    if let Some(end) = offset.checked_add(size)
+                        && end <= d.maxsize as usize
+                    {
+                        let stride = std::mem::size_of::<f32>();
+                        let count = size / stride;
+                        let byte_ptr = (d.data as *const u8).add(offset);
+                        if count > 0 && (byte_ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                            let samples = std::slice::from_raw_parts(byte_ptr as *const f32, count);
+                            cap_bufs.push_capture_rt(samples);
+                        } else if count > 0 {
+                            let raw = std::slice::from_raw_parts(byte_ptr, count * stride);
+                            let mut tmp = [0.0f32; 960];
+                            let mut done = 0;
+                            while done < count {
+                                let n = (count - done).min(tmp.len());
+                                for (i, slot) in tmp[..n].iter_mut().enumerate() {
+                                    let o = (done + i) * stride;
+                                    *slot = f32::from_ne_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                                }
+                                cap_bufs.push_capture_rt(&tmp[..n]);
+                                done += n;
+                            }
+                        }
+                    }
                 }
             }
             stream.queue_raw_buffer(b);

@@ -1,6 +1,6 @@
 # Aizu 合図 — Native Signal Client for Aizome & Sekka
 
-**Aizu** (`aizome-aizu`) is a pure-Rust native Wayland Signal client built for Aizome and Sekka on `aizome-kit`, backed directly in-process by official `signalapp/libsignal` (`libsignal-protocol`, `libsignal-net`, `libsignal-net-chat`, `zkgroup`) and `rusqlite` (`bundled-sqlcipher`) — with zero Electron, zero Chromium, zero Node.js, and zero React DOM.
+**Aizu** (`aizome-aizu`) is a pure-Rust native Wayland Signal client built for Aizome and Sekka on `aizome-kit`, backed directly in-process by official `signalapp/libsignal` (`libsignal-protocol`, `libsignal-net`, `libsignal-net-chat`, `zkgroup`) and `rusqlite` (system `libsqlcipher`) — with zero Electron, zero Chromium, zero Node.js, and zero React DOM.
 
 ## Experience
 
@@ -35,4 +35,4 @@ aizome-aizu --demo           # Launch offline UI demo with synthetic conversatio
 - **1:1 Signal voice and video calls** are implemented natively in pure Rust (RingRTC V4 signaling, X25519 + HKDF-SHA256 key exchange, RFC 7714 `AEAD_AES_256_GCM` SRTP/SRTCP with PLI/FIR, ICE/STUN/TURN, Opus 48 kHz mono VOIP + PipeWire full-duplex audio, and `libvpx` VP8 + V4L2 camera capture). **Group calls** and **screen sharing** are not yet supported; those should be answered on a phone or secondary device.
 - **View-once media** shows a safe tombstone prompting you to open it on your phone.
 - **Stories** are not surfaced in the main chat workspace.
-- **First-time device linking** works via QR code (`Link New Device (QR)…`), while reusing an existing desktop session requires no re-linking.
+- **First-time standalone QR device linking** is not yet completed; Aizu currently requires an existing linked Signal Desktop profile (`~/.config/Signal`), which it unlocks and reuses directly without re-linking.

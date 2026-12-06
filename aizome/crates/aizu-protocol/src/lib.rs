@@ -510,7 +510,9 @@ pub enum CoreEvent {
     BadgeCount(u32),
     LinkingState(WireLinkingState),
     CallStateChanged(Option<WireCallState>),
-    CallVideoFrame(WireVideoFrame),
+    /// Coalesced notification that a fresh overwrite-latest video frame is ready
+    /// to fetch via `NativeCore::take_call_video_frame(is_local)`.
+    CallVideoFrameReady { call_id: u64, is_local: bool },
     CoreError(String),
     Exited(Option<i32>),
 }

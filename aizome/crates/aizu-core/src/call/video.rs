@@ -361,12 +361,20 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> I420Frame {
     I420Frame { width: w as u32, height: h as u32, y, u, v }
 }
 
-/// Convert packed YUYV (`Y0 U Y1 V`) camera buffer to I420 (un-mirrored for remote) +
-/// horizontally mirrored RGBA (natural self-view preview).
-fn yuyv_to_captured(yuyv: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<CapturedFrame> {
+/// Convert packed YUYV (`Y0 U Y1 V`) camera buffer (respecting V4L2 `bytesperline`) to I420
+/// (un-mirrored for remote) + horizontally mirrored RGBA (natural self-view preview).
+fn yuyv_to_captured(
+    yuyv: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bytesperline: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<CapturedFrame> {
     let sw = src_w as usize;
     let sh = src_h as usize;
-    if sw < 2 || sh < 2 || yuyv.len() < sw * sh * 2 {
+    let stride = (bytesperline as usize).max(sw * 2);
+    if sw < 2 || sh < 2 || yuyv.len() < stride.checked_mul(sh)? {
         return None;
     }
     let dw = (dst_w & !1).max(2) as usize;
@@ -381,7 +389,7 @@ fn yuyv_to_captured(yuyv: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
 
     for row in 0..dh {
         let sy = (row * sh) / dh;
-        let src_row = &yuyv[sy * sw * 2..(sy + 1) * sw * 2];
+        let src_row = &yuyv[sy * stride..sy * stride + sw * 2];
         for col in 0..dw {
             let sx = (col * sw) / dw;
             let pair = (sx / 2) * 4;
@@ -419,14 +427,24 @@ fn yuyv_to_captured(yuyv: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
     })
 }
 
-/// Convert NV12 (`Y` plane followed by interleaved `UV` plane) camera buffer to `CapturedFrame`.
-fn nv12_to_captured(nv12: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<CapturedFrame> {
+/// Convert NV12 (`Y` plane followed by interleaved `UV` plane, respecting `bytesperline`) to `CapturedFrame`.
+fn nv12_to_captured(
+    nv12: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bytesperline: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<CapturedFrame> {
     let sw = src_w as usize;
     let sh = src_h as usize;
-    if sw < 2 || sh < 2 || nv12.len() < sw * sh + (sw * sh) / 2 {
+    let stride = (bytesperline as usize).max(sw);
+    let y_bytes = stride.checked_mul(sh)?;
+    let uv_bytes = stride.checked_mul(sh / 2)?;
+    if sw < 2 || sh < 2 || nv12.len() < y_bytes.checked_add(uv_bytes)? {
         return None;
     }
-    let uv_base = sw * sh;
+    let uv_base = y_bytes;
     let dw = (dst_w & !1).max(2) as usize;
     let dh = (dst_h & !1).max(2) as usize;
     let cw = dw / 2;
@@ -439,10 +457,10 @@ fn nv12_to_captured(nv12: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
 
     for row in 0..dh {
         let sy = (row * sh) / dh;
-        let suv_row = uv_base + (sy / 2) * sw;
+        let suv_row = uv_base + (sy / 2) * stride;
         for col in 0..dw {
             let sx = (col * sw) / dw;
-            let y_val = nv12[sy * sw + sx];
+            let y_val = nv12[sy * stride + sx];
             let uv_off = suv_row + (sx & !1);
             let u_val = nv12[uv_off];
             let v_val = nv12[uv_off + 1];
@@ -476,17 +494,27 @@ fn nv12_to_captured(nv12: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
     })
 }
 
-/// Convert YU12 (planar I420) camera buffer to `CapturedFrame`.
-fn yu12_to_captured(yu12: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<CapturedFrame> {
+/// Convert YU12 (planar I420, respecting `bytesperline`) camera buffer to `CapturedFrame`.
+fn yu12_to_captured(
+    yu12: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bytesperline: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<CapturedFrame> {
     let sw = src_w as usize;
     let sh = src_h as usize;
-    let scw = sw / 2;
+    let y_stride = (bytesperline as usize).max(sw);
+    let c_stride = (y_stride / 2).max(sw / 2);
     let sch = sh / 2;
-    if sw < 2 || sh < 2 || yu12.len() < sw * sh + 2 * scw * sch {
+    let y_bytes = y_stride.checked_mul(sh)?;
+    let c_bytes = c_stride.checked_mul(sch)?;
+    if sw < 2 || sh < 2 || yu12.len() < y_bytes.checked_add(c_bytes.checked_mul(2)?)? {
         return None;
     }
-    let u_base = sw * sh;
-    let v_base = u_base + scw * sch;
+    let u_base = y_bytes;
+    let v_base = u_base + c_bytes;
 
     let dw = (dst_w & !1).max(2) as usize;
     let dh = (dst_h & !1).max(2) as usize;
@@ -502,9 +530,9 @@ fn yu12_to_captured(yu12: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
         let sy = (row * sh) / dh;
         for col in 0..dw {
             let sx = (col * sw) / dw;
-            let y_val = yu12[sy * sw + sx];
-            let u_val = yu12[u_base + (sy / 2) * scw + (sx / 2)];
-            let v_val = yu12[v_base + (sy / 2) * scw + (sx / 2)];
+            let y_val = yu12[sy * y_stride + sx];
+            let u_val = yu12[u_base + (sy / 2) * c_stride + (sx / 2)];
+            let v_val = yu12[v_base + (sy / 2) * c_stride + (sx / 2)];
 
             y_plane[row * dw + col] = y_val;
             if (row & 1) == 0 && (col & 1) == 0 {
@@ -648,6 +676,7 @@ pub struct DepacketizeOutcome {
 /// Reassembles RFC 7741 VP8 RTP packets belonging to a single video frame.
 pub struct Vp8Depacketizer {
     current_ts: Option<u32>,
+    last_completed_ts: Option<u32>,
     first_seq: Option<u16>,
     last_seq: Option<u16>,
     fragments: BTreeMap<i32, Vec<u8>>,
@@ -662,9 +691,12 @@ impl Default for Vp8Depacketizer {
 }
 
 impl Vp8Depacketizer {
+    const MAX_PACKETS_PER_FRAME: usize = 1024;
+
     pub fn new() -> Self {
         Self {
             current_ts: None,
+            last_completed_ts: None,
             first_seq: None,
             last_seq: None,
             fragments: BTreeMap::new(),
@@ -679,16 +711,23 @@ impl Vp8Depacketizer {
             return outcome;
         };
 
-        // If RTP timestamp advanced, abandon any incomplete previous frame and ask for a keyframe if needed.
+        // Ignore stale or duplicate packets from an already-completed timestamp.
+        if let Some(done_ts) = self.last_completed_ts
+            && (timestamp == done_ts || timestamp.wrapping_sub(done_ts) > 0x8000_0000)
+        {
+            return outcome;
+        }
+
+        // If RTP timestamp advanced, abandon any incomplete previous frame, invalidate the
+        // reference chain (`got_keyframe = false`), and ask the peer for a clean keyframe.
         if let Some(cur_ts) = self.current_ts
             && cur_ts != timestamp
         {
-            // Ignore old out-of-order packets from a prior timestamp.
             if timestamp.wrapping_sub(cur_ts) > 0x8000_0000 {
                 return outcome;
             }
             if !self.fragments.is_empty() {
-                // Previous frame was incomplete (packet loss).
+                self.got_keyframe = false;
                 outcome.request_keyframe = true;
             }
             self.reset_frame();
@@ -706,7 +745,7 @@ impl Vp8Depacketizer {
         if marker {
             self.last_seq = Some(seq);
         }
-        if self.fragments.len() < 128 {
+        if self.fragments.len() < Self::MAX_PACKETS_PER_FRAME {
             self.fragments.insert(rel_seq, data.to_vec());
         }
 
@@ -714,7 +753,7 @@ impl Vp8Depacketizer {
         if let (Some(first), Some(last)) = (self.first_seq, self.last_seq) {
             let start_rel = first.wrapping_sub(self.base_seq) as i16 as i32;
             let end_rel = last.wrapping_sub(self.base_seq) as i16 as i32;
-            if end_rel >= start_rel && (end_rel - start_rel) < 128 {
+            if end_rel >= start_rel && (end_rel - start_rel) < Self::MAX_PACKETS_PER_FRAME as i32 {
                 let expected = (end_rel - start_rel + 1) as usize;
                 let mut complete = true;
                 for r in start_rel..=end_rel {
@@ -732,6 +771,7 @@ impl Vp8Depacketizer {
                             frame.extend_from_slice(chunk);
                         }
                     }
+                    self.last_completed_ts = Some(timestamp);
                     self.reset_frame();
 
                     // RFC 6386 §9.1: bit 0 of the 3-byte uncompressed VP8 frame tag is 0 for keyframes.
@@ -894,9 +934,9 @@ impl CameraCapture {
     /// Try to open the first streaming V4L2 capture device (`/dev/video0`..`/dev/video7`).
     /// Returns `None` cleanly if no camera is attached or accessible.
     pub fn start(target_w: u32, target_h: u32, fps: u32) -> Option<Self> {
-        let (fd, dev_path, src_w, src_h, pixfmt) = open_first_v4l2_camera(target_w, target_h)?;
+        let (fd, dev_path, src_w, src_h, bytesperline, pixfmt) = open_first_v4l2_camera(target_w, target_h)?;
         log::info!(
-            "opened V4L2 camera {dev_path} ({src_w}x{src_h}, fourcc=0x{pixfmt:08x}) -> {target_w}x{target_h}@{fps}"
+            "opened V4L2 camera {dev_path} ({src_w}x{src_h}, bpl={bytesperline}, fourcc=0x{pixfmt:08x}) -> {target_w}x{target_h}@{fps}"
         );
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -908,7 +948,18 @@ impl CameraCapture {
         let handle = std::thread::Builder::new()
             .name("aizu-cam".into())
             .spawn(move || {
-                run_v4l2_loop(fd, src_w, src_h, pixfmt, target_w, target_h, frame_interval, stop_t, latest_t);
+                run_v4l2_loop(
+                    fd,
+                    src_w,
+                    src_h,
+                    bytesperline,
+                    pixfmt,
+                    target_w,
+                    target_h,
+                    frame_interval,
+                    stop_t,
+                    latest_t,
+                );
             })
             .ok()?;
 
@@ -939,7 +990,7 @@ impl Drop for CameraCapture {
     }
 }
 
-fn open_first_v4l2_camera(target_w: u32, target_h: u32) -> Option<(c_int, String, u32, u32, u32)> {
+fn open_first_v4l2_camera(target_w: u32, target_h: u32) -> Option<(c_int, String, u32, u32, u32, u32)> {
     let vidioc_querycap = ior::<V4l2Capability>(b'V', 0);
     let vidioc_s_fmt = iowr::<V4l2Format>(b'V', 5);
 
@@ -978,8 +1029,9 @@ fn open_first_v4l2_camera(target_w: u32, target_h: u32) -> Option<(c_int, String
                 let got_fmt = unsafe { fmt.fmt.pix.pixelformat };
                 let got_w = unsafe { fmt.fmt.pix.width };
                 let got_h = unsafe { fmt.fmt.pix.height };
+                let got_bpl = unsafe { fmt.fmt.pix.bytesperline };
                 if matches!(got_fmt, FOURCC_YUYV | FOURCC_NV12 | FOURCC_YU12) && got_w >= 64 && got_h >= 64 {
-                    return Some((fd, path, got_w, got_h, got_fmt));
+                    return Some((fd, path, got_w, got_h, got_bpl, got_fmt));
                 }
             }
         }
@@ -993,6 +1045,7 @@ fn run_v4l2_loop(
     fd: c_int,
     src_w: u32,
     src_h: u32,
+    bytesperline: u32,
     pixfmt: u32,
     dst_w: u32,
     dst_h: u32,
@@ -1069,15 +1122,32 @@ fn run_v4l2_loop(
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let prc = unsafe { libc::poll(&mut pfd, 1, 80) };
-        if prc <= 0 {
+        if prc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            log::warn!("V4L2 camera poll error (errno={err}); stopping capture thread");
+            break;
+        }
+        if prc == 0 {
             continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            log::warn!("V4L2 camera disconnected (revents=0x{:x}); stopping capture thread", pfd.revents);
+            break;
         }
 
         let mut vb: V4l2Buffer = unsafe { std::mem::zeroed() };
         vb.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         vb.memory = V4L2_MEMORY_MMAP;
         if unsafe { libc::ioctl(fd, vidioc_dqbuf as _, &mut vb) } < 0 {
-            continue;
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EAGAIN || err == libc::EINTR {
+                continue;
+            }
+            log::warn!("V4L2 camera DQBUF fatal error (errno={err}); stopping capture thread");
+            break;
         }
 
         let idx = vb.index as usize;
@@ -1086,9 +1156,9 @@ fn run_v4l2_loop(
             let used = (vb.bytesused as usize).min(bufs[idx].len);
             let raw = unsafe { std::slice::from_raw_parts(bufs[idx].ptr, used) };
             let captured = match pixfmt {
-                FOURCC_YUYV => yuyv_to_captured(raw, src_w, src_h, dst_w, dst_h),
-                FOURCC_NV12 => nv12_to_captured(raw, src_w, src_h, dst_w, dst_h),
-                FOURCC_YU12 => yu12_to_captured(raw, src_w, src_h, dst_w, dst_h),
+                FOURCC_YUYV => yuyv_to_captured(raw, src_w, src_h, bytesperline, dst_w, dst_h),
+                FOURCC_NV12 => nv12_to_captured(raw, src_w, src_h, bytesperline, dst_w, dst_h),
+                FOURCC_YU12 => yu12_to_captured(raw, src_w, src_h, bytesperline, dst_w, dst_h),
                 _ => None,
             };
             if let Some(frame) = captured

@@ -17,7 +17,9 @@ pub const TURN_ALLOCATE_REQUEST: u16 = 0x0003;
 pub const TURN_ALLOCATE_RESPONSE: u16 = 0x0103;
 pub const TURN_ALLOCATE_ERROR: u16 = 0x0113;
 pub const TURN_REFRESH_REQUEST: u16 = 0x0004;
+pub const TURN_REFRESH_ERROR: u16 = 0x0114;
 pub const TURN_CREATE_PERMISSION_REQUEST: u16 = 0x0008;
+pub const TURN_CREATE_PERMISSION_ERROR: u16 = 0x0118;
 pub const TURN_SEND_INDICATION: u16 = 0x0016;
 pub const TURN_DATA_INDICATION: u16 = 0x0017;
 
@@ -255,6 +257,49 @@ pub fn parse_stun_message(buf: &[u8]) -> Option<StunMessage> {
     }
 
     Some(out)
+}
+
+/// Verify RFC 5389 §15.4 `MESSAGE-INTEGRITY` (HMAC-SHA1) on a STUN packet using `key`.
+/// Returns `false` if the attribute is missing, malformed, or fails constant-time verification.
+pub fn verify_stun_integrity(buf: &[u8], key: &[u8]) -> bool {
+    if !is_stun_packet(buf) {
+        return false;
+    }
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if buf.len() < 20 + msg_len {
+        return false;
+    }
+    let end = 20 + msg_len;
+    let mut pos = 20usize;
+    while pos + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        let val_start = pos + 4;
+        if val_start + attr_len > end {
+            return false;
+        }
+        if attr_type == ATTR_MESSAGE_INTEGRITY {
+            if attr_len != 20 {
+                return false;
+            }
+            let expected_tag = &buf[val_start..val_start + 20];
+            // Adjust STUN length header to cover up through the end of MESSAGE-INTEGRITY (pos + 24 - 20).
+            let adjusted_len = (pos + 4) as u16;
+            let mut header_copy = [0u8; 20];
+            header_copy.copy_from_slice(&buf[..20]);
+            header_copy[2..4].copy_from_slice(&adjusted_len.to_be_bytes());
+
+            let Ok(mut mac) = <HmacSha1 as Mac>::new_from_slice(key) else {
+                return false;
+            };
+            mac.update(&header_copy);
+            mac.update(&buf[20..pos]);
+            return mac.verify_slice(expected_tag).is_ok();
+        }
+        let padded = (attr_len + 3) & !3;
+        pos = val_start + padded;
+    }
+    false
 }
 
 /// Build a plain STUN Binding Request (used to discover our server-reflexive IP:port).
@@ -600,12 +645,19 @@ mod tests {
         assert_eq!(parsed.msg_type, STUN_BINDING_REQUEST);
         assert_eq!(parsed.username.as_deref(), Some("remu:locu"));
         assert!(parsed.use_candidate);
+        assert!(verify_stun_integrity(&req, b"secretpwd1234567890"));
+        assert!(!verify_stun_integrity(&req, b"wrongpwd"));
+        let mut tampered = req.clone();
+        tampered[25] ^= 0x01;
+        assert!(!verify_stun_integrity(&tampered, b"secretpwd1234567890"));
 
         let peer: SocketAddr = "203.0.113.5:54321".parse().unwrap();
         let resp = build_ice_binding_response(tx, peer, "localpwd");
         let parsed_resp = parse_stun_message(&resp).expect("parse resp");
         assert_eq!(parsed_resp.msg_type, STUN_BINDING_RESPONSE);
         assert_eq!(parsed_resp.xor_mapped_address, Some(peer));
+        assert!(verify_stun_integrity(&resp, b"localpwd"));
+        assert!(!verify_stun_integrity(&resp, b"otherpwd"));
 
         let cand = ParsedCandidate {
             foundation: "1".into(),

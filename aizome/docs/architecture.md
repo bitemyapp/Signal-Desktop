@@ -19,7 +19,7 @@ There is **zero Node.js, zero V8, zero Electron, and zero JavaScript** at build 
 │      ├─ signalapp/libsignal (v0.108.0): libsignal-protocol,             │
 │      │  libsignal-net, libsignal-net-chat, libsignal-bridge-types,      │
 │      │  libsignal-provisioning, zkgroup                                 │
-│      ├─ rusqlite (bundled-sqlcipher) + native FTS5 `signal_tokenizer`   │
+│      ├─ rusqlite (system libsqlcipher) + native FTS5 `signal_tokenizer` │
 │      │  reading & writing Signal-Desktop's `sql/db.sqlite` directly     │
 │      ├─ Attachment V2 AES-256-CBC + HMAC-SHA256 local & CDN2/CDN3 I/O   │
 │      ├─ Pure-Rust 1:1 RingRTC V4 voice & video calls (X25519/HKDF,      │

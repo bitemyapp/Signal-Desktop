@@ -375,7 +375,11 @@ impl SignalNet {
 
     /// Signal background tasks to stop and disconnect WebSocket cleanly.
     pub async fn stop(&self) {
-        self.calls.stop_all();
+        if self.calls.stop_all() {
+            // Give the active call session a brief moment to send CallMessage::Hangup
+            // over `auth_conn` before tearing down the authenticated WebSocket.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut g) = self.link_cancel_tx.lock()
             && let Some(tx) = g.take()
@@ -418,15 +422,37 @@ impl SignalNet {
                 .map(|u| u.to_string())
         });
 
-        let Ok(mut store) = SignalDbStore::for_aci(Arc::clone(&self.db), creds) else {
-            return;
+        let dest_sid = extract_service_id(
+            env.destination_service_id.as_deref(),
+            env.destination_service_id_binary.as_deref(),
+        );
+        let is_pni_dest = dest_sid.as_deref().is_some_and(|d| {
+            creds
+                .pni
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(d) || p.strip_prefix("PNI:").is_some_and(|u| u.eq_ignore_ascii_case(d)))
+        });
+
+        let (mut store, local_sid) = if is_pni_dest {
+            match SignalDbStore::for_pni(Arc::clone(&self.db), creds) {
+                Some(Ok(s)) => (s, creds.pni.clone().unwrap_or_else(|| creds.aci.clone())),
+                _ => match SignalDbStore::for_aci(Arc::clone(&self.db), creds) {
+                    Ok(s) => (s, creds.aci.clone()),
+                    Err(_) => return,
+                },
+            }
+        } else {
+            match SignalDbStore::for_aci(Arc::clone(&self.db), creds) {
+                Ok(s) => (s, creds.aci.clone()),
+                Err(_) => return,
+            }
         };
 
         let mut source_sid = extract_service_id(env.source_service_id.as_deref(), env.source_service_id_binary.as_deref());
         let mut source_device = env.source_device_id.unwrap_or(1);
 
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
-        let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
+        let local_addr = ProtocolAddress::new(local_sid, local_dev);
 
         let plaintext_res: Result<Vec<u8>, String> = match env_type {
             // Envelope.Type.UNIDENTIFIED_SENDER = 6 (supports Whisper, PreKey, SenderKey/Group v2, Plaintext)
@@ -443,10 +469,11 @@ impl SignalNet {
                         match sender_cert {
                             Err(e) => Err(e),
                             Ok(cert) => {
+                                // Validate certificate against server_ts (never attacker-controlled client_timestamp).
                                 let valid = cert
                                     .validate_with_trust_roots(
                                         &trust_roots,
-                                        Timestamp::from_epoch_millis(env_ts),
+                                        Timestamp::from_epoch_millis(server_ts),
                                     )
                                     .unwrap_or(false);
                                 if !valid {
@@ -579,10 +606,10 @@ impl SignalNet {
                     Err("missing sourceServiceId on PREKEY_BUNDLE envelope".into())
                 }
             }
-            // Envelope.Type.PLAINTEXT_CONTENT = 8
-            8 => Ok(PlaintextContent::try_from(ciphertext)
+            // Envelope.Type.PLAINTEXT_CONTENT = 8 (strictly limited to DecryptionErrorMessage)
+            8 => PlaintextContent::try_from(ciphertext)
                 .map(|p| p.body().to_vec())
-                .unwrap_or_else(|_| ciphertext.to_vec())),
+                .map_err(|e| format!("invalid PlaintextContent: {e}")),
             // Envelope.Type.RECEIPT = 5 (legacy server delivery receipt)
             5 => {
                 if let Some(sid) = source_sid.as_deref() {
@@ -609,6 +636,17 @@ impl SignalNet {
             log::warn!("failed to decode Signal Content protobuf (len={})", unpadded.len());
             return;
         };
+
+        // Security: Envelope.Type.PLAINTEXT_CONTENT (8) is unencrypted and MUST ONLY carry
+        // DecryptionErrorMessage — never dispatch DataMessage, SyncMessage, or CallMessage from it.
+        if env_type == 8 {
+            if matches!(content.content, Some(signalservice::content::Content::DecryptionErrorMessage(_))) {
+                log::debug!("received PlaintextContent DecryptionErrorMessage from {:?}", source_sid);
+            } else {
+                log::warn!("rejecting non-DecryptionErrorMessage payload inside PLAINTEXT_CONTENT envelope");
+            }
+            return;
+        }
 
         // Process SenderKeyDistributionMessage if present (for Group v2 sender keys).
         if let Some(skdm_bytes) = content.sender_key_distribution_message.as_deref()
@@ -642,7 +680,7 @@ impl SignalNet {
                 if let Some(dm) = edit_msg.data_message
                     && let Some(target_ts) = edit_msg.target_sent_timestamp
                 {
-                    self.handle_edit_message(source_sid.as_deref(), dm, target_ts);
+                    self.handle_edit_message(creds, source_sid.as_deref(), dm, target_ts, false, None);
                 }
             }
             Some(signalservice::content::Content::ReceiptMessage(receipt)) => {
@@ -652,7 +690,12 @@ impl SignalNet {
                 }
             }
             Some(signalservice::content::Content::SyncMessage(sync)) => {
-                self.handle_sync_message(creds, sync, server_ts, server_guid.as_deref());
+                // Security: SyncMessages are ONLY valid when sent by our own account (ACI).
+                if source_sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&creds.aci)) {
+                    self.handle_sync_message(creds, sync, server_ts, server_guid.as_deref());
+                } else {
+                    log::warn!("rejecting forged SyncMessage from non-self sender {:?}", source_sid);
+                }
             }
             Some(signalservice::content::Content::CallMessage(call_msg)) => {
                 if let Some(sid) = source_sid {
@@ -742,24 +785,30 @@ impl SignalNet {
                         }));
                     }
                 }
-                if let Ok(updated) = db.save_message(&msg, false) {
+                if let Ok(updated) = db.update_message_json(&mid, &msg, false) {
                     (self.on_event)(CoreEvent::MessageUpdated(updated));
                 }
             }
             return;
         }
 
-        // 2. Delete-for-everyone
+        // 2. Delete-for-everyone (verify sender owns the target message!)
         if let Some(del) = dm.delete {
             if let Some(target_ts) = del.target_sent_timestamp
                 && let Some(mid) = db.find_message_id_by_sent_at(&conversation_id, target_ts)
                 && let Some(mut msg) = db.get_message_raw(&mid)
-                && let Some(obj) = msg.as_object_mut()
             {
-                obj.insert("deletedForEveryone".into(), json!(true));
-                obj.insert("body".into(), Value::String(String::new()));
-                obj.insert("attachments".into(), json!([]));
-                if let Ok(updated) = db.save_message(&msg, false) {
+                let authorized = is_sender_authorized_for_message(&msg, creds, source_sid, is_outgoing_sync);
+                if !authorized {
+                    log::warn!("rejecting unauthorized delete-for-everyone from {:?} for message {mid}", source_sid);
+                    return;
+                }
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert("deletedForEveryone".into(), json!(true));
+                    obj.insert("body".into(), Value::String(String::new()));
+                    obj.insert("attachments".into(), json!([]));
+                }
+                if let Ok(updated) = db.update_message_json(&mid, &msg, true) {
                     (self.on_event)(CoreEvent::MessageUpdated(updated));
                     if let Ok(convo) = db.get_conversation(&conversation_id, false) {
                         (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo]));
@@ -883,19 +932,34 @@ impl SignalNet {
         }
     }
 
-    fn handle_edit_message(&self, source_sid: Option<&str>, dm: DataMessage, target_ts: u64) {
+    fn handle_edit_message(
+        &self,
+        creds: &AccountCredentials,
+        source_sid: Option<&str>,
+        dm: DataMessage,
+        target_ts: u64,
+        is_outgoing_sync: bool,
+        sync_dest_sid: Option<&str>,
+    ) {
         let Ok(db) = self.db.lock() else { return };
         let cid = if let Some(gv2) = &dm.group_v2 {
             gv2.master_key
                 .as_deref()
                 .and_then(|mk| derive_group_v2_id_b64(mk).ok())
                 .and_then(|gid| db.find_conversation_id_by_group_id(&gid))
+        } else if is_outgoing_sync {
+            let dest = sync_dest_sid.unwrap_or(&creds.aci);
+            db.find_conversation_id_by_service_id(dest)
         } else {
             source_sid.and_then(|s| db.find_conversation_id_by_service_id(s))
         };
         let Some(cid) = cid else { return };
         let Some(mid) = db.find_message_id_by_sent_at(&cid, target_ts) else { return };
         let Some(mut msg) = db.get_message_raw(&mid) else { return };
+        if !is_sender_authorized_for_message(&msg, creds, source_sid, is_outgoing_sync) {
+            log::warn!("rejecting unauthorized edit from {:?} for message {mid}", source_sid);
+            return;
+        }
         if let Some(obj) = msg.as_object_mut() {
             let prev_body = obj.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
             let hist = obj.entry("editHistory").or_insert_with(|| json!([]));
@@ -906,7 +970,7 @@ impl SignalNet {
                 obj.insert("body".into(), Value::String(new_body));
             }
         }
-        if let Ok(updated) = db.save_message(&msg, false) {
+        if let Ok(updated) = db.update_message_json(&mid, &msg, false) {
             (self.on_event)(CoreEvent::MessageUpdated(updated));
         }
     }
@@ -941,7 +1005,7 @@ impl SignalNet {
                 && let Some(dm) = edit.data_message
                 && let Some(target_ts) = edit.target_sent_timestamp
             {
-                self.handle_edit_message(dest_sid.as_deref(), dm, target_ts);
+                self.handle_edit_message(creds, Some(&creds.aci), dm, target_ts, true, dest_sid.as_deref());
             }
         }
 
@@ -984,7 +1048,7 @@ impl SignalNet {
                     let prev = obj.get("delivered").and_then(Value::as_u64).unwrap_or(0);
                     obj.insert("delivered".into(), json!(prev + 1));
                 }
-                if let Ok(updated) = db.save_message(&msg, false) {
+                if let Ok(updated) = db.update_message_json(&mid, &msg, false) {
                     (self.on_event)(CoreEvent::MessageUpdated(updated));
                     if let Ok(c) = db.get_conversation(&cid, false) {
                         (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
@@ -1196,7 +1260,7 @@ impl SignalNet {
         }
         let final_wire = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            let w = db.save_message(&msg_obj, false)?;
+            let w = db.update_message_json(&msg_id, &msg_obj, false)?;
             if let Ok(c) = db.get_conversation(conversation_id, false) {
                 (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
             }
@@ -1250,19 +1314,39 @@ impl SignalNet {
             timestamp: Some(now),
             ..Default::default()
         };
+        let edit_proto = signalservice::EditMessage {
+            target_sent_timestamp: Some(target_ts),
+            data_message: Some(dm),
+        };
         let content = Content {
-            content: Some(signalservice::content::Content::EditMessage(
-                signalservice::EditMessage {
-                    target_sent_timestamp: Some(target_ts),
-                    data_message: Some(dm),
+            content: Some(signalservice::content::Content::EditMessage(edit_proto.clone())),
+            ..Default::default()
+        };
+        let recipients = extract_recipients(&convo_raw, &creds.aci);
+        for target_sid in &recipients {
+            let _ = self.send_content_to_service_id(&creds, target_sid, &content, now, false, true).await;
+        }
+        // Sync edit to our own linked devices (e.g. phone).
+        let sync_dest = if !is_group { recipients.first().cloned() } else { None };
+        let sync_content = Content {
+            content: Some(signalservice::content::Content::SyncMessage(
+                signalservice::SyncMessage {
+                    content: Some(signalservice::sync_message::Content::Sent(
+                        signalservice::sync_message::Sent {
+                            destination_service_id: sync_dest,
+                            timestamp: Some(now),
+                            edit_message: Some(edit_proto),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
                 },
             )),
             ..Default::default()
         };
-        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
-            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, false, true).await;
-        }
-        // Apply locally immediately
+        let _ = self.send_sync_content(&creds, &sync_content, now).await;
+
+        // Apply locally immediately (in-place UPDATE to preserve attachments & rowid).
         if let Ok(db) = self.db.lock()
             && let Some(mut msg) = db.get_message_raw(message_id)
         {
@@ -1274,7 +1358,7 @@ impl SignalNet {
                 }
                 obj.insert("body".into(), Value::String(new_body.to_owned()));
             }
-            if let Ok(updated) = db.save_message(&msg, false) {
+            if let Ok(updated) = db.update_message_json(message_id, &msg, false) {
                 (self.on_event)(CoreEvent::MessageUpdated(updated));
             }
         }
@@ -1332,20 +1416,42 @@ impl SignalNet {
             revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
             group_change: None,
         });
-        let content = Content {
-            content: Some(signalservice::content::Content::DataMessage(DataMessage {
-                group_v2,
-                delete: Some(signalservice::data_message::Delete {
-                    target_sent_timestamp: Some(target_ts),
-                }),
-                timestamp: Some(now),
-                ..Default::default()
-            })),
+        let del_dm = DataMessage {
+            group_v2,
+            delete: Some(signalservice::data_message::Delete {
+                target_sent_timestamp: Some(target_ts),
+            }),
+            timestamp: Some(now),
             ..Default::default()
         };
-        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
-            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, false, true).await;
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(del_dm.clone())),
+            ..Default::default()
+        };
+        let recipients = extract_recipients(&convo_raw, &creds.aci);
+        for target_sid in &recipients {
+            let _ = self.send_content_to_service_id(&creds, target_sid, &content, now, false, true).await;
         }
+        // Sync delete-for-everyone to our own linked devices.
+        let sync_dest = if !is_group { recipients.first().cloned() } else { None };
+        let sync_content = Content {
+            content: Some(signalservice::content::Content::SyncMessage(
+                signalservice::SyncMessage {
+                    content: Some(signalservice::sync_message::Content::Sent(
+                        signalservice::sync_message::Sent {
+                            destination_service_id: sync_dest,
+                            timestamp: Some(now),
+                            message: Some(del_dm),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = self.send_sync_content(&creds, &sync_content, now).await;
+
         if let Ok(db) = self.db.lock()
             && let Some(mut msg) = db.get_message_raw(message_id)
             && let Some(obj) = msg.as_object_mut()
@@ -1353,7 +1459,7 @@ impl SignalNet {
             obj.insert("deletedForEveryone".into(), json!(true));
             obj.insert("body".into(), Value::String(String::new()));
             obj.insert("attachments".into(), json!([]));
-            if let Ok(updated) = db.save_message(&msg, false) {
+            if let Ok(updated) = db.update_message_json(message_id, &msg, true) {
                 (self.on_event)(CoreEvent::MessageUpdated(updated));
                 if let Ok(c) = db.get_conversation(&cid, false) {
                     (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
@@ -1402,25 +1508,47 @@ impl SignalNet {
             revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
             group_change: None,
         });
-        let content = Content {
-            content: Some(signalservice::content::Content::DataMessage(DataMessage {
-                group_v2,
-                reaction: Some(signalservice::data_message::Reaction {
-                    emoji: Some(emoji.to_owned()),
-                    remove: Some(remove),
-                    target_author_aci: Some(target_author),
-                    target_sent_timestamp: Some(target_ts),
-                    ..Default::default()
-                }),
-                timestamp: Some(now),
+        let react_dm = DataMessage {
+            group_v2,
+            reaction: Some(signalservice::data_message::Reaction {
+                emoji: Some(emoji.to_owned()),
+                remove: Some(remove),
+                target_author_aci: Some(target_author),
+                target_sent_timestamp: Some(target_ts),
                 ..Default::default()
-            })),
+            }),
+            timestamp: Some(now),
             ..Default::default()
         };
-        for target_sid in extract_recipients(&convo_raw, &creds.aci) {
-            let _ = self.send_content_to_service_id(&creds, &target_sid, &content, now, false, false).await;
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(react_dm.clone())),
+            ..Default::default()
+        };
+        let recipients = extract_recipients(&convo_raw, &creds.aci);
+        for target_sid in &recipients {
+            let _ = self.send_content_to_service_id(&creds, target_sid, &content, now, false, false).await;
         }
-        // Apply locally immediately
+        // Sync reaction to our own linked devices.
+        let sync_dest = if !is_group { recipients.first().cloned() } else { None };
+        let sync_content = Content {
+            content: Some(signalservice::content::Content::SyncMessage(
+                signalservice::SyncMessage {
+                    content: Some(signalservice::sync_message::Content::Sent(
+                        signalservice::sync_message::Sent {
+                            destination_service_id: sync_dest,
+                            timestamp: Some(now),
+                            message: Some(react_dm),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = self.send_sync_content(&creds, &sync_content, now).await;
+
+        // Apply locally immediately (in-place UPDATE to preserve attachments).
         if let Ok(db) = self.db.lock()
             && let Some(mut msg) = db.get_message_raw(message_id)
         {
@@ -1437,7 +1565,7 @@ impl SignalNet {
                     }
                 }
             }
-            if let Ok(updated) = db.save_message(&msg, false) {
+            if let Ok(updated) = db.update_message_json(message_id, &msg, false) {
                 (self.on_event)(CoreEvent::MessageUpdated(updated));
                 if let Ok(c) = db.get_conversation(&cid, false) {
                     (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
@@ -1926,22 +2054,88 @@ impl SignalNet {
             .await
             .map_err(|e| core_err(format!("get_upload_form: {e:?}")))?;
 
-        let base_url = match form.cdn {
-            0 => "https://cdn.signal.org",
-            3 => "https://cdn3.signal.org",
-            _ => "https://cdn2.signal.org",
-        };
-        let url = format!("{base_url}/attachments/");
-        let mut req = self.http.put(&url).body(ciphertext.to_vec());
-        for (k, v) in &form.headers {
-            req = req.header(k.as_str(), v.as_str());
+        let signed_url = form.signed_upload_url.as_str();
+        if signed_url.is_empty() {
+            return Err(core_err("CDN upload form missing signed_upload_url".into()));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| core_err(format!("CDN upload failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(core_err(format!("CDN upload HTTP {}", resp.status())));
+
+        if form.cdn == 3 {
+            // CDN3 uses TUS resumable upload: POST signed_upload_url -> Location -> PATCH bytes.
+            let mut post_req = self
+                .http
+                .post(signed_url)
+                .header("Tus-Resumable", "1.0.0")
+                .header("Upload-Length", upload_size.to_string())
+                .header("Content-Length", "0");
+            for (k, v) in &form.headers {
+                post_req = post_req.header(k.as_str(), v.as_str());
+            }
+            let post_resp = post_req
+                .send()
+                .await
+                .map_err(|e| core_err(format!("CDN3 TUS POST failed: {e}")))?;
+            if !post_resp.status().is_success() {
+                return Err(core_err(format!("CDN3 TUS POST HTTP {}", post_resp.status())));
+            }
+            let loc = post_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| core_err("CDN3 TUS POST missing Location header".into()))?;
+            let patch_url = reqwest::Url::parse(signed_url)
+                .and_then(|base| base.join(loc))
+                .map_err(|e| core_err(format!("invalid CDN3 Location URL: {e}")))?;
+
+            let mut patch_req = self
+                .http
+                .patch(patch_url)
+                .header("Tus-Resumable", "1.0.0")
+                .header("Upload-Offset", "0")
+                .header("Content-Type", "application/offset+octet-stream")
+                .body(ciphertext.to_vec());
+            for (k, v) in &form.headers {
+                patch_req = patch_req.header(k.as_str(), v.as_str());
+            }
+            let patch_resp = patch_req
+                .send()
+                .await
+                .map_err(|e| core_err(format!("CDN3 TUS PATCH failed: {e}")))?;
+            if !patch_resp.status().is_success() {
+                return Err(core_err(format!("CDN3 TUS PATCH HTTP {}", patch_resp.status())));
+            }
+        } else {
+            // CDN2 two-step resumable upload: POST signed_upload_url -> Location -> PUT bytes.
+            let mut post_req = self.http.post(signed_url).header("Content-Length", "0");
+            for (k, v) in &form.headers {
+                post_req = post_req.header(k.as_str(), v.as_str());
+            }
+            let post_resp = post_req
+                .send()
+                .await
+                .map_err(|e| core_err(format!("CDN2 upload init POST failed: {e}")))?;
+            if !post_resp.status().is_success() {
+                return Err(core_err(format!("CDN2 upload init HTTP {}", post_resp.status())));
+            }
+            let loc = post_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| core_err("CDN2 upload init missing Location header".into()))?;
+            let put_url = reqwest::Url::parse(signed_url)
+                .and_then(|base| base.join(loc))
+                .map_err(|e| core_err(format!("invalid CDN2 Location URL: {e}")))?;
+
+            let put_resp = self
+                .http
+                .put(put_url)
+                .header("Content-Type", "application/octet-stream")
+                .body(ciphertext.to_vec())
+                .send()
+                .await
+                .map_err(|e| core_err(format!("CDN2 upload PUT failed: {e}")))?;
+            if !put_resp.status().is_success() {
+                return Err(core_err(format!("CDN2 upload PUT HTTP {}", put_resp.status())));
+            }
         }
         Ok((form.cdn, form.key))
     }
@@ -2098,6 +2292,29 @@ fn extract_service_id(str_opt: Option<&str>, bin_opt: Option<&[u8]>) -> Option<S
         }
     }
     None
+}
+
+/// Verify that `source_sid` (or an authenticated self-sync) actually owns `msg`
+/// before permitting a remote edit or delete-for-everyone.
+fn is_sender_authorized_for_message(
+    msg: &Value,
+    creds: &AccountCredentials,
+    source_sid: Option<&str>,
+    is_outgoing_sync: bool,
+) -> bool {
+    let mtype = msg.get("type").and_then(Value::as_str).unwrap_or("");
+    if mtype == "outgoing" {
+        return is_outgoing_sync
+            || source_sid.is_some_and(|s| s.eq_ignore_ascii_case(&creds.aci));
+    }
+    let Some(sender) = source_sid else {
+        return false;
+    };
+    let owner = msg
+        .get("sourceServiceId")
+        .or_else(|| msg.get("sourceUuid"))
+        .and_then(Value::as_str);
+    owner.is_some_and(|o| o.eq_ignore_ascii_case(sender))
 }
 
 fn derive_group_v2_id_b64(master_key: &[u8]) -> Result<String, String> {

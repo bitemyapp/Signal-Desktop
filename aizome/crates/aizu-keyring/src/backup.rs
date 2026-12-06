@@ -8,7 +8,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
 
@@ -20,8 +19,11 @@ pub struct BackupReceipt {
     pub db_bytes: u64,
 }
 
-/// Ensures a private `0600` backup snapshot exists for `profile_dir` before
-/// Aizu opens it with Signal-Desktop's SQLCipher migrator.
+/// Ensures a private `0600` pre-Aizu safety backup snapshot exists for `profile_dir`
+/// before Aizu opens it for the first time.
+///
+/// Once a valid `pre-aizu-*` snapshot exists for this profile, subsequent launches
+/// reuse it rather than duplicating `db.sqlite` on every startup.
 pub fn ensure_safety_backup(profile_dir: &Path, state_dir: &Path) -> std::io::Result<Option<BackupReceipt>> {
     let db_path = profile_dir.join("sql").join("db.sqlite");
     if !db_path.exists() {
@@ -29,18 +31,22 @@ pub fn ensure_safety_backup(profile_dir: &Path, state_dir: &Path) -> std::io::Re
     }
 
     let meta = fs::metadata(&db_path)?;
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let fingerprint = format!("{}-{mtime}", meta.len());
-
     let backups_root = state_dir.join("backups");
     fs::create_dir_all(&backups_root)?;
     let _ = fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700));
 
-    let marker = backups_root.join("last-fingerprint");
-    if let Ok(prev) = fs::read_to_string(&marker)
-        && prev.trim() == fingerprint
+    // Stable per-profile key so multiple profiles each get one initial safety snapshot
+    // without re-copying the entire database on every launch.
+    let canonical = fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
+    let profile_key = canonical.to_string_lossy().into_owned();
+    let marker = backups_root.join("initial-profiles");
+    if let Ok(existing) = fs::read_to_string(&marker)
+        && let Some(line) = existing.lines().find_map(|l| l.strip_prefix(&format!("{profile_key}\t")))
     {
-        return Ok(Some(BackupReceipt { backup_dir: backups_root, created_now: false, db_bytes: meta.len() }));
+        let prev_dir = PathBuf::from(line.trim());
+        if prev_dir.join("sql").join("db.sqlite").is_file() {
+            return Ok(Some(BackupReceipt { backup_dir: prev_dir, created_now: false, db_bytes: meta.len() }));
+        }
     }
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
@@ -68,7 +74,14 @@ pub fn ensure_safety_backup(profile_dir: &Path, state_dir: &Path) -> std::io::Re
         let _ = fs::set_permissions(&cfg_dst, fs::Permissions::from_mode(0o600));
     }
 
-    fs::write(&marker, format!("{fingerprint}\n"))?;
+    let mut updated = fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{profile_key}\t")))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    updated.push(format!("{profile_key}\t{}", dest.display()));
+    fs::write(&marker, format!("{}\n", updated.join("\n")))?;
     let _ = fs::set_permissions(&marker, fs::Permissions::from_mode(0o600));
 
     Ok(Some(BackupReceipt { backup_dir: dest, created_now: true, db_bytes: meta.len() }))

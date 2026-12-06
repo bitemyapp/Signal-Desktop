@@ -1,5 +1,5 @@
 //! Pure-Rust Signal core for Aizu backed by `signalapp/libsignal` (`v0.108.0`)
-//! and `rusqlite` (`bundled-sqlcipher`) — zero Node.js, zero V8, zero Electron.
+//! and `rusqlite` (system `libsqlcipher`) — zero Node.js, zero V8, zero Electron.
 
 pub mod call;
 pub mod crypto;
@@ -97,10 +97,24 @@ impl NativeCore {
             net.start_receive_loop(self.rt.handle());
         }
 
-        let temp_media = tempfile::Builder::new()
-            .prefix("aizu-media-")
-            .tempdir()
+        let temp_media = {
+            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir());
+            let mut b = tempfile::Builder::new();
+            b.prefix("aizu-media-");
+            let dir = match runtime_dir {
+                Some(rt) => b.tempdir_in(rt),
+                None => b.tempdir(),
+            }
             .map_err(|e| core_err(format!("create temp media dir: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+            }
+            dir
+        };
 
         let socket_status = net.current_socket_status();
         let mut guard = self.session.lock().map_err(|_| core_err("session lock poisoned".into()))?;
@@ -495,6 +509,10 @@ impl NativeCore {
 
     pub fn set_call_video_enabled(&self, enabled: bool) -> Result<(), CoreError> {
         self.net()?.calls().set_video_enabled(enabled)
+    }
+
+    pub fn take_call_video_frame(&self, is_local: bool) -> Option<aizu_protocol::WireVideoFrame> {
+        self.net().ok()?.calls().take_video_frame(is_local)
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {

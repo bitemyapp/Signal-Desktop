@@ -218,15 +218,24 @@ impl AizuApp {
     }
 
     fn select_conversation(&mut self, id: String, cx: &mut Cx<Msg>) {
-        // Persist draft from previous conversation.
+        // Persist draft from previous conversation only if it actually changed.
         if let Some(prev_id) = self.state.active_conversation_id.clone() {
             let draft_text = self.state.composer.text();
+            let prev_saved = self
+                .state
+                .drafts
+                .get(&prev_id)
+                .cloned()
+                .or_else(|| self.state.conversations.iter().find(|c| c.id == prev_id).and_then(|c| c.draft.clone()))
+                .unwrap_or_default();
             if draft_text.trim().is_empty() {
                 self.state.drafts.remove(&prev_id);
             } else {
                 self.state.drafts.insert(prev_id.clone(), draft_text.clone());
             }
-            if let Some(core) = self.state.core.clone() {
+            if draft_text != prev_saved
+                && let Some(core) = self.state.core.clone()
+            {
                 let prev_copy = prev_id;
                 let draft_copy = draft_text;
                 cx.spawn(move || {
@@ -590,9 +599,10 @@ impl Program for AizuApp {
                     self.state.gallery_items.clear();
                     self.state.safety_number = None;
                     self.state.media_cache = crate::media::MediaCache::new(192);
-                    self.state.resolved_files.clear();
                     self.state.status_banner = None;
                     self.state.active_call = None;
+                    self.state.call_starting = false;
+                    self.state.ended_call_ids.clear();
                     self.state.remote_video_frame = None;
                     self.state.local_video_frame = None;
                     self.state.video_call_expanded = false;
@@ -728,6 +738,13 @@ impl Program for AizuApp {
                     }
                 }
                 CoreEvent::CallStateChanged(call) => {
+                    // Ignore queued heartbeats for calls the user already hung up / declined.
+                    if let Some(c) = &call
+                        && self.state.ended_call_ids.contains(&c.call_id)
+                    {
+                        return;
+                    }
+                    self.state.call_starting = false;
                     let is_new_incoming = call.as_ref().is_some_and(|c| {
                         c.phase == CallPhase::IncomingRinging
                             && self.state.active_call.as_ref().map(|p| p.call_id) != Some(c.call_id)
@@ -765,11 +782,14 @@ impl Program for AizuApp {
                     self.state.active_call = call;
                     self.update_window_title(cx);
                 }
-                CoreEvent::CallVideoFrame(frame) => {
-                    if self.state.active_call.as_ref().is_some_and(|c| c.call_id == frame.call_id)
+                CoreEvent::CallVideoFrameReady { call_id, is_local } => {
+                    if self.state.active_call.as_ref().is_some_and(|c| c.call_id == call_id)
+                        && let Some(core) = &self.state.core
+                        && let Some(frame) = core.take_call_video_frame(is_local)
+                        && frame.call_id == call_id
                         && let Some(img) = Image::from_premultiplied_rgba(frame.width, frame.height, frame.rgba)
                     {
-                        if frame.is_local {
+                        if is_local {
                             self.state.local_video_frame = Some(img);
                         } else {
                             self.state.remote_video_frame = Some(img);
@@ -1464,14 +1484,17 @@ impl Program for AizuApp {
             Msg::AttachmentResolvedForOpen { title, subtitle, is_image, result } => match result {
                 Ok(path) => {
                     if is_image {
-                        let full_key = format!("full:{}", path.display());
-                        self.state.overlay = Overlay::Lightbox {
-                            title,
-                            subtitle,
-                            image_key: full_key.clone(),
-                            file_path: Some(path.clone()),
-                        };
-                        cx.spawn(move || Msg::MediaDecoded { key: full_key, result: decode_image_file(&path, 2048) });
+                        // Only update the lightbox if the user hasn't already dismissed it.
+                        if matches!(self.state.overlay, Overlay::Lightbox { .. }) {
+                            let full_key = format!("full:{}", path.display());
+                            self.state.overlay = Overlay::Lightbox {
+                                title,
+                                subtitle,
+                                image_key: full_key.clone(),
+                                file_path: Some(path.clone()),
+                            };
+                            cx.spawn(move || Msg::MediaDecoded { key: full_key, result: decode_image_file(&path, 2048) });
+                        }
                     } else {
                         cx.open_url(&format!("file://{}", path.display()));
                     }
@@ -1511,13 +1534,25 @@ impl Program for AizuApp {
                     });
                 }
             }
-            Msg::OpenExternalUrl(url) => cx.open_url(&url),
+            Msg::OpenExternalUrl(url) => {
+                // Security: allowlist http/https only for untrusted remote link previews.
+                let trimmed = url.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("https://") || lower.starts_with("http://") {
+                    cx.open_url(trimmed);
+                } else {
+                    self.state.status_banner = Some(("Blocked unsupported link scheme.".into(), true));
+                }
+            }
+            Msg::OpenLocalFile(path) => {
+                cx.open_url(&format!("file://{}", path.display()));
+            }
 
             // 1:1 Voice & Video Calls
             Msg::StartAudioCall(ref cid) | Msg::StartVideoCall(ref cid) => {
                 let with_video = matches!(msg, Msg::StartVideoCall(_));
                 let cid = cid.clone();
-                if self.state.active_call.is_some() {
+                if self.state.active_call.is_some() || self.state.call_starting {
                     self.state.status_banner = Some(("A call is already active.".into(), true));
                     return;
                 }
@@ -1555,6 +1590,7 @@ impl Program for AizuApp {
                     self.update_window_title(cx);
                     cx.after(Duration::from_millis(1200), Msg::DemoCallConnected(call_id));
                 } else if let Some(core) = self.state.core.clone() {
+                    self.state.call_starting = true;
                     cx.spawn(move || {
                         let res = if with_video {
                             core.start_video_call(&cid)
@@ -1566,10 +1602,15 @@ impl Program for AizuApp {
                 }
             }
             Msg::CallStarted(Ok(st)) => {
-                self.state.active_call = Some(st);
-                self.update_window_title(cx);
+                self.state.call_starting = false;
+                // Do not overwrite a newer CallStateChanged snapshot or resurrect an ended call.
+                if self.state.active_call.is_none() && !self.state.ended_call_ids.contains(&st.call_id) {
+                    self.state.active_call = Some(st);
+                    self.update_window_title(cx);
+                }
             }
             Msg::CallStarted(Err(e)) => {
+                self.state.call_starting = false;
                 self.state.status_banner = Some((format!("Call failed: {e}"), true));
             }
             Msg::DemoCallConnected(call_id) => {
@@ -1621,6 +1662,11 @@ impl Program for AizuApp {
                 }
             }
             Msg::DeclineCall(call_id) => {
+                if self.state.ended_call_ids.len() > 64 {
+                    self.state.ended_call_ids.clear();
+                }
+                self.state.ended_call_ids.insert(call_id);
+                self.state.call_starting = false;
                 if self.state.active_call.as_ref().is_some_and(|c| c.call_id == call_id) {
                     self.state.active_call = None;
                     self.state.remote_video_frame = None;
@@ -1635,6 +1681,11 @@ impl Program for AizuApp {
                 }
             }
             Msg::HangupCall(call_id) => {
+                if self.state.ended_call_ids.len() > 64 {
+                    self.state.ended_call_ids.clear();
+                }
+                self.state.ended_call_ids.insert(call_id);
+                self.state.call_starting = false;
                 if self.state.active_call.as_ref().is_some_and(|c| c.call_id == call_id) {
                     self.state.active_call = None;
                     self.state.remote_video_frame = None;

@@ -1,4 +1,4 @@
-//! Pure-Rust SQLCipher persistence layer (`rusqlite` + `bundled-sqlcipher`)
+//! Pure-Rust SQLCipher persistence layer (`rusqlite` + system `libsqlcipher`)
 //! compatible with Signal-Desktop's `sql/db.sqlite` schema (and bootstrapping a
 //! fresh compatible database when linking a new device).
 
@@ -27,7 +27,7 @@ pub(crate) fn core_err(message: String) -> CoreError {
 }
 
 /// Account credentials & cryptographic identity loaded from Signal-Desktop's `items` table.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AccountCredentials {
     pub aci: String,
     pub device_id: u32,
@@ -42,6 +42,42 @@ pub struct AccountCredentials {
     pub pni_identity_priv: Option<Vec<u8>>,
     pub pni_registration_id: Option<u32>,
     pub sender_certificate: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for AccountCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountCredentials")
+            .field("aci", &self.aci)
+            .field("device_id", &self.device_id)
+            .field("has_pni", &self.pni.is_some())
+            .field("password", &"<redacted>")
+            .field("aci_identity_priv", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AccountCredentials {
+    fn drop(&mut self) {
+        // Scrub in-memory secret material on drop.
+        unsafe {
+            for b in self.password.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+            for b in &mut self.aci_identity_priv {
+                std::ptr::write_volatile(b, 0);
+            }
+            if let Some(pk) = &mut self.profile_key {
+                for b in pk {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            if let Some(priv_k) = &mut self.pni_identity_priv {
+                for b in priv_k {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+        }
+    }
 }
 
 /// Raw attachment record used when resolving local or remote CDN attachments.
@@ -187,9 +223,14 @@ impl SignalDb {
         let conn = Connection::open(&db_path)
             .map_err(|e| core_err(format!("open {}: {e}", db_path.display())))?;
 
-        let key_pragma = format!("PRAGMA key = \"x'{}'\";", hex_key.as_str());
-        conn.execute_batch(&key_pragma)
-            .map_err(|e| core_err(format!("PRAGMA key failed: {e}")))?;
+        let mut key_pragma = format!("PRAGMA key = \"x'{}'\";", hex_key.as_str());
+        let key_res = conn.execute_batch(&key_pragma);
+        unsafe {
+            for b in key_pragma.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        key_res.map_err(|e| core_err(format!("PRAGMA key failed: {e}")))?;
 
         // Immediately verify decryption against sqlite_master so wrong keys fail fast.
         let verify: Result<i64, _> = conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0));
@@ -532,14 +573,13 @@ impl SignalDb {
             }
         }
         if let Some(marked_unread) = patch.get("markedUnread").and_then(Value::as_bool) {
-            obj.insert("markedUnread".into(), json!(marked_unread));
             if !marked_unread {
                 let _ = self.mark_read(id);
-                // Re-read after mark_read updated unreadCount
-                if let Some(fresh) = self.get_conversation_raw(id) {
-                    val = fresh;
-                }
+                // Re-read only unreadCount/markedUnread state without clobbering
+                // earlier fields in this patch (pinned, archived, mutedUntil).
+                obj.insert("unreadCount".into(), json!(0));
             }
+            obj.insert("markedUnread".into(), json!(marked_unread));
         }
         if let Some(expire_timer) = patch.get("expireTimer").and_then(Value::as_u64) {
             if let Some(o) = val.as_object_mut() {
@@ -736,7 +776,54 @@ impl SignalDb {
             .ok()?
     }
 
-    /// Insert or replace a message in Signal-Desktop's `messages` (and `message_attachments`)
+    /// Update an existing message row **in place** without deleting/replacing the row.
+    ///
+    /// Critical on real Signal-Desktop databases where `PRAGMA foreign_keys = ON` and
+    /// `message_attachments(messageId) REFERENCES messages(id) ON DELETE CASCADE`: using
+    /// `INSERT OR REPLACE` would delete the row first and permanently wipe attachments,
+    /// reset `readStatus`/`unread`, drop unknown columns, and shift `rowid` (desyncing FTS5).
+    pub fn update_message_json(
+        &self,
+        id: &str,
+        msg: &Value,
+        clear_attachments: bool,
+    ) -> Result<WireMessage, CoreError> {
+        let raw_json = serde_json::to_string(msg).map_err(|e| core_err(e.to_string()))?;
+        let body = msg.get("body").and_then(Value::as_str);
+
+        if clear_attachments {
+            let mut sets = vec!["json = ?2", "body = ?3"];
+            if self.message_cols.contains("hasAttachments") {
+                sets.push("hasAttachments = 0");
+            }
+            if self.message_cols.contains("hasVisualMediaAttachments") {
+                sets.push("hasVisualMediaAttachments = 0");
+            }
+            if self.message_cols.contains("hasFileAttachments") {
+                sets.push("hasFileAttachments = 0");
+            }
+            let sql = format!("UPDATE messages SET {} WHERE id = ?1", sets.join(", "));
+            self.conn
+                .execute(&sql, params![id, raw_json, body])
+                .map_err(|e| core_err(format!("update_message_json: {e}")))?;
+            if self.has_message_attachments {
+                let _ = self.conn.execute(
+                    "DELETE FROM message_attachments WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment'",
+                    [id],
+                );
+            }
+        } else {
+            self.conn
+                .execute("UPDATE messages SET json = ?2, body = ?3 WHERE id = ?1", params![id, raw_json, body])
+                .map_err(|e| core_err(format!("update_message_json: {e}")))?;
+        }
+
+        // Return freshly parsed WireMessage (preserving real `message_attachments` rows).
+        self.get_message_by_id(id)?
+            .ok_or_else(|| core_err(format!("update_message_json: message {id} disappeared")))
+    }
+
+    /// Insert a new message in Signal-Desktop's `messages` (and `message_attachments`)
     /// and update the parent conversation's preview & `active_at`.
     pub fn save_message(&self, msg: &Value, bump_unread: bool) -> Result<WireMessage, CoreError> {
         let id = msg
@@ -1122,12 +1209,14 @@ impl SignalDb {
         size: u64,
     ) -> Result<(), CoreError> {
         if self.has_message_attachments {
-            let _ = self.conn.execute(
+            if let Err(e) = self.conn.execute(
                 "UPDATE message_attachments
                  SET path = ?3, localKey = ?4, plaintextHash = ?5, version = 2, size = ?6, pending = 0
                  WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment' AND orderInMessage = ?2",
                 params![message_id, order_in_message, rel_path, local_key_b64, plaintext_hash_b64, size as i64],
-            );
+            ) {
+                log::warn!("update_attachment_local SQL update failed for {message_id}[{order_in_message}]: {e}");
+            }
         }
         if let Some(mut msg) = self.get_message_raw(message_id)
             && let Some(arr) = msg.get_mut("attachments").and_then(Value::as_array_mut)
@@ -1139,7 +1228,7 @@ impl SignalDb {
             att.insert("version".into(), json!(2));
             att.insert("pending".into(), json!(false));
             att.insert("size".into(), json!(size));
-            let _ = self.save_message(&msg, false);
+            let _ = self.update_message_json(message_id, &msg, false);
         }
         Ok(())
     }
@@ -1704,6 +1793,7 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
             digest TEXT,
             key TEXT,
             version INTEGER,
+            pending INTEGER DEFAULT 0,
             transitCdnKey TEXT,
             transitCdnNumber INTEGER,
             thumbnailPath TEXT,

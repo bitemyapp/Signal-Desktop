@@ -1,6 +1,6 @@
 //! Elm state model and message definitions for Aizu (native Signal client for Aizome).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -285,6 +285,7 @@ pub enum Msg {
         result: Result<PathBuf, String>,
     },
     OpenExternalUrl(String),
+    OpenLocalFile(PathBuf),
 
     // 1:1 Voice & Video Calls
     StartAudioCall(String),
@@ -335,6 +336,8 @@ pub struct AizuState {
     pub socket_status: SocketStatusSnapshot,
     pub core_metrics: Option<CoreMetrics>,
     pub active_call: Option<WireCallState>,
+    pub call_starting: bool,
+    pub ended_call_ids: HashSet<u64>,
     pub remote_video_frame: Option<Image>,
     pub local_video_frame: Option<Image>,
     pub video_call_expanded: bool,
@@ -372,7 +375,6 @@ pub struct AizuState {
     pub overlay: Overlay,
     pub status_banner: Option<(String, bool)>,
     pub media_cache: MediaCache,
-    pub resolved_files: HashMap<String, PathBuf>,
     pub window_focused: bool,
     pub sidebar_width: f64,
     pub demo_next_msg_id: u64,
@@ -392,6 +394,8 @@ impl AizuState {
             socket_status: SocketStatusSnapshot::default(),
             core_metrics: None,
             active_call: None,
+            call_starting: false,
+            ended_call_ids: HashSet::new(),
             remote_video_frame: None,
             local_video_frame: None,
             video_call_expanded: false,
@@ -423,7 +427,6 @@ impl AizuState {
             overlay: Overlay::None,
             status_banner: None,
             media_cache: MediaCache::new(192),
-            resolved_files: HashMap::new(),
             window_focused: true,
             sidebar_width: 284.0,
             demo_next_msg_id: 1000,

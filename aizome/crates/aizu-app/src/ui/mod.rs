@@ -677,7 +677,7 @@ fn view_lightbox(
     let open_btn: Element<Msg> = if let Some(p) = file_path {
         button("Open Externally")
             .icon(Icon::ExternalLink)
-            .on_press(Msg::OpenExternalUrl(format!("file://{}", p.display())))
+            .on_press(Msg::OpenLocalFile(p.to_path_buf()))
             .into()
     } else {
         space(0.0)

@@ -82,23 +82,50 @@ unsafe extern "C" fn tok_tokenize(
         return ffi::SQLITE_OK;
     }
     let bytes = unsafe { std::slice::from_raw_parts(p_text as *const u8, n_text as usize) };
-    let text = String::from_utf8_lossy(bytes);
-
     let mut token_start: Option<usize> = None;
     let mut token_buf = String::new();
+    let mut base_off = 0usize;
 
-    for (idx, ch) in text.char_indices() {
-        let is_word = ch.is_alphanumeric() || ch == '_' || ch == '\'';
-        if is_word {
-            if token_start.is_none() {
-                token_start = Some(idx);
+    // Walk raw UTF-8 chunks so `i_start` and `i_end` always match exact byte offsets
+    // within `0..=bytes.len()`, even if invalid UTF-8 bytes are present.
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        for (rel_idx, ch) in valid.char_indices() {
+            let idx = base_off + rel_idx;
+            let is_word = ch.is_alphanumeric() || ch == '_' || ch == '\'';
+            if is_word {
+                if token_start.is_none() {
+                    token_start = Some(idx);
+                    token_buf.clear();
+                }
+                for lc in ch.to_lowercase() {
+                    token_buf.push(lc);
+                }
+            } else if let Some(start) = token_start.take() {
+                if !token_buf.is_empty() {
+                    let rc = unsafe {
+                        x_token(
+                            p_ctx,
+                            0,
+                            token_buf.as_ptr() as *const c_char,
+                            token_buf.len() as c_int,
+                            start as c_int,
+                            idx as c_int,
+                        )
+                    };
+                    if rc != ffi::SQLITE_OK {
+                        return rc;
+                    }
+                }
                 token_buf.clear();
             }
-            for lc in ch.to_lowercase() {
-                token_buf.push(lc);
-            }
-        } else if let Some(start) = token_start.take() {
-            if !token_buf.is_empty() {
+        }
+        base_off += valid.len();
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            if let Some(start) = token_start.take()
+                && !token_buf.is_empty()
+            {
                 let rc = unsafe {
                     x_token(
                         p_ctx,
@@ -106,14 +133,15 @@ unsafe extern "C" fn tok_tokenize(
                         token_buf.as_ptr() as *const c_char,
                         token_buf.len() as c_int,
                         start as c_int,
-                        idx as c_int,
+                        base_off as c_int,
                     )
                 };
                 if rc != ffi::SQLITE_OK {
                     return rc;
                 }
+                token_buf.clear();
             }
-            token_buf.clear();
+            base_off += invalid.len();
         }
     }
 
@@ -127,7 +155,7 @@ unsafe extern "C" fn tok_tokenize(
                 token_buf.as_ptr() as *const c_char,
                 token_buf.len() as c_int,
                 start as c_int,
-                text.len() as c_int,
+                bytes.len() as c_int,
             )
         };
         if rc != ffi::SQLITE_OK {

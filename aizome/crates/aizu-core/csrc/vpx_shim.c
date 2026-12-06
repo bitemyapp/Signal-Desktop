@@ -7,6 +7,7 @@
  * to match across libvpx releases and CPU architectures.
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,7 +208,7 @@ int aizu_vp8_dec_decode(
     AizuVp8FrameCb cb,
     void *userdata)
 {
-    if (!dec || !data || len == 0 || !cb) {
+    if (!dec || !data || len == 0 || len > UINT_MAX || !cb) {
         return -1;
     }
     if (vpx_codec_decode(&dec->codec, data, (unsigned int)len, NULL, 0) != VPX_CODEC_OK) {
