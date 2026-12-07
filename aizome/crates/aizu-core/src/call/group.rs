@@ -1869,7 +1869,15 @@ async fn broadcast_group_call_update(
         ..Default::default()
     };
     if let Err(e) = net
-        .send_content_to_group_conversation(creds, &group.conversation_id, &content, ts, false, false)
+        .send_content_to_group_conversation(
+            creds,
+            &group.conversation_id,
+            &content,
+            ts,
+            false,
+            false,
+            libsignal_protocol::ContentHint::Default,
+        )
         .await
     {
         log::warn!("GroupCallUpdate broadcast failed: {e}");

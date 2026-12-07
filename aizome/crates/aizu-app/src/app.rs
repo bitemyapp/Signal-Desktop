@@ -1239,8 +1239,10 @@ impl Program for AizuApp {
                                         &mentions,
                                     )
                                     .map_err(|e| e.to_string());
-                                for tp in temp_paths {
-                                    let _ = fs::remove_file(tp);
+                                if res.is_ok() {
+                                    for tp in temp_paths {
+                                        let _ = fs::remove_file(tp);
+                                    }
                                 }
                                 Msg::MessageSent { conversation_id: cid_clone, result: res }
                             });

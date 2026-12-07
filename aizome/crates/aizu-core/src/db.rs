@@ -161,6 +161,27 @@ pub struct StoredGroupEndorsements {
     pub member_endorsements: HashMap<String, Vec<u8>>,
 }
 
+/// Signal-Desktop `SEALED_SENDER` enum (`ts/types/SealedSender.std.ts`):
+/// `0 = UNKNOWN`, `1 = ENABLED`, `2 = DISABLED`, `3 = UNRESTRICTED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedSenderMode {
+    Unknown = 0,
+    Enabled = 1,
+    Disabled = 2,
+    Unrestricted = 3,
+}
+
+impl SealedSenderMode {
+    pub fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Enabled,
+            2 => Self::Disabled,
+            3 => Self::Unrestricted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Stored identity key row from `identityKeys`.
 #[derive(Clone, Debug)]
 pub struct StoredIdentityRow {
@@ -268,13 +289,90 @@ pub struct SignalDb {
     has_message_attachments: bool,
     has_messages_fts: bool,
     message_cols: HashSet<String>,
+    convo_cols: HashSet<String>,
+    read_only: bool,
+    /// Exclusive advisory file lock held while this writable `SignalDb` is open, preventing
+    /// concurrent Aizu processes (including `--isolated`) from racing on sender keys / ratchets.
+    _writer_lock: Option<fs::File>,
+}
+
+/// Refuse concurrent writable access when Signal-Desktop or another writable Aizu process
+/// holds the same Signal profile directory (preventing sender-key IV/message-key reuse).
+fn acquire_profile_writer_lock(profile_dir: &Path) -> Result<fs::File, CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // 1. Check Electron/Signal-Desktop `SingletonLock` symlink (`<hostname>-<pid>`).
+        let singleton = profile_dir.join("SingletonLock");
+        if let Ok(target) = fs::read_link(&singleton)
+            && let Some(target_str) = target.to_str()
+            && let Some((lock_host, pid_str)) = target_str.rsplit_once('-')
+            && let Ok(pid) = pid_str.parse::<u32>()
+            && pid != std::process::id()
+        {
+            let mut host_buf = [0u8; 256];
+            let our_host = unsafe {
+                if libc::gethostname(host_buf.as_mut_ptr().cast(), host_buf.len()) == 0 {
+                    std::ffi::CStr::from_ptr(host_buf.as_ptr().cast())
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    String::new()
+                }
+            };
+            if !our_host.is_empty() && our_host == lock_host {
+                let proc_cmd = fs::read(format!("/proc/{pid}/cmdline")).ok();
+                if let Some(cmd_bytes) = proc_cmd {
+                    let cmd = String::from_utf8_lossy(&cmd_bytes);
+                    if !cmd.is_empty() && !cmd.contains("aizome-aizu") {
+                        return Err(core_err(format!(
+                            "Signal profile {} is currently open in Signal-Desktop (PID {pid}). Close Signal-Desktop before opening this profile in Aizu to prevent E2EE session/sender-key corruption.",
+                            profile_dir.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. Acquire non-blocking exclusive advisory flock on `<profile_dir>/.aizu-writer.lock`.
+        let lock_path = profile_dir.join(".aizu-writer.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| core_err(format!("open profile lock {}: {e}", lock_path.display())))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(core_err(format!(
+                "Signal profile {} is already open in another writable Aizu instance. Close the other instance first to prevent E2EE ratchet/sender-key corruption.",
+                profile_dir.display()
+            )));
+        }
+        return Ok(file);
+    }
+    #[cfg(not(unix))]
+    {
+        let lock_path = profile_dir.join(".aizu-writer.lock");
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| core_err(format!("open profile lock {}: {e}", lock_path.display())))
+    }
 }
 
 impl SignalDb {
-    /// Open (or bootstrap) `<profile_dir>/sql/db.sqlite` encrypted with `hex_key`.
+    /// Open (or bootstrap) `<profile_dir>/sql/db.sqlite` encrypted with `hex_key` for read-write use,
+    /// enforcing exclusive profile ownership so concurrent writers cannot reuse Sender Key iterations.
     pub fn open(profile_dir: &Path, hex_key: &SecretHexKey) -> Result<Self, CoreError> {
         let sql_dir = profile_dir.join("sql");
         fs::create_dir_all(&sql_dir).map_err(|e| core_err(format!("mkdir sql dir: {e}")))?;
+        let writer_lock = acquire_profile_writer_lock(profile_dir)?;
         let db_path = sql_dir.join("db.sqlite");
 
         let conn = Connection::open(&db_path)
@@ -327,6 +425,7 @@ impl SignalDb {
         let has_message_attachments = table_exists(&conn, "message_attachments");
         let has_messages_fts = table_exists(&conn, "messages_fts");
         let message_cols = table_columns(&conn, "messages");
+        let convo_cols = table_columns(&conn, "conversations");
 
         Ok(Self {
             conn,
@@ -334,7 +433,62 @@ impl SignalDb {
             has_message_attachments,
             has_messages_fts,
             message_cols,
+            convo_cols,
+            read_only: false,
+            _writer_lock: Some(writer_lock),
         })
+    }
+
+    /// Open `<profile_dir>/sql/db.sqlite` strictly read-only (`SQLITE_OPEN_READ_ONLY`) with zero
+    /// schema mutations, zero WAL checkpoints, and no writer lock — used by `--verify-core` so
+    /// verification can run cleanly even alongside an active Aizu GUI without mutating live state.
+    pub fn open_read_only(profile_dir: &Path, hex_key: &SecretHexKey) -> Result<Self, CoreError> {
+        let db_path = profile_dir.join("sql").join("db.sqlite");
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags)
+            .map_err(|e| core_err(format!("open read-only {}: {e}", db_path.display())))?;
+
+        let mut key_pragma = format!("PRAGMA key = \"x'{}'\";", hex_key.as_str());
+        let key_res = conn.execute_batch(&key_pragma);
+        unsafe {
+            for b in key_pragma.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        key_res.map_err(|e| core_err(format!("PRAGMA key failed: {e}")))?;
+
+        let verify: Result<i64, _> = conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0));
+        if let Err(err) = verify {
+            let msg = err.to_string();
+            return Err(CoreError::BadDatabaseKey {
+                code: "SQLITE_NOTADB".into(),
+                message: format!("SQLCipher unlock failed: {msg}"),
+            });
+        }
+        if let Err(err) = register_signal_tokenizer(&conn) {
+            log::warn!("signal_tokenizer registration note: {err}");
+        }
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;");
+
+        let has_message_attachments = table_exists(&conn, "message_attachments");
+        let has_messages_fts = table_exists(&conn, "messages_fts");
+        let message_cols = table_columns(&conn, "messages");
+        let convo_cols = table_columns(&conn, "conversations");
+
+        Ok(Self {
+            conn,
+            profile_dir: profile_dir.to_path_buf(),
+            has_message_attachments,
+            has_messages_fts,
+            message_cols,
+            convo_cols,
+            read_only: true,
+            _writer_lock: None,
+        })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn profile_dir(&self) -> &Path {
@@ -342,7 +496,9 @@ impl SignalDb {
     }
 
     pub fn close_clean(&self) {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        if !self.read_only {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -365,6 +521,13 @@ impl SignalDb {
         self.conn
             .execute("INSERT OR REPLACE INTO items (id, json) VALUES (?1, ?2)", params![id, raw])
             .map_err(|e| core_err(format!("put_item({id}): {e}")))?;
+        Ok(())
+    }
+
+    pub fn remove_item(&self, id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM items WHERE id = ?1", [id])
+            .map_err(|e| core_err(format!("remove_item({id}): {e}")))?;
         Ok(())
     }
 
@@ -767,6 +930,7 @@ impl SignalDb {
         master_key_b64: &str,
         title: &str,
         member_acis: &[String],
+        pending_member_acis: &[String],
     ) -> Result<String, CoreError> {
         if let Some(id) = self.find_conversation_id_by_group_id(group_id_b64) {
             return Ok(id);
@@ -783,6 +947,15 @@ impl SignalDb {
                 })
             })
             .collect();
+        let pending_members_v2: Vec<Value> = pending_member_acis
+            .iter()
+            .map(|aci| {
+                json!({
+                    "aci": aci.to_lowercase(),
+                    "role": 1,
+                })
+            })
+            .collect();
         let obj = json!({
             "id": cid,
             "type": "group",
@@ -792,6 +965,7 @@ impl SignalDb {
             "masterKey": master_key_b64,
             "name": title,
             "membersV2": members_v2,
+            "pendingMembersV2": pending_members_v2,
             "active_at": now,
             "timestamp": now,
             "color": "ultramarine",
@@ -863,23 +1037,65 @@ impl SignalDb {
     /// Securely delete local encrypted attachment blobs referenced by `msg` from `attachments.noindex`.
     pub fn delete_message_attachment_files(&self, msg: &Value) {
         let att_root = self.profile_dir().join("attachments.noindex");
-        if let Some(atts) = msg.get("attachments").and_then(Value::as_array) {
-            for att in atts {
-                if let Some(rel) = att.get("path").and_then(Value::as_str)
-                    && let Some(full) = crate::crypto::safe_join_inside(&att_root, rel)
-                {
-                    let _ = fs::remove_file(full);
-                }
-                if let Some(trel) = att
-                    .get("thumbnail")
-                    .and_then(|t| t.get("path"))
-                    .and_then(Value::as_str)
-                    && let Some(full) = crate::crypto::safe_join_inside(&att_root, trel)
-                {
-                    let _ = fs::remove_file(full);
-                }
+        let mut att_vals: Vec<Value> = msg
+            .get("attachments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(mid) = msg.get("id").and_then(Value::as_str) {
+            let norm = self.load_attachments_for_messages(&[mid.to_owned()]);
+            if let Some(list) = norm.get(mid) {
+                att_vals.extend(list.iter().cloned());
             }
         }
+        for att in &att_vals {
+            if let Some(rel) = att.get("path").and_then(Value::as_str)
+                && let Some(full) = crate::crypto::safe_join_inside(&att_root, rel)
+            {
+                let _ = fs::remove_file(full);
+            }
+            if let Some(trel) = att
+                .get("thumbnail")
+                .and_then(|t| t.get("path"))
+                .and_then(Value::as_str)
+                && let Some(full) = crate::crypto::safe_join_inside(&att_root, trel)
+            {
+                let _ = fs::remove_file(full);
+            }
+        }
+    }
+
+    pub fn is_service_id_blocked(&self, service_id: &str) -> bool {
+        let norm = normalize_service_id(service_id);
+        let convo = self
+            .find_conversation_id_by_service_id(&norm)
+            .and_then(|cid| self.get_conversation_raw(&cid));
+        self.is_sender_blocked(&norm, convo.as_ref())
+    }
+
+    /// Record Signal-Desktop's `unregisteredTimestamp` on a contact conversation when the Signal
+    /// server confirms HTTP 404 (`ServiceIdNotFound` / `unregistered_ids`).
+    pub fn mark_service_id_unregistered(&self, service_id: &str) {
+        if self.read_only {
+            return;
+        }
+        let norm = normalize_service_id(service_id);
+        if let Some(cid) = self.find_conversation_id_by_service_id(&norm)
+            && let Some(mut raw) = self.get_conversation_raw(&cid)
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.insert("unregisteredTimestamp".into(), json!(now_ms()));
+            let _ = self.upsert_conversation_raw(&cid, &raw);
+        }
+    }
+
+    /// Check whether a contact conversation has been marked unregistered (`unregisteredTimestamp`).
+    pub fn is_service_id_unregistered(&self, service_id: &str) -> bool {
+        let norm = normalize_service_id(service_id);
+        self.find_conversation_id_by_service_id(&norm)
+            .and_then(|cid| self.get_conversation_raw(&cid))
+            .and_then(|c| c.get("unregisteredTimestamp").and_then(Value::as_u64))
+            .is_some_and(|ts| ts > 0)
     }
 
     /// Check whether `source_sid` (and optional conversation row) is blocked under either
@@ -1058,21 +1274,66 @@ impl SignalDb {
         let ctype = val.get("type").and_then(Value::as_str);
         let name = val.get("name").and_then(Value::as_str);
         let profile_name = val.get("profileName").and_then(Value::as_str);
+        // Keep Signal-Desktop's denormalized space-separated `members` column in sync when present.
+        let members_col: Option<String> = if ctype == Some("group") && self.convo_cols.contains("members") {
+            let mut list: Vec<String> = val
+                .get("membersV2")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    m.get("aci")
+                        .or_else(|| m.get("serviceId"))
+                        .and_then(Value::as_str)
+                        .map(normalize_service_id)
+                })
+                .collect();
+            if list.is_empty() {
+                list = val
+                    .get("members")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(normalize_service_id)
+                    .collect();
+            }
+            (!list.is_empty()).then(|| list.join(" "))
+        } else {
+            None
+        };
 
-        let updated = self
-            .conn
-            .execute(
-                "UPDATE conversations SET json = ?2, active_at = ?3, type = ?4, name = ?5, profileName = ?6 WHERE id = ?1",
-                params![id, raw, active_at, ctype, name, profile_name],
-            )
-            .map_err(|e| core_err(format!("update conversation: {e}")))?;
-        if updated == 0 {
+        let updated = if self.convo_cols.contains("members") {
             self.conn
                 .execute(
-                    "INSERT INTO conversations (id, json, active_at, type, name, profileName) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "UPDATE conversations SET json = ?2, active_at = ?3, type = ?4, name = ?5, profileName = ?6, members = COALESCE(?7, members) WHERE id = ?1",
+                    params![id, raw, active_at, ctype, name, profile_name, members_col],
+                )
+                .map_err(|e| core_err(format!("update conversation: {e}")))?
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE conversations SET json = ?2, active_at = ?3, type = ?4, name = ?5, profileName = ?6 WHERE id = ?1",
                     params![id, raw, active_at, ctype, name, profile_name],
                 )
-                .map_err(|e| core_err(format!("insert conversation: {e}")))?;
+                .map_err(|e| core_err(format!("update conversation: {e}")))?
+        };
+        if updated == 0 {
+            if self.convo_cols.contains("members") {
+                self.conn
+                    .execute(
+                        "INSERT INTO conversations (id, json, active_at, type, name, profileName, members) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![id, raw, active_at, ctype, name, profile_name, members_col],
+                    )
+                    .map_err(|e| core_err(format!("insert conversation: {e}")))?;
+            } else {
+                self.conn
+                    .execute(
+                        "INSERT INTO conversations (id, json, active_at, type, name, profileName) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![id, raw, active_at, ctype, name, profile_name],
+                    )
+                    .map_err(|e| core_err(format!("insert conversation: {e}")))?;
+            }
         }
         Ok(())
     }
@@ -1413,32 +1674,97 @@ impl SignalDb {
     ) -> Result<WireMessage, CoreError> {
         let raw_json = serde_json::to_string(msg).map_err(|e| core_err(e.to_string()))?;
         let body = msg.get("body").and_then(Value::as_str);
+        let exp_start = msg.get("expirationStartTimestamp").and_then(Value::as_i64);
+        let expire_timer = msg.get("expireTimer").and_then(Value::as_i64).unwrap_or(0);
+        let expires_at = match exp_start {
+            Some(s) if s > 0 && expire_timer > 0 => Some(s.saturating_add(expire_timer.saturating_mul(1000))),
+            _ => None,
+        };
+        let is_view_once: i64 = if msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        let has_errors: i64 = if msg
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            1
+        } else {
+            0
+        };
 
+        let mut sets: Vec<String> = vec!["json = ?2".into(), "body = ?3".into()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![
+            id.to_owned().into(),
+            raw_json.into(),
+            opt_str_val(body),
+        ];
+        if self.message_cols.contains("expirationStartTimestamp") {
+            vals.push(opt_i64_val(exp_start));
+            sets.push(format!("expirationStartTimestamp = ?{}", vals.len()));
+        }
+        if self.message_cols.contains("expires_at") {
+            vals.push(opt_i64_val(expires_at));
+            sets.push(format!("expires_at = ?{}", vals.len()));
+        }
+        if self.message_cols.contains("isViewOnce") {
+            vals.push(is_view_once.into());
+            sets.push(format!("isViewOnce = ?{}", vals.len()));
+        }
+        if self.message_cols.contains("hasErrors") {
+            vals.push(has_errors.into());
+            sets.push(format!("hasErrors = ?{}", vals.len()));
+        }
         if clear_attachments {
-            let mut sets = vec!["json = ?2", "body = ?3"];
             if self.message_cols.contains("hasAttachments") {
-                sets.push("hasAttachments = 0");
+                sets.push("hasAttachments = 0".into());
             }
             if self.message_cols.contains("hasVisualMediaAttachments") {
-                sets.push("hasVisualMediaAttachments = 0");
+                sets.push("hasVisualMediaAttachments = 0".into());
             }
             if self.message_cols.contains("hasFileAttachments") {
-                sets.push("hasFileAttachments = 0");
+                sets.push("hasFileAttachments = 0".into());
             }
-            let sql = format!("UPDATE messages SET {} WHERE id = ?1", sets.join(", "));
-            self.conn
-                .execute(&sql, params![id, raw_json, body])
-                .map_err(|e| core_err(format!("update_message_json: {e}")))?;
-            if self.has_message_attachments {
-                let _ = self.conn.execute(
-                    "DELETE FROM message_attachments WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment'",
-                    [id],
-                );
+        }
+        let sql = format!("UPDATE messages SET {} WHERE id = ?1", sets.join(", "));
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(vals.iter()))
+            .map_err(|e| core_err(format!("update_message_json: {e}")))?;
+
+        if clear_attachments && self.has_message_attachments {
+            let _ = self.conn.execute(
+                "DELETE FROM message_attachments WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment'",
+                [id],
+            );
+        }
+
+        // Keep sidebar `lastMessageStatus` in sync when updating the conversation's latest outgoing message.
+        if let Some(cid) = msg.get("conversationId").and_then(Value::as_str)
+            && msg.get("type").and_then(Value::as_str) == Some("outgoing")
+            && let Some(new_status) = compute_message_status(msg)
+        {
+            let latest_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM messages WHERE conversationId = ?1 ORDER BY received_at DESC, rowid DESC LIMIT 1",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if latest_id.as_deref() == Some(id)
+                && let Some(mut convo) = self.get_conversation_raw(cid)
+                && let Some(obj) = convo.as_object_mut()
+            {
+                let status_str = status_to_str(new_status);
+                if obj.get("lastMessageStatus").and_then(Value::as_str) != Some(status_str) {
+                    obj.insert("lastMessageStatus".into(), Value::String(status_str.into()));
+                    let _ = self.upsert_conversation_raw(cid, &convo);
+                }
             }
-        } else {
-            self.conn
-                .execute("UPDATE messages SET json = ?2, body = ?3 WHERE id = ?1", params![id, raw_json, body])
-                .map_err(|e| core_err(format!("update_message_json: {e}")))?;
         }
 
         // Return freshly parsed WireMessage (preserving real `message_attachments` rows).
@@ -1446,42 +1772,124 @@ impl SignalDb {
             .ok_or_else(|| core_err(format!("update_message_json: message {id} disappeared")))
     }
 
+    /// Merge send completion (`sent` or `errors`, plus `expirationStartTimestamp` on success)
+    /// into the **latest** persisted DB row so concurrent delivery/read receipts are never clobbered.
+    pub fn finalize_outgoing_message_send(
+        &self,
+        id: &str,
+        sent_ok: bool,
+        err_text: Option<&str>,
+        delivered_outcomes: &[(String, bool)],
+        expire_timer: u32,
+        now: u64,
+    ) -> Result<WireMessage, CoreError> {
+        let mut msg = self
+            .get_message_raw(id)
+            .ok_or_else(|| core_err(format!("finalize_outgoing_message_send: missing {id}")))?;
+        if let Some(obj) = msg.as_object_mut() {
+            if !delivered_outcomes.is_empty() {
+                let mut sent_to: Vec<String> = obj
+                    .get("sent_to")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(normalize_service_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut unid: Vec<String> = obj
+                    .get("unidentifiedDeliveries")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(normalize_service_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (sid, is_unid) in delivered_outcomes {
+                    let norm = normalize_service_id(sid);
+                    if !sent_to.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                        sent_to.push(norm.clone());
+                    }
+                    if *is_unid && !unid.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                        unid.push(norm);
+                    }
+                }
+                obj.insert("sent_to".into(), json!(sent_to));
+                if !unid.is_empty() {
+                    obj.insert("unidentifiedDeliveries".into(), json!(unid));
+                }
+            }
+            if sent_ok {
+                obj.insert("sent".into(), json!(true));
+                obj.remove("errors");
+                obj.remove("aizuRetryAudience");
+                if expire_timer > 0 {
+                    obj.insert("expirationStartTimestamp".into(), json!(now));
+                }
+            } else {
+                let text = err_text.unwrap_or("Message failed to send");
+                obj.insert("sent".into(), json!(false));
+                obj.insert("errors".into(), json!([{ "message": text }]));
+            }
+        }
+        self.update_message_json(id, &msg, false)
+    }
+
     /// Convert stale outgoing messages left in `MessageStatus::Sending` by a previous interrupted
     /// session (e.g., crash or kill mid-send) into retryable `Error` messages so they never remain
-    /// permanently stuck with a clock icon. Only touches rows older than `min_age_ms`.
+    /// permanently stuck with a clock icon. Paginates across all outgoing rows older than `min_age_ms`
+    /// and hydrates SQL columns so messages whose JSON omitted `type` are handled properly.
     pub fn mark_interrupted_sending_messages_as_failed(&self, min_age_ms: u64) -> Result<usize, CoreError> {
-        let cutoff = now_ms().saturating_sub(min_age_ms);
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, json FROM messages \
-                 WHERE received_at IS NOT NULL AND received_at <= ?1 \
-                 ORDER BY received_at DESC LIMIT 500",
-            )
-            .map_err(|e| core_err(format!("scan interrupted sending: {e}")))?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([cutoff as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| core_err(format!("query interrupted sending: {e}")))?
-            .flatten()
-            .collect();
-        drop(stmt);
-
+        if self.read_only {
+            return Ok(0);
+        }
+        let cutoff = now_ms().saturating_sub(min_age_ms) as i64;
+        let select_cols = self.message_select_columns();
+        let sql = format!(
+            "SELECT {select_cols} FROM messages \
+             WHERE COALESCE(type, json_extract(json, '$.type')) = 'outgoing' \
+               AND received_at IS NOT NULL AND received_at <= ?1 \
+               AND (received_at < ?2 OR (received_at = ?2 AND id < ?3)) \
+             ORDER BY received_at DESC, id DESC LIMIT 200"
+        );
+        let mut cursor_ts = i64::MAX;
+        let mut cursor_id = String::from("\u{10ffff}");
         let mut recovered = 0usize;
-        for (id, raw_str) in rows {
-            let Ok(mut msg) = serde_json::from_str::<Value>(&raw_str) else {
-                continue;
-            };
-            if compute_message_status(&msg) != Some(MessageStatus::Sending) {
-                continue;
+
+        loop {
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| core_err(format!("scan interrupted sending: {e}")))?;
+            let batch: Vec<Value> = stmt
+                .query_map(params![cutoff, cursor_ts, cursor_id], |r| Ok(self.hydrate_message_row(r)))
+                .map_err(|e| core_err(format!("query interrupted sending: {e}")))?
+                .flatten()
+                .collect();
+            drop(stmt);
+            if batch.is_empty() {
+                break;
             }
-            if let Some(obj) = msg.as_object_mut() {
-                obj.insert(
-                    "errors".into(),
-                    json!([{ "message": "Send was interrupted before completion — click Retry to resend" }]),
-                );
-            }
-            if self.update_message_json(&id, &msg, false).is_ok() {
-                recovered += 1;
+            for mut msg in batch {
+                let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                let ts = msg.get("received_at").and_then(Value::as_i64).unwrap_or(0);
+                cursor_ts = ts;
+                cursor_id = id.clone();
+                if id.is_empty() || compute_message_status(&msg) != Some(MessageStatus::Sending) {
+                    continue;
+                }
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert(
+                        "errors".into(),
+                        json!([{ "message": "Send was interrupted before completion — click Retry to resend" }]),
+                    );
+                }
+                if self.update_message_json(&id, &msg, false).is_ok() {
+                    recovered += 1;
+                }
             }
         }
         Ok(recovered)
@@ -1527,6 +1935,25 @@ impl SignalDb {
         };
         let has_file: i64 = if has_atts == 1 && has_visual == 0 { 1 } else { 0 };
 
+        let is_view_once: i64 = if msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false) {
+            1
+        } else {
+            0
+        };
+        let has_errors: i64 = if msg
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            1
+        } else {
+            0
+        };
+        let expires_at = match (exp_start, expire_timer) {
+            (Some(s), Some(t)) if s > 0 && t > 0 => Some(s.saturating_add(t.saturating_mul(1000))),
+            _ => None,
+        };
+
         // Build dynamic INSERT OR REPLACE using only columns that exist on this DB.
         let candidates: Vec<(&str, rusqlite::types::Value)> = vec![
             ("id", id.to_owned().into()),
@@ -1542,6 +1969,9 @@ impl SignalDb {
             ("sourceDevice", opt_i64_val(source_dev)),
             ("expireTimer", opt_i64_val(expire_timer)),
             ("expirationStartTimestamp", opt_i64_val(exp_start)),
+            ("expires_at", opt_i64_val(expires_at)),
+            ("isViewOnce", is_view_once.into()),
+            ("hasErrors", has_errors.into()),
             ("serverTimestamp", opt_i64_val(server_ts)),
             ("serverGuid", opt_str_val(server_guid)),
             ("readStatus", read_status.into()),
@@ -1812,54 +2242,72 @@ impl SignalDb {
     }
 
     pub fn get_attachment_record(&self, message_id: &str, index: usize) -> Option<AttachmentRecord> {
-        let msg = self.get_message_raw(message_id)?;
-        let cid = msg.get("conversationId")?.as_str()?.to_owned();
-        let att_map = self.load_attachments_for_messages(&[message_id.to_owned()]);
-        let att_val = att_map
-            .get(message_id)
-            .and_then(|v| v.get(index))
-            .or_else(|| msg.get("attachments").and_then(Value::as_array).and_then(|a| a.get(index)))?;
+        self.get_all_attachment_records(message_id)
+            .into_iter()
+            .nth(index)
+    }
 
-        Some(AttachmentRecord {
-            message_id: message_id.to_owned(),
-            conversation_id: cid,
-            index,
-            order_in_message: att_val
-                .get("orderInMessage")
-                .and_then(Value::as_i64)
-                .unwrap_or(index as i64),
-            content_type: att_val
-                .get("contentType")
-                .and_then(Value::as_str)
-                .unwrap_or("application/octet-stream")
-                .to_owned(),
-            file_name: att_val.get("fileName").and_then(Value::as_str).map(ToOwned::to_owned),
-            size: to_u64(att_val.get("size")).unwrap_or(0),
-            path: att_val.get("path").and_then(Value::as_str).map(ToOwned::to_owned),
-            local_key: att_val.get("localKey").and_then(Value::as_str).map(ToOwned::to_owned),
-            version: to_u32(att_val.get("version")),
-            thumbnail_path: att_val
-                .get("thumbnail")
-                .and_then(|t| t.get("path"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            thumbnail_local_key: att_val
-                .get("thumbnail")
-                .and_then(|t| t.get("localKey"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            thumbnail_version: att_val.get("thumbnail").and_then(|t| to_u32(t.get("version"))),
-            thumbnail_size: att_val.get("thumbnail").and_then(|t| to_u64(t.get("size"))),
-            cdn_key: att_val
-                .get("cdnKey")
-                .or_else(|| att_val.get("transitCdnKey"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            cdn_number: to_u32(att_val.get("cdnNumber").or_else(|| att_val.get("transitCdnNumber"))),
-            key_b64: att_val.get("key").and_then(Value::as_str).map(ToOwned::to_owned),
-            digest_b64: att_val.get("digest").and_then(Value::as_str).map(ToOwned::to_owned),
-            pending: att_val.get("pending").and_then(Value::as_bool).unwrap_or(false),
-        })
+    /// Return all attachment records for `message_id`, preferring Signal-Desktop's normalized
+    /// `message_attachments` table (when present) and falling back to legacy JSON `attachments`.
+    pub fn get_all_attachment_records(&self, message_id: &str) -> Vec<AttachmentRecord> {
+        let Some(msg) = self.get_message_raw(message_id) else {
+            return Vec::new();
+        };
+        let Some(cid) = msg.get("conversationId").and_then(Value::as_str).map(ToOwned::to_owned) else {
+            return Vec::new();
+        };
+        let att_map = self.load_attachments_for_messages(&[message_id.to_owned()]);
+        let list: Vec<Value> = match att_map.get(message_id) {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => msg
+                .get("attachments")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        list.iter()
+            .enumerate()
+            .map(|(index, att_val)| AttachmentRecord {
+                message_id: message_id.to_owned(),
+                conversation_id: cid.clone(),
+                index,
+                order_in_message: att_val
+                    .get("orderInMessage")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(index as i64),
+                content_type: att_val
+                    .get("contentType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned(),
+                file_name: att_val.get("fileName").and_then(Value::as_str).map(ToOwned::to_owned),
+                size: to_u64(att_val.get("size")).unwrap_or(0),
+                path: att_val.get("path").and_then(Value::as_str).map(ToOwned::to_owned),
+                local_key: att_val.get("localKey").and_then(Value::as_str).map(ToOwned::to_owned),
+                version: to_u32(att_val.get("version")),
+                thumbnail_path: att_val
+                    .get("thumbnail")
+                    .and_then(|t| t.get("path"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                thumbnail_local_key: att_val
+                    .get("thumbnail")
+                    .and_then(|t| t.get("localKey"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                thumbnail_version: att_val.get("thumbnail").and_then(|t| to_u32(t.get("version"))),
+                thumbnail_size: att_val.get("thumbnail").and_then(|t| to_u64(t.get("size"))),
+                cdn_key: att_val
+                    .get("cdnKey")
+                    .or_else(|| att_val.get("transitCdnKey"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                cdn_number: to_u32(att_val.get("cdnNumber").or_else(|| att_val.get("transitCdnNumber"))),
+                key_b64: att_val.get("key").and_then(Value::as_str).map(ToOwned::to_owned),
+                digest_b64: att_val.get("digest").and_then(Value::as_str).map(ToOwned::to_owned),
+                pending: att_val.get("pending").and_then(Value::as_bool).unwrap_or(false),
+            })
+            .collect()
     }
 
     pub fn update_attachment_local(
@@ -2359,31 +2807,71 @@ impl SignalDb {
         out
     }
 
-    /// Resolve a contact's 16-byte Sealed Sender `UnidentifiedAccessKey` from `conversations.json`
-    /// (`accessKey` or derived from `profileKey` via `zkgroup::profiles::ProfileKey::derive_access_key`).
-    /// Returns `None` if `sealedSender` is explicitly disabled (`0`) or no key material is present.
-    pub fn contact_access_key(&self, service_id: &str) -> Option<[u8; 16]> {
-        let cid = self.find_conversation_id_by_service_id(service_id)?;
-        let convo = self.get_conversation_raw(&cid)?;
-        // Signal-Desktop SEALED_SENDER enum: 0 = DISABLED, 1 = ENABLED, 2 = UNKNOWN, 3 = UNRESTRICTED.
-        if convo.get("sealedSender").and_then(Value::as_i64) == Some(0) {
-            return None;
+    /// Resolve a contact's Signal-Desktop `SealedSenderMode` (`0=UNKNOWN, 1=ENABLED, 2=DISABLED,
+    /// 3=UNRESTRICTED`) and optional 16-byte `UnidentifiedAccessKey` (`accessKey` or derived from
+    /// 32-byte `profileKey` via `zkgroup::profiles::ProfileKey::derive_access_key`).
+    pub fn contact_sealed_sender_info(&self, service_id: &str) -> (SealedSenderMode, Option<[u8; 16]>) {
+        let Some(cid) = self.find_conversation_id_by_service_id(service_id) else {
+            return (SealedSenderMode::Unknown, None);
+        };
+        let Some(convo) = self.get_conversation_raw(&cid) else {
+            return (SealedSenderMode::Unknown, None);
+        };
+        let mode = convo
+            .get("sealedSender")
+            .and_then(Value::as_i64)
+            .map(SealedSenderMode::from_i64)
+            .unwrap_or(SealedSenderMode::Unknown);
+        if mode == SealedSenderMode::Disabled {
+            return (mode, None);
         }
-        if let Some(ak_b64) = convo.get("accessKey").and_then(Value::as_str)
-            && let Ok(bytes) = B64.decode(ak_b64.trim())
-            && let Ok(arr) = <[u8; 16]>::try_from(bytes.as_slice())
+        if let Some(ak_val) = convo.get("accessKey")
+            && let Some(arr) = decode_fixed_bytes::<16>(ak_val)
         {
-            return Some(arr);
+            return (mode, Some(arr));
         }
         if let Some(pk_val) = convo.get("profileKey")
-            && let Some(pk_bytes) = decode_bytes_value(pk_val)
-                .or_else(|| pk_val.as_str().and_then(|s| hex::decode(s.trim()).ok()))
-            && let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes.as_slice())
+            && let Some(pk_arr) = decode_fixed_bytes::<32>(pk_val)
         {
             let pk = zkgroup::profiles::ProfileKey::create(pk_arr);
-            return Some(pk.derive_access_key());
+            return (mode, Some(pk.derive_access_key()));
         }
-        None
+        (mode, None)
+    }
+
+    /// Resolve a contact's 16-byte Sealed Sender `UnidentifiedAccessKey` (returns `None` if
+    /// `sealedSender == 2` (`DISABLED`) or no key material is present).
+    pub fn contact_access_key(&self, service_id: &str) -> Option<[u8; 16]> {
+        let (mode, ak) = self.contact_sealed_sender_info(service_id);
+        if mode == SealedSenderMode::Disabled {
+            None
+        } else {
+            ak
+        }
+    }
+
+    pub fn set_contact_sealed_sender_mode(
+        &self,
+        service_id: &str,
+        mode: SealedSenderMode,
+    ) -> Result<(), CoreError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let Some(cid) = self.find_conversation_id_by_service_id(service_id) else {
+            return Ok(());
+        };
+        let Some(mut convo) = self.get_conversation_raw(&cid) else {
+            return Ok(());
+        };
+        let new_val = mode as i64;
+        if convo.get("sealedSender").and_then(Value::as_i64) == Some(new_val) {
+            return Ok(());
+        }
+        if let Some(obj) = convo.as_object_mut() {
+            obj.insert("sealedSender".into(), json!(new_val));
+        }
+        self.upsert_conversation_raw(&cid, &convo)
     }
 
     pub fn load_sender_key_info(&self, conversation_id: &str) -> Option<SenderKeyInfo> {
@@ -2405,40 +2893,114 @@ impl SignalDb {
         self.upsert_conversation_raw(conversation_id, &convo)
     }
 
+    /// Remove `(service_id, device_id)` from `senderKeyInfo.memberDevices` on every group
+    /// conversation that contains that device, forcing our next group send to re-distribute SKDM
+    /// (called on incoming `DecryptionErrorMessage` or session archive).
+    pub fn remove_device_from_group_sender_key_info(
+        &self,
+        service_id: &str,
+        device_id: u32,
+    ) -> usize {
+        if self.read_only {
+            return 0;
+        }
+        let norm = normalize_service_id(service_id);
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, json FROM conversations WHERE type = 'group'")
+        else {
+            return 0;
+        };
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut updated = 0usize;
+        for (cid, raw_str) in rows {
+            let Ok(mut convo) = serde_json::from_str::<Value>(&raw_str) else {
+                continue;
+            };
+            let Some(sk_val) = convo.get("senderKeyInfo") else {
+                continue;
+            };
+            let Ok(mut info) = serde_json::from_value::<SenderKeyInfo>(sk_val.clone()) else {
+                continue;
+            };
+            let before = info.member_devices.len();
+            info.member_devices
+                .retain(|d| !(d.id == device_id && normalize_service_id(&d.service_id) == norm));
+            if info.member_devices.len() != before
+                && let Ok(new_val) = serde_json::to_value(&info)
+                && let Some(obj) = convo.as_object_mut()
+            {
+                obj.insert("senderKeyInfo".into(), new_val);
+                if self.upsert_conversation_raw(&cid, &convo).is_ok() {
+                    updated += 1;
+                }
+            }
+        }
+        updated
+    }
+
     pub fn load_group_send_endorsements(&self, group_id_b64: &str) -> Option<StoredGroupEndorsements> {
         if !table_exists(&self.conn, "groupSendCombinedEndorsement")
             || !table_exists(&self.conn, "groupSendMemberEndorsement")
         {
             return None;
         }
-        let (expiration, combined): (i64, Vec<u8>) = self
-            .conn
-            .query_row(
-                "SELECT expiration, endorsement FROM groupSendCombinedEndorsement WHERE groupId = ?1 LIMIT 1",
-                [group_id_b64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()??;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT memberAci, endorsement FROM groupSendMemberEndorsement WHERE groupId = ?1",
-            )
-            .ok()?;
-        let rows = stmt
-            .query_map([group_id_b64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
-            .ok()?;
-        let mut member_endorsements = HashMap::new();
-        for row in rows.flatten() {
-            member_endorsements.insert(normalize_service_id(&row.0), row.1);
+        // Read combined + member rows from one consistent SQLite snapshot and verify matching expirations.
+        let use_tx = self.conn.execute_batch("BEGIN DEFERRED").is_ok();
+        let result = (|| -> Option<StoredGroupEndorsements> {
+            let (expiration, combined): (i64, Vec<u8>) = self
+                .conn
+                .query_row(
+                    "SELECT expiration, endorsement FROM groupSendCombinedEndorsement WHERE groupId = ?1 LIMIT 1",
+                    [group_id_b64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()??;
+            if expiration <= 0 || combined.is_empty() {
+                return None;
+            }
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT memberAci, expiration, endorsement FROM groupSendMemberEndorsement WHERE groupId = ?1",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map([group_id_b64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })
+                .ok()?;
+            let mut member_endorsements = HashMap::new();
+            for row in rows {
+                let (aci, m_exp, blob) = row.ok()?;
+                if m_exp != expiration || blob.is_empty() {
+                    return None;
+                }
+                member_endorsements.insert(normalize_service_id(&aci), blob);
+            }
+            if member_endorsements.is_empty() {
+                return None;
+            }
+            Some(StoredGroupEndorsements {
+                group_id: group_id_b64.to_owned(),
+                expiration: expiration as u64,
+                combined_endorsement: combined,
+                member_endorsements,
+            })
+        })();
+        if use_tx {
+            let _ = self.conn.execute_batch("COMMIT");
         }
-        Some(StoredGroupEndorsements {
-            group_id: group_id_b64.to_owned(),
-            expiration: expiration.max(0) as u64,
-            combined_endorsement: combined,
-            member_endorsements,
-        })
+        result
     }
 
     pub fn replace_group_send_endorsements(
@@ -2493,8 +3055,9 @@ impl SignalDb {
     }
 
     /// Load a SenderKey record using Signal-Desktop's canonical `QualifiedAddress` key format
-    /// (`{ourServiceId}:{senderServiceId}.{deviceId}--{distributionId}`), falling back to legacy
-    /// unprefixed `{senderServiceId}.{deviceId}--{distributionId}` rows written by older Aizu builds.
+    /// (`{ourServiceId}:{senderServiceId}.{deviceId}--{distributionId}`) via indexed PRIMARY KEY
+    /// lookups, comparing `lastUpdatedDate` if a legacy unprefixed row also exists so newer state
+    /// is never shadowed by an older canonical row.
     pub fn load_sender_key(
         &self,
         our_sid: &str,
@@ -2505,27 +3068,42 @@ impl SignalDb {
         let our_norm = normalize_service_id(our_sid);
         let sender_norm = normalize_service_id(sender_sid);
         let dist_norm = distribution_id.trim().to_lowercase();
-        let canonical_sender = format!("{our_norm}:{sender_norm}.{device_id}");
-        let canonical_id = format!("{canonical_sender}--{dist_norm}");
-        let legacy_sender = format!("{sender_norm}.{device_id}");
-        let legacy_id = format!("{legacy_sender}--{dist_norm}");
-        self.conn
+        let canonical_id = format!("{our_norm}:{sender_norm}.{device_id}--{dist_norm}");
+        let legacy_id = format!("{sender_norm}.{device_id}--{dist_norm}");
+
+        let canonical: Option<(Vec<u8>, i64)> = self
+            .conn
             .query_row(
-                "SELECT data FROM senderKeys
-                 WHERE lower(id) = lower(?1)
-                    OR (lower(senderId) = lower(?2) AND lower(distributionId) = lower(?3))
-                    OR lower(id) = lower(?4)
-                    OR (lower(senderId) = lower(?5) AND lower(distributionId) = lower(?3))
-                 ORDER BY CASE
-                     WHEN lower(id) = lower(?1) OR lower(senderId) = lower(?2) THEN 0
-                     ELSE 1
-                 END, rowid DESC
-                 LIMIT 1",
-                params![canonical_id, canonical_sender, dist_norm, legacy_id, legacy_sender],
-                |r| r.get::<_, Vec<u8>>(0),
+                "SELECT data, COALESCE(lastUpdatedDate, 0) FROM senderKeys WHERE id = ?1 LIMIT 1",
+                [&canonical_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .ok()?
+            .ok()
+            .flatten();
+        let legacy: Option<(Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT data, COALESCE(lastUpdatedDate, 0) FROM senderKeys WHERE id = ?1 LIMIT 1",
+                [&legacy_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        match (canonical, legacy) {
+            (Some((c_data, c_ts)), Some((l_data, l_ts))) => {
+                if l_ts > c_ts {
+                    Some(l_data)
+                } else {
+                    Some(c_data)
+                }
+            }
+            (Some((c_data, _)), None) => Some(c_data),
+            (None, Some((l_data, _))) => Some(l_data),
+            (None, None) => None,
+        }
     }
 
     pub fn store_sender_key(
@@ -2541,21 +3119,14 @@ impl SignalDb {
         let dist_norm = distribution_id.trim().to_lowercase();
         let canonical_sender = format!("{our_norm}:{sender_norm}.{device_id}");
         let canonical_id = format!("{canonical_sender}--{dist_norm}");
-        let legacy_sender = format!("{sender_norm}.{device_id}");
-        let legacy_id = format!("{legacy_sender}--{dist_norm}");
+        let legacy_id = format!("{sender_norm}.{device_id}--{dist_norm}");
 
         self.conn
             .execute_batch("SAVEPOINT store_sk_sp")
             .map_err(|e| core_err(format!("store_sender_key savepoint: {e}")))?;
         let res: Result<(), rusqlite::Error> = (|| {
-            self.conn.execute(
-                "DELETE FROM senderKeys
-                 WHERE (lower(id) = lower(?1) OR lower(id) = lower(?2)
-                        OR ((lower(senderId) = lower(?3) OR lower(senderId) = lower(?4))
-                            AND lower(distributionId) = lower(?5)))
-                   AND id != ?1",
-                params![canonical_id, legacy_id, canonical_sender, legacy_sender, dist_norm],
-            )?;
+            self.conn
+                .execute("DELETE FROM senderKeys WHERE id = ?1", [&legacy_id])?;
             self.conn.execute(
                 "INSERT OR REPLACE INTO senderKeys (id, senderId, distributionId, data, lastUpdatedDate)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2589,17 +3160,12 @@ impl SignalDb {
         let our_norm = normalize_service_id(our_sid);
         let sender_norm = normalize_service_id(sender_sid);
         let dist_norm = distribution_id.trim().to_lowercase();
-        let canonical_sender = format!("{our_norm}:{sender_norm}.{device_id}");
-        let canonical_id = format!("{canonical_sender}--{dist_norm}");
-        let legacy_sender = format!("{sender_norm}.{device_id}");
-        let legacy_id = format!("{legacy_sender}--{dist_norm}");
+        let canonical_id = format!("{our_norm}:{sender_norm}.{device_id}--{dist_norm}");
+        let legacy_id = format!("{sender_norm}.{device_id}--{dist_norm}");
         self.conn
             .execute(
-                "DELETE FROM senderKeys
-                 WHERE lower(id) = lower(?1) OR lower(id) = lower(?2)
-                    OR ((lower(senderId) = lower(?3) OR lower(senderId) = lower(?4))
-                        AND lower(distributionId) = lower(?5))",
-                params![canonical_id, legacy_id, canonical_sender, legacy_sender, dist_norm],
+                "DELETE FROM senderKeys WHERE id = ?1 OR id = ?2",
+                params![canonical_id, legacy_id],
             )
             .map_err(|e| core_err(format!("remove_sender_key: {e}")))?;
         Ok(())
@@ -3658,6 +4224,24 @@ pub fn decode_bytes_value(v: &Value) -> Option<Vec<u8>> {
     None
 }
 
+/// Decode a fixed-length byte array (`N` bytes) from base64, JSON byte array, Node Buffer object,
+/// or hex string — validating length BEFORE accepting base64 so 2*N-char hex strings (which also
+/// happen to be valid base64 of length 3*N/2) correctly fall through to hex decoding!
+pub fn decode_fixed_bytes<const N: usize>(v: &Value) -> Option<[u8; N]> {
+    if let Some(bytes) = decode_bytes_value(v)
+        && let Ok(arr) = <[u8; N]>::try_from(bytes.as_slice())
+    {
+        return Some(arr);
+    }
+    if let Some(s) = v.as_str()
+        && let Ok(bytes) = hex::decode(s.trim())
+        && let Ok(arr) = <[u8; N]>::try_from(bytes.as_slice())
+    {
+        return Some(arr);
+    }
+    None
+}
+
 fn to_u64(v: Option<&Value>) -> Option<u64> {
     let v = v?;
     if let Some(n) = v.as_u64() {
@@ -4040,10 +4624,30 @@ mod tests {
             .collect();
         assert_eq!(sk_ids, vec![format!("{our}:{peer}.1--{dist}")]);
 
+        // 2b. When both canonical and legacy rows exist with different timestamps, load_sender_key picks newer.
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO senderKeys (id, senderId, distributionId, data, lastUpdatedDate)
+                 VALUES (?1, ?2, ?3, ?4, 100)",
+                params![format!("{our}:{peer}.1--{dist}"), format!("{our}:{peer}.1"), dist, b"older-canonical".as_slice()],
+            )
+            .expect("insert older canonical");
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO senderKeys (id, senderId, distributionId, data, lastUpdatedDate)
+                 VALUES (?1, ?2, ?3, ?4, 999)",
+                params![format!("{peer}.1--{dist}"), format!("{peer}.1"), dist, b"newer-legacy".as_slice()],
+            )
+            .expect("insert newer legacy");
+        assert_eq!(
+            db.load_sender_key(our, peer, 1, dist).as_deref(),
+            Some(b"newer-legacy".as_slice())
+        );
+
         db.remove_sender_key(our, peer, 1, dist).expect("remove sk");
         assert!(db.load_sender_key(our, peer, 1, dist).is_none());
 
-        // 3. GroupSendEndorsements table roundtrip & SenderKeyInfo roundtrip.
+        // 3. GroupSendEndorsements table roundtrip & mismatched-member-expiration rejection.
         let gid = B64.encode([0x77u8; 32]);
         db.replace_group_send_endorsements(
             &gid,
@@ -4057,17 +4661,27 @@ mod tests {
         assert_eq!(loaded.combined_endorsement, vec![0x01; 33]);
         assert_eq!(loaded.member_endorsements.get(peer).map(Vec::as_slice), Some([0x03; 33].as_slice()));
 
-        // 4. contact_access_key derives 16-byte access key from profileKey and respects sealedSender == 0.
+        // 4. contact_sealed_sender_info / contact_access_key:
+        //    Signal-Desktop enum: 0=UNKNOWN (allowed!), 1=ENABLED, 2=DISABLED (blocked!), 3=UNRESTRICTED.
+        //    Also verifies 64-char hex profileKey fallback works despite also being valid 48B base64.
         let cid = db.ensure_direct_conversation(peer, None).expect("convo");
         let mut raw = db.get_conversation_raw(&cid).expect("raw");
         let pk_bytes = [0x42u8; 32];
-        raw["profileKey"] = json!(B64.encode(pk_bytes));
-        db.upsert_conversation_raw(&cid, &raw).expect("save pk");
+        raw["profileKey"] = json!(hex::encode(pk_bytes));
+        raw["sealedSender"] = json!(0); // UNKNOWN -> must STILL derive access key!
+        db.upsert_conversation_raw(&cid, &raw).expect("save hex pk + unknown");
         let expected_ak = zkgroup::profiles::ProfileKey::create(pk_bytes).derive_access_key();
+        assert_eq!(db.contact_sealed_sender_info(peer), (SealedSenderMode::Unknown, Some(expected_ak)));
         assert_eq!(db.contact_access_key(peer), Some(expected_ak));
-        raw["sealedSender"] = json!(0);
-        db.upsert_conversation_raw(&cid, &raw).expect("disable sealed sender");
+        db.set_contact_sealed_sender_mode(peer, SealedSenderMode::Disabled).expect("disable sealed sender");
+        assert_eq!(db.contact_sealed_sender_info(peer), (SealedSenderMode::Disabled, None));
         assert_eq!(db.contact_access_key(peer), None);
+
+        // 5. Exclusive writer lock rejects a second writable open, while open_read_only succeeds!
+        assert!(SignalDb::open(dir.path(), &hex_key).is_err());
+        let ro = SignalDb::open_read_only(dir.path(), &hex_key).expect("open read-only alongside writer");
+        assert!(ro.is_read_only());
+        assert!(ro.load_group_send_endorsements(&gid).is_some());
     }
 
     #[test]

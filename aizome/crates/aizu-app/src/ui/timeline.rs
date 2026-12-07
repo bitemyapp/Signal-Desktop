@@ -475,9 +475,11 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
         );
     }
 
-    // Attachments (images, voice notes, files)
-    for att in &msg.attachments {
-        content.push(view_attachment_card(state, msg, att));
+    // Attachments (images, voice notes, files) — strictly hidden for deleted or view-once messages.
+    if !msg.is_deleted && !msg.is_view_once {
+        for att in &msg.attachments {
+            content.push(view_attachment_card(state, msg, att));
+        }
     }
 
     // Sticker indicator
@@ -572,7 +574,14 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
         let clean = err_raw
             .strip_prefix("Signal core error (CORE): ")
             .unwrap_or(err_raw);
-        content.push(text(clean).size(11.0).role(Role::Danger).into());
+        let bounded: String = if clean.chars().count() > 160 {
+            let mut s: String = clean.chars().take(159).collect();
+            s.push('…');
+            s
+        } else {
+            clean.to_owned()
+        };
+        content.push(text(bounded).size(11.0).role(Role::Danger).into());
     }
 
     content.push(row(footer).spacing(5.0).into());
@@ -978,7 +987,10 @@ fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
     if msg.status == Some(MessageStatus::Error) {
         items.push(MenuItem::new("Retry Send", Msg::RetryMessage(msg.id.clone())));
     }
-    if let Some(att) = msg.attachments.first() {
+    if !msg.is_deleted
+        && !msg.is_view_once
+        && let Some(att) = msg.attachments.first()
+    {
         let name = att.file_name.clone().unwrap_or_else(|| "attachment".to_owned());
         items.push(MenuItem::new(
             "Save Attachment…",

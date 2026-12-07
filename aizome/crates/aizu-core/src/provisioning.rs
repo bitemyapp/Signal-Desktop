@@ -37,6 +37,7 @@ pub struct ParsedProvisioning {
     pub pni_identity_priv: Option<Vec<u8>>,
     pub e164: Option<String>,
     pub profile_key: Option<Vec<u8>>,
+    pub auth_credential_salt: Option<Vec<u8>>,
     pub provisioning_code: String,
 }
 
@@ -146,6 +147,7 @@ pub fn decrypt_and_parse_provision_envelope(
 
     let e164 = msg.number.filter(|s| !s.is_empty());
     let profile_key = msg.profile_key.filter(|b| !b.is_empty());
+    let auth_credential_salt = msg.auth_credential_salt.filter(|b| !b.is_empty());
 
     Ok(ParsedProvisioning {
         aci,
@@ -156,6 +158,7 @@ pub fn decrypt_and_parse_provision_envelope(
         pni_identity_priv,
         e164,
         profile_key,
+        auth_credential_salt,
         provisioning_code,
     })
 }
@@ -305,6 +308,10 @@ pub fn persist_linked_account(
     pni_keys: Option<&GeneratedIdentityPreKeys>,
 ) -> Result<(), CoreError> {
     db.save_account_credentials(creds)?;
+    // Clear account-bound cached certificates/credentials when linking or re-linking.
+    let _ = db.remove_item("senderCertificateNoE164");
+    let _ = db.remove_item("senderCertificate");
+    let _ = db.remove_item("groupCredentials");
     persist_identity_prekeys(db, &creds.aci.to_lowercase(), aci_keys)?;
     if let (Some(pni), Some(pk)) = (&creds.pni, pni_keys) {
         persist_identity_prekeys(db, pni, pk)?;

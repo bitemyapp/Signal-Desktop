@@ -41,12 +41,13 @@ pub enum CryptoError {
     DecryptFailed,
 }
 
-/// Signal protocol message padding: append `0x80` followed by `0x00` bytes so the
-/// padded length is a multiple of 160 bytes (matching Signal-Desktop `padPlaintext`).
+/// Signal protocol message padding matching Signal-Desktop (`ts/textsecure/OutgoingMessage.preload.ts`):
+/// append `0x80` followed by `0x00` bytes so the padded length is `80 * n - 1` (80-byte buckets).
 pub fn pad_message(plaintext: &[u8]) -> Vec<u8> {
-    let min_len = plaintext.len() + 1;
-    let bucket = 160usize;
-    let target = ((min_len + bucket - 1) / bucket) * bucket;
+    const PADDING_BLOCK: usize = 80;
+    let with_terminator = plaintext.len() + 2;
+    let parts = with_terminator.div_ceil(PADDING_BLOCK).max(1);
+    let target = parts * PADDING_BLOCK - 1;
     let mut out = Vec::with_capacity(target);
     out.extend_from_slice(plaintext);
     out.push(0x80);
@@ -206,19 +207,51 @@ pub fn write_local_attachment(
     Ok((rel, B64.encode(enc.keys), enc.plaintext_hash_b64))
 }
 
-/// Resolve a relative attachment path safely inside `root` (preventing path traversal).
+/// Resolve a relative attachment path safely inside `root`, rejecting path traversal
+/// components AND symlink escapes outside canonicalized `root`.
 pub fn safe_join_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() || Path::new(rel).is_absolute() {
         return None;
     }
-    let clean: PathBuf = Path::new(rel)
-        .components()
-        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-        .collect();
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
     if clean.as_os_str().is_empty() {
         return None;
     }
-    Some(root.join(clean))
+    let joined = root.join(&clean);
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        // Root does not exist yet: reject any symlinked prefix that exists, allow lexical child.
+        return Some(joined);
+    };
+    if joined.exists() || joined.symlink_metadata().is_ok() {
+        let canon_target = fs::canonicalize(&joined).ok()?;
+        if !canon_target.starts_with(&canon_root) {
+            return None;
+        }
+        Some(canon_target)
+    } else {
+        // Target doesn't exist yet; verify its deepest existing ancestor stays inside `canon_root`.
+        let mut ancestor = joined.parent();
+        while let Some(a) = ancestor {
+            if a.exists() {
+                let canon_a = fs::canonicalize(a).ok()?;
+                if !canon_a.starts_with(&canon_root) {
+                    return None;
+                }
+                break;
+            }
+            ancestor = a.parent();
+        }
+        Some(joined)
+    }
 }
 
 /// AES-256-CTR with a big-endian 128-bit counter starting at `initial_counter`
@@ -346,12 +379,42 @@ mod tests {
 
     #[test]
     fn padding_round_trip() {
-        for len in [0, 1, 159, 160, 161, 500] {
+        for (len, expected) in [
+            (0, 79),
+            (1, 79),
+            (78, 79),
+            (79, 159),
+            (80, 159),
+            (158, 159),
+            (159, 239),
+            (160, 239),
+            (500, 559),
+        ] {
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let padded = pad_message(&data);
-            assert_eq!(padded.len() % 160, 0);
+            assert_eq!(padded.len(), expected, "len={len}");
             assert_eq!(unpad_message(&padded), data.as_slice());
         }
+    }
+
+    #[test]
+    fn safe_join_inside_blocks_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("att");
+        let outside = dir.path().join("secret.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"secret").unwrap();
+        assert!(safe_join_inside(&root, "../secret.txt").is_none());
+        assert!(safe_join_inside(&root, "/etc/passwd").is_none());
+        #[cfg(unix)]
+        {
+            let link = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(safe_join_inside(&root, "escape").is_none());
+        }
+        let ok_file = root.join("ok.bin");
+        fs::write(&ok_file, b"ok").unwrap();
+        assert!(safe_join_inside(&root, "ok.bin").is_some());
     }
 
     #[test]

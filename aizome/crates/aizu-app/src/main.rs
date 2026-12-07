@@ -139,19 +139,14 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         cand.label
     );
     let t0 = Instant::now();
-    let (sock_tx, sock_rx) = std::sync::mpsc::channel::<aizu_protocol::SocketStatusSnapshot>();
-    let core = match NativeCore::spawn(move |ev| {
-        if let aizu_protocol::CoreEvent::SocketStatus(s) = ev {
-            let _ = sock_tx.send(s);
-        }
-    }) {
+    let core = match NativeCore::spawn(|_| {}) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("verify-core: spawn failed: {e}");
             return 5;
         }
     };
-    let init = match core.init(&profile.path, key, opts.offline_only) {
+    let init = match core.init_read_only(&profile.path, key) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("verify-core: init failed: {e}");
@@ -189,17 +184,12 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
     };
     let mut socket_label = init.socket_status.display_label();
     if !opts.offline_only && init.status == "linked" {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            match sock_rx.recv_timeout(rem) {
-                Ok(snap) => {
-                    socket_label = snap.display_label();
-                    if snap.is_connected() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        match core.connect_read_only_for_verify() {
+            Ok(()) => socket_label = "Connected",
+            Err(e) => {
+                eprintln!("verify-core: read-only socket connect failed: {e}");
+                core.shutdown();
+                return 10;
             }
         }
     }

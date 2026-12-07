@@ -85,12 +85,38 @@ impl NativeCore {
         key: &SecretHexKey,
         offline_only: bool,
     ) -> Result<InitResult, CoreError> {
-        let db = SignalDb::open(profile_dir, key)?;
-        if let Ok(n) = db.mark_interrupted_sending_messages_as_failed(60_000)
-            && n > 0
-        {
-            log::warn!("Recovered {n} interrupted outgoing message(s) stuck in Sending -> Retry");
-        }
+        self.init_with_mode(profile_dir, key, offline_only, false)
+    }
+
+    /// Initialize strictly read-only (`SQLITE_OPEN_READ_ONLY`, no profile writer lock, no startup
+    /// DB mutations, no production receive/sweeper loop) — used by `--verify-core`.
+    pub fn init_read_only(
+        &self,
+        profile_dir: &Path,
+        key: &SecretHexKey,
+    ) -> Result<InitResult, CoreError> {
+        self.init_with_mode(profile_dir, key, true, true)
+    }
+
+    fn init_with_mode(
+        &self,
+        profile_dir: &Path,
+        key: &SecretHexKey,
+        offline_only: bool,
+        read_only: bool,
+    ) -> Result<InitResult, CoreError> {
+        let db = if read_only {
+            SignalDb::open_read_only(profile_dir, key)?
+        } else {
+            let db = SignalDb::open(profile_dir, key)?;
+            if !offline_only
+                && let Ok(n) = db.mark_interrupted_sending_messages_as_failed(0)
+                && n > 0
+            {
+                log::warn!("Recovered {n} interrupted outgoing message(s) stuck in Sending -> Retry");
+            }
+            db
+        };
         let creds = db.account_credentials();
         let linked = creds.is_some();
         let convos = db.list_conversations()?;
@@ -102,7 +128,7 @@ impl NativeCore {
         let db_arc = Arc::new(Mutex::new(db));
         let net = SignalNet::new(Arc::clone(&db_arc), creds.clone(), Arc::clone(&self.on_event));
 
-        if linked && !offline_only {
+        if linked && !offline_only && !read_only {
             net.start_receive_loop(self.rt.handle());
         }
 
@@ -319,7 +345,9 @@ impl NativeCore {
             net.send_text_message(&cid, "", None, &[att], &[], None, true, Some(duration_ms))
                 .await
         });
-        let _ = fs::remove_file(&ogg_path);
+        if res.is_ok() {
+            let _ = fs::remove_file(&ogg_path);
+        }
         res
     }
 
@@ -431,14 +459,29 @@ impl NativeCore {
         attachment_index: usize,
         thumbnail: bool,
     ) -> Result<ResolvedMedia, CoreError> {
-        let (rec, profile_dir, temp_dir) = {
+        let (rec, profile_dir, temp_dir, read_only) = {
             let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
             let db = sess.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if let Some(raw) = db.get_message_raw(message_id) {
+                if raw.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(core_err(
+                        "View-once media can only be viewed on your phone".into(),
+                    ));
+                }
+                if raw.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(core_err("Attachment was deleted".into()));
+                }
+            }
             let rec = db
                 .get_attachment_record(message_id, attachment_index)
                 .ok_or_else(|| core_err("Attachment not found".into()))?;
-            (rec, db.profile_dir().to_path_buf(), sess.temp_media.path().to_path_buf())
+            (
+                rec,
+                db.profile_dir().to_path_buf(),
+                sess.temp_media.path().to_path_buf(),
+                db.is_read_only(),
+            )
         };
 
         let att_root = profile_dir.join("attachments.noindex");
@@ -503,8 +546,8 @@ impl NativeCore {
             }
         }
 
-        // Otherwise download from Signal CDN2/CDN3 on demand!
-        if rec.cdn_key.is_some() && rec.key_b64.is_some() {
+        // Otherwise download from Signal CDN2/CDN3 on demand (skipped in read-only verify mode).
+        if !read_only && rec.cdn_key.is_some() && rec.key_b64.is_some() {
             let net = self.net()?;
             let rec_clone = rec.clone();
             let plain = self.rt.block_on(async move { net.download_attachment(&rec_clone).await })?;
@@ -631,35 +674,10 @@ impl NativeCore {
 
     pub fn retry_message(&self, message_id: &str) -> Result<(), CoreError> {
         let net = self.net()?;
-        let cid = self.with_db(|db| {
-            let m = db
-                .get_message_raw(message_id)
-                .ok_or_else(|| core_err("Message not found".into()))?;
-            let cid = m
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| core_err("missing conversationId".into()))?
-                .to_owned();
-            Ok(cid)
-        })?;
         let mid = message_id.to_owned();
-        let target_cid = cid.clone();
-        let resent = self
+        let _ = self
             .rt
-            .block_on(async move { net.retry_message(&mid, &target_cid).await })?;
-        // Remove the old failed message row so retrying replaces it cleanly instead of duplicating.
-        if resent.is_some()
-            && self
-                .with_db(|db| db.delete_message_local(message_id))
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            (self.on_event)(CoreEvent::MessageRemoved {
-                id: message_id.to_owned(),
-                conversation_id: cid,
-            });
-        }
+            .block_on(async move { net.retry_message(&mid).await })?;
         Ok(())
     }
 
@@ -736,9 +754,17 @@ impl NativeCore {
         Ok(self.rt.block_on(async move { call::probe_calling_relays(&net).await }))
     }
 
+    /// Open a short-lived authenticated chat socket for `--verify-core` WITHOUT starting the
+    /// receive/maintenance loop and WITHOUT acknowledging/consuming any queued envelopes.
+    pub fn connect_read_only_for_verify(&self) -> Result<(), CoreError> {
+        let net = self.net()?;
+        self.rt
+            .block_on(async move { net.connect_read_only_for_verify().await })
+    }
+
     /// Read-only live probe for `--verify-core`: tests `UnauthenticatedChatConnection` (including
     /// listener init from `rt.block_on`), Sealed Sender `SenderCertificate`, daily zkgroup group
-    /// auth credentials, and Group v2 Send Endorsements without sending any messages.
+    /// auth credentials, and Group v2 Send Endorsements without writing to SQLite or sending messages.
     pub fn probe_sealed_sender_and_groups(&self) -> Result<String, CoreError> {
         let net = self.net()?;
         self.rt

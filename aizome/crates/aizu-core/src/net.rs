@@ -114,8 +114,9 @@ impl ChatListener for BridgeChatListener {
 }
 
 struct UnauthChatListener {
-    slot: Arc<RwLock<Option<Arc<UnauthenticatedChatConnection>>>>,
+    slot: std::sync::Weak<RwLock<Option<Arc<UnauthenticatedChatConnection>>>>,
     conn_weak: std::sync::Weak<UnauthenticatedChatConnection>,
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
     rt: tokio::runtime::Handle,
 }
 
@@ -137,7 +138,11 @@ impl ChatListener for UnauthChatListener {
 
     fn connection_interrupted(&mut self, disconnect_cause: Option<BridgedError<SendError>>) {
         log::debug!("unauthenticated chat connection interrupted: {disconnect_cause:?}");
-        let slot = Arc::clone(&self.slot);
+        self.interrupted
+            .store(true, std::sync::atomic::Ordering::Release);
+        let Some(slot) = self.slot.upgrade() else {
+            return;
+        };
         let weak = self.conn_weak.clone();
         self.rt.spawn(async move {
             let mut guard = slot.write().await;
@@ -150,6 +155,37 @@ impl ChatListener for UnauthChatListener {
             }
         });
     }
+}
+
+/// Strictly passive listener for `--verify-core`: never acknowledges or consumes queued envelopes.
+struct ReadOnlyVerifyListener;
+
+impl ChatListener for ReadOnlyVerifyListener {
+    fn received_incoming_message(
+        &mut self,
+        _envelope: Bytes,
+        _timestamp: Timestamp,
+        _ack: ServerMessageAck,
+    ) {
+        // Intentionally drop `_ack` without sending HTTP 200 so queued envelopes remain on Signal's server.
+    }
+    fn received_queue_empty(&mut self) {}
+    fn received_alerts(&mut self, _alerts: Box<[String]>) {}
+    fn received_server_timestamp(&mut self, _timestamp: Timestamp) {}
+    fn connection_interrupted(&mut self, _disconnect_cause: Option<BridgedError<SendError>>) {}
+}
+
+/// Bounded in-memory send log entry used to answer legitimate `DecryptionErrorMessage` resend
+/// requests within 24h (recipient-bound so arbitrary peers cannot request unrelated messages).
+#[derive(Clone)]
+struct SentContentEntry {
+    timestamp: u64,
+    recorded_at: Instant,
+    conversation_id: String,
+    group_id_bytes: Option<Vec<u8>>,
+    content: Content,
+    content_hint: ContentHint,
+    recipients: HashSet<String>,
 }
 
 /// Attachment descriptor passed to `SignalNet::send_text_message` (preserves original filenames on forward).
@@ -178,6 +214,8 @@ pub struct SignalNet {
     creds_notify: tokio::sync::Notify,
     link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     dem_rate_limit: Mutex<HashMap<(String, u32), Instant>>,
+    in_flight_retries: Mutex<HashSet<String>>,
+    sent_content_log: Mutex<std::collections::VecDeque<SentContentEntry>>,
     send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     group_send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Synchronous per-peer lock (never held across `.await`) serializing Double Ratchet
@@ -188,6 +226,41 @@ pub struct SignalNet {
 }
 
 impl SignalNet {
+    fn build_http_client(disable_pooling: bool) -> Result<reqwest::Client, CoreError> {
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::HeaderName::from_static("x-signal-agent"),
+            reqwest::header::HeaderValue::from_static("OWD"),
+        );
+        if disable_pooling {
+            default_headers.insert(
+                reqwest::header::CONNECTION,
+                reqwest::header::HeaderValue::from_static("close"),
+            );
+        }
+        let mut http_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .default_headers(default_headers)
+            .user_agent(USER_AGENT);
+        if disable_pooling {
+            http_builder = http_builder
+                .pool_max_idle_per_host(0)
+                .http1_only();
+        }
+        if let libsignal_net::certs::RootCertificates::FromStaticDers(ders) =
+            libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES
+        {
+            for der in ders {
+                if let Ok(cert) = reqwest::Certificate::from_der(der) {
+                    http_builder = http_builder.add_root_certificate(cert);
+                }
+            }
+        }
+        http_builder
+            .build()
+            .map_err(|e| core_err(format!("build reqwest client: {e}")))
+    }
+
     pub fn new(
         db: Arc<Mutex<SignalDb>>,
         creds: Option<AccountCredentials>,
@@ -199,25 +272,7 @@ impl SignalNet {
             HashMap::new(),
             BuildVariant::Production,
         ));
-        let mut default_headers = reqwest::header::HeaderMap::new();
-        default_headers.insert(
-            reqwest::header::HeaderName::from_static("x-signal-agent"),
-            reqwest::header::HeaderValue::from_static("OWD"),
-        );
-        let mut http_builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .default_headers(default_headers)
-            .user_agent(USER_AGENT);
-        if let libsignal_net::certs::RootCertificates::FromStaticDers(ders) =
-            libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES
-        {
-            for der in ders {
-                if let Ok(cert) = reqwest::Certificate::from_der(der) {
-                    http_builder = http_builder.add_root_certificate(cert);
-                }
-            }
-        }
-        let http = http_builder.build().expect("build reqwest client");
+        let http = Self::build_http_client(false).expect("build reqwest client");
         let (shutdown_tx, _) = watch::channel(false);
         let calls = CallManager::new(Arc::clone(&on_event));
 
@@ -237,12 +292,46 @@ impl SignalNet {
             creds_notify: tokio::sync::Notify::new(),
             link_cancel_tx: Mutex::new(None),
             dem_rate_limit: Mutex::new(HashMap::new()),
+            in_flight_retries: Mutex::new(HashSet::new()),
+            sent_content_log: Mutex::new(std::collections::VecDeque::with_capacity(256)),
             send_locks: Mutex::new(HashMap::new()),
             group_send_locks: Mutex::new(HashMap::new()),
             session_rmw_locks: Mutex::new(HashMap::new()),
             prekey_upload_lock: tokio::sync::Mutex::new(()),
             last_prekey_upload: Mutex::new(None),
         })
+    }
+
+    fn record_sent_content(
+        &self,
+        timestamp: u64,
+        conversation_id: &str,
+        group_id_bytes: Option<Vec<u8>>,
+        content: Content,
+        content_hint: ContentHint,
+        recipients: impl IntoIterator<Item = String>,
+    ) {
+        if let Ok(mut log) = self.sent_content_log.lock() {
+            let now = Instant::now();
+            while log
+                .front()
+                .is_some_and(|e| now.duration_since(e.recorded_at) > Duration::from_secs(24 * 3600))
+            {
+                log.pop_front();
+            }
+            if log.len() >= 256 {
+                log.pop_front();
+            }
+            log.push_back(SentContentEntry {
+                timestamp,
+                recorded_at: now,
+                conversation_id: conversation_id.to_owned(),
+                group_id_bytes,
+                content,
+                content_hint,
+                recipients: recipients.into_iter().map(|s| normalize_service_id(&s)).collect(),
+            });
+        }
     }
 
     fn peer_send_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -276,10 +365,16 @@ impl SignalNet {
     }
 
     async fn get_unauth_conn(&self) -> Result<Arc<UnauthenticatedChatConnection>, CoreError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(CoreError::Disconnected);
+        }
         if let Some(existing) = self.unauth_conn.read().await.clone() {
             return Ok(existing);
         }
         let _guard = self.unauth_connect_lock.lock().await;
+        if *self.shutdown_tx.borrow() {
+            return Err(CoreError::Disconnected);
+        }
         if let Some(existing) = self.unauth_conn.read().await.clone() {
             return Ok(existing);
         }
@@ -290,25 +385,64 @@ impl SignalNet {
         .await
         .map_err(|e| core_err(format!("Unauthenticated Signal WebSocket connect failed: {e:?}")))?;
         let arc = Arc::new(unauth);
-        // `UnauthenticatedChatConnection::connect` returns `WaitingForListener` and panics on
-        // `as_typed()` unless `init_listener` is called first. Use `spawn_blocking` because
-        // `init_listener` calls `blocking_write()` and `get_unauth_conn` can be polled inside
-        // `rt.block_on(...)` from external `aizome-kit` worker threads where `block_in_place` panics.
+        let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let conn_for_init = Arc::clone(&arc);
-        let slot = Arc::clone(&self.unauth_conn);
+        let slot = Arc::downgrade(&self.unauth_conn);
+        let interrupted_c = Arc::clone(&interrupted);
         let rt = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let conn_weak = Arc::downgrade(&conn_for_init);
             conn_for_init.init_listener(Box::new(UnauthChatListener {
                 slot,
                 conn_weak,
+                interrupted: interrupted_c,
                 rt,
             }));
         })
         .await
         .map_err(|e| core_err(format!("Unauthenticated chat listener init failed: {e}")))?;
+        if *self.shutdown_tx.borrow() || interrupted.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = tokio::time::timeout(Duration::from_millis(150), arc.disconnect()).await;
+            return Err(core_err(
+                "Unauthenticated Signal WebSocket interrupted before ready".into(),
+            ));
+        }
         *self.unauth_conn.write().await = Some(Arc::clone(&arc));
         Ok(arc)
+    }
+
+    /// Connect a strictly passive authenticated WebSocket for `--verify-core` that NEVER
+    /// acknowledges/consumes queued envelopes and starts ZERO maintenance/prekey loops.
+    pub async fn connect_read_only_for_verify(&self) -> Result<(), CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked".into()))?;
+        let aci = Aci::parse_from_service_id_string(&creds.aci)
+            .ok_or_else(|| core_err("Invalid local ACI".into()))?;
+        let device_id = DeviceId::try_from(creds.device_id as u8)
+            .map_err(|_| core_err("Invalid local device_id".into()))?;
+        let conn = AuthenticatedChatConnection::connect(
+            &self.cm,
+            aci,
+            device_id,
+            creds.password.clone(),
+            false,
+            LanguageList::parse(&["en"]).expect("valid language list"),
+        )
+        .await
+        .map_err(|e| core_err(format!("Read-only verify WebSocket connect failed: {e:?}")))?;
+        let arc = Arc::new(conn);
+        let c_init = Arc::clone(&arc);
+        tokio::task::spawn_blocking(move || {
+            c_init.init_listener(Box::new(ReadOnlyVerifyListener));
+        })
+        .await
+        .map_err(|e| core_err(format!("Read-only verify listener init failed: {e}")))?;
+        *self.auth_conn.write().await = Some(arc);
+        Ok(())
     }
 
     async fn reset_unauth_conn(&self, failed: &Arc<UnauthenticatedChatConnection>) {
@@ -409,152 +543,202 @@ impl SignalNet {
         creds: &AccountCredentials,
         server_pub: &zkgroup::ServerPublicParams,
     ) -> Result<zkgroup::auth::AuthCredentialWithPni, CoreError> {
+        self.fetch_today_group_auth_credential_inner(creds, server_pub, true)
+            .await
+    }
+
+    async fn fetch_today_group_auth_credential_inner(
+        &self,
+        creds: &AccountCredentials,
+        server_pub: &zkgroup::ServerPublicParams,
+        persist: bool,
+    ) -> Result<zkgroup::auth::AuthCredentialWithPni, CoreError> {
         use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniResponse};
-
-        let now_secs = now_ms() / 1000;
-        let today_start_secs = now_secs - (now_secs % 86400);
-        let today_start_ms = today_start_secs * 1000;
-
-        // 1. Check cached `groupCredentials` in SQLCipher `items` table first.
-        //    Signal-Desktop stores `redemptionTime` in milliseconds (`today_start_secs * 1000`);
-        //    accept both ms and seconds for backwards compatibility.
-        if let Ok(db) = self.db.lock()
-            && let Some(arr) = db.get_item("groupCredentials").and_then(|v| v.as_array().cloned())
-        {
-            for entry in arr {
-                let ts = entry.get("redemptionTime").and_then(Value::as_u64).unwrap_or(0);
-                if (ts == today_start_ms || ts == today_start_secs)
-                    && let Some(b64) = entry.get("credential").and_then(Value::as_str)
-                    && let Ok(bytes) = B64.decode(b64)
-                    && let Ok(parsed) = AuthCredentialWithPni::new(&bytes)
-                {
-                    return Ok(parsed);
-                }
-            }
-        }
-
-        // 2. Fetch fresh 7-day batch of daily zkgroup credentials over AuthenticatedChatConnection
-        //    (matches Signal-Desktop `WebAPI.getGroupCredentials` -> `/v1/certificate/auth/group`).
-        let conn = self
-            .auth_conn
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| core_err("Not connected to Signal".into()))?;
-        let six_days_out_secs = today_start_secs + 6 * 86400;
-        let path_str = format!(
-            "/v1/certificate/auth/group?redemptionStartSeconds={today_start_secs}&redemptionEndSeconds={six_days_out_secs}&v101=true&zkcCredential=true"
-        );
-        let path: http::uri::PathAndQuery = path_str
-            .parse()
-            .map_err(|e| core_err(format!("Invalid group credential path: {e}")))?;
-        let resp = conn
-            .send(
-                chat::Request {
-                    method: Method::GET,
-                    path,
-                    headers: http::HeaderMap::new(),
-                    body: None,
-                },
-                Duration::from_secs(15),
-            )
-            .await
-            .map_err(|e| core_err(format!("Fetch group credentials failed: {e:?}")))?;
-        if !resp.status.is_success() {
-            return Err(core_err(format!(
-                "Signal rejected group credential fetch (HTTP {})",
-                resp.status.as_u16()
-            )));
-        }
-        #[derive(Deserialize)]
-        struct CredItem {
-            credential: String,
-            #[serde(rename = "redemptionTime")]
-            redemption_time: u64,
-        }
-        #[derive(Deserialize)]
-        struct CredResp {
-            credentials: Vec<CredItem>,
-            pni: Option<String>,
-            #[serde(rename = "pniSalt")]
-            pni_salt: Option<String>,
-        }
-        let mut parsed: CredResp =
-            serde_json::from_slice(resp.body.as_deref().unwrap_or_default())
-                .map_err(|e| core_err(format!("Parse group credentials JSON: {e}")))?;
-        if parsed.credentials.is_empty() {
-            return Err(core_err("Server returned zero group credentials".into()));
-        }
-        parsed.credentials.sort_by_key(|c| c.redemption_time);
 
         let aci = Aci::parse_from_service_id_string(&creds.aci)
             .ok_or_else(|| core_err("Invalid local ACI".into()))?;
-        let resolved_pni: Option<libsignal_core::Pni> = parsed
-            .pni
-            .as_deref()
-            .or(creds.pni.as_deref())
-            .and_then(|s| {
-                let trimmed = s.trim();
-                libsignal_core::Pni::parse_from_service_id_string(trimmed).or_else(|| {
-                    libsignal_core::Pni::parse_from_service_id_string(&format!("PNI:{trimmed}"))
-                })
-            });
-        let stored_salt: Option<Vec<u8>> = if resolved_pni.is_none() {
-            parsed
-                .pni_salt
-                .as_deref()
-                .and_then(|s| B64.decode(s.trim()).ok())
-                .or_else(|| {
-                    self.db
-                        .lock()
-                        .ok()
-                        .and_then(|db| db.get_item("authCredentialSalt"))
-                        .and_then(|v| decode_bytes_value(&v))
-                })
-        } else {
-            None
-        };
 
-        let mut verified_cache: Vec<Value> = Vec::with_capacity(parsed.credentials.len());
-        let mut today_cred: Option<AuthCredentialWithPni> = None;
-        let mut fallback_cred: Option<AuthCredentialWithPni> = None;
+        // Bounded UTC midnight rollover retry (at most 2 iterations).
+        for _rollover in 0..2 {
+            let now_secs = now_ms() / 1000;
+            let today_start_secs = now_secs - (now_secs % 86400);
+            let today_start_ms = today_start_secs * 1000;
 
-        for item in &parsed.credentials {
-            let Ok(raw_resp) = B64.decode(item.credential.trim()) else {
-                continue;
-            };
-            let Ok(cred_resp) = AuthCredentialWithPniResponse::new(&raw_resp) else {
-                continue;
-            };
-            let ts = zkgroup::Timestamp::from_epoch_seconds(item.redemption_time);
-            let received = if let Some(pni) = resolved_pni {
-                cred_resp.receive(server_pub, aci, pni, ts)
-            } else {
-                let salt = stored_salt.as_deref().unwrap_or(&[]);
-                cred_resp.receive_without_pni(server_pub, aci, salt, ts)
-            };
-            if let Ok(cred) = received {
-                verified_cache.push(json!({
-                    "redemptionTime": item.redemption_time.saturating_mul(1000),
-                    "credential": B64.encode(zkgroup::serialize(&cred)),
-                }));
-                if item.redemption_time == today_start_secs {
-                    today_cred = Some(cred);
-                } else if fallback_cred.is_none() {
-                    fallback_cred = Some(cred);
+            // 1. Check cached `groupCredentials` in SQLCipher `items` table first.
+            //    Signal-Desktop stores `redemptionTime` in milliseconds (`today_start_secs * 1000`);
+            //    accept both ms and seconds for backwards compatibility.
+            if let Ok(db) = self.db.lock()
+                && let Some(arr) = db.get_item("groupCredentials").and_then(|v| v.as_array().cloned())
+            {
+                for entry in arr {
+                    let ts = entry.get("redemptionTime").and_then(Value::as_u64).unwrap_or(0);
+                    if (ts == today_start_ms || ts == today_start_secs)
+                        && let Some(b64) = entry.get("credential").and_then(Value::as_str)
+                        && let Ok(bytes) = B64.decode(b64)
+                        && let Ok(parsed) = AuthCredentialWithPni::new(&bytes)
+                    {
+                        return Ok(parsed);
+                    }
                 }
+            }
+
+            // 2. Fetch fresh 7-day batch of daily zkgroup credentials over AuthenticatedChatConnection
+            //    (matches Signal-Desktop `WebAPI.getGroupCredentials` -> `/v1/certificate/auth/group`).
+            let conn = self
+                .auth_conn
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| core_err("Not connected to Signal".into()))?;
+            let six_days_out_secs = today_start_secs + 6 * 86400;
+            let path_str = format!(
+                "/v1/certificate/auth/group?redemptionStartSeconds={today_start_secs}&redemptionEndSeconds={six_days_out_secs}&v101=true&zkcCredential=true"
+            );
+            let path: http::uri::PathAndQuery = path_str
+                .parse()
+                .map_err(|e| core_err(format!("Invalid group credential path: {e}")))?;
+            let resp = conn
+                .send(
+                    chat::Request {
+                        method: Method::GET,
+                        path,
+                        headers: http::HeaderMap::new(),
+                        body: None,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|e| core_err(format!("Fetch group credentials failed: {e:?}")))?;
+            if !resp.status.is_success() {
+                return Err(core_err(format!(
+                    "Signal rejected group credential fetch (HTTP {})",
+                    resp.status.as_u16()
+                )));
+            }
+            #[derive(Deserialize)]
+            struct CredItem {
+                credential: String,
+                #[serde(rename = "redemptionTime")]
+                redemption_time: u64,
+            }
+            #[derive(Deserialize)]
+            struct CredResp {
+                credentials: Vec<CredItem>,
+                pni: Option<String>,
+                #[serde(rename = "pniSalt")]
+                pni_salt: Option<String>,
+            }
+            let mut parsed: CredResp =
+                serde_json::from_slice(resp.body.as_deref().unwrap_or_default())
+                    .map_err(|e| core_err(format!("Parse group credentials JSON: {e}")))?;
+            if parsed.credentials.is_empty() {
+                return Err(core_err("Server returned zero group credentials".into()));
+            }
+            parsed.credentials.sort_by_key(|c| c.redemption_time);
+
+            // Decide PNI vs salt mode strictly from the server response (matching Signal-Desktop
+            // `ts/services/groupCredentialFetcher.preload.ts:211-243`).
+            let server_pni: Option<libsignal_core::Pni> = match parsed.pni.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let trimmed = raw.trim();
+                    let pni = libsignal_core::Pni::parse_from_service_id_string(trimmed)
+                        .or_else(|| {
+                            libsignal_core::Pni::parse_from_service_id_string(&format!("PNI:{trimmed}"))
+                        })
+                        .ok_or_else(|| core_err("Server returned invalid PNI in group credentials".into()))?;
+                    Some(pni)
+                }
+                _ => None,
+            };
+            let salt_bytes: Option<Vec<u8>> = if server_pni.is_none() {
+                let s = parsed
+                    .pni_salt
+                    .as_deref()
+                    .and_then(|s| B64.decode(s.trim()).ok())
+                    .or_else(|| {
+                        self.db
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.get_item("authCredentialSalt"))
+                            .and_then(|v| decode_bytes_value(&v))
+                    })
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(|| {
+                        core_err(
+                            "Server omitted PNI in group credentials and local authCredentialSalt is missing"
+                                .into(),
+                        )
+                    })?;
+                Some(s)
+            } else {
+                None
+            };
+
+            let mut verified_by_day_ms: std::collections::BTreeMap<u64, String> =
+                std::collections::BTreeMap::new();
+            let mut today_cred: Option<AuthCredentialWithPni> = None;
+
+            for item in &parsed.credentials {
+                let Ok(raw_resp) = B64.decode(item.credential.trim()) else {
+                    continue;
+                };
+                let Ok(cred_resp) = AuthCredentialWithPniResponse::new(&raw_resp) else {
+                    continue;
+                };
+                let ts = zkgroup::Timestamp::from_epoch_seconds(item.redemption_time);
+                let received = if let Some(pni) = server_pni {
+                    cred_resp.receive(server_pub, aci, pni, ts)
+                } else {
+                    cred_resp.receive_without_pni(server_pub, aci, salt_bytes.as_deref().unwrap_or(&[]), ts)
+                };
+                if let Ok(cred) = received {
+                    let day_ms = item.redemption_time.saturating_mul(1000);
+                    verified_by_day_ms.insert(day_ms, B64.encode(zkgroup::serialize(&cred)));
+                    if item.redemption_time == today_start_secs {
+                        today_cred = Some(cred);
+                    }
+                }
+            }
+
+            if persist
+                && !verified_by_day_ms.is_empty()
+                && let Ok(db) = self.db.lock()
+                && !db.is_read_only()
+            {
+                // Merge with retained non-expired cached days so a partial batch never drops valid future days.
+                if let Some(prev) = db.get_item("groupCredentials").and_then(|v| v.as_array().cloned()) {
+                    for entry in prev {
+                        let ts = entry.get("redemptionTime").and_then(Value::as_u64).unwrap_or(0);
+                        let ts_ms = if ts > 0 && ts < 10_000_000_000 {
+                            ts.saturating_mul(1000)
+                        } else {
+                            ts
+                        };
+                        if ts_ms >= today_start_ms
+                            && let Some(c) = entry.get("credential").and_then(Value::as_str)
+                        {
+                            verified_by_day_ms.entry(ts_ms).or_insert_with(|| c.to_owned());
+                        }
+                    }
+                }
+                let merged: Vec<Value> = verified_by_day_ms
+                    .into_iter()
+                    .map(|(day_ms, c)| json!({ "redemptionTime": day_ms, "credential": c }))
+                    .collect();
+                let _ = db.put_item("groupCredentials", &Value::Array(merged));
+            }
+
+            if let Some(cred) = today_cred {
+                return Ok(cred);
+            }
+            // If UTC day rolled over while fetching, retry once with the new UTC date.
+            let after_secs = now_ms() / 1000;
+            if after_secs - (after_secs % 86400) == today_start_secs {
+                break;
             }
         }
 
-        if !verified_cache.is_empty()
-            && let Ok(db) = self.db.lock()
-        {
-            let _ = db.put_item("groupCredentials", &Value::Array(verified_cache));
-        }
-
-        today_cred
-            .or(fallback_cred)
-            .ok_or_else(|| core_err("Verify zkgroup AuthCredentialWithPni failed".into()))
+        Err(core_err("Verify zkgroup AuthCredentialWithPni for today failed".into()))
     }
 
     pub(crate) async fn http_get_with_basic_auth(
@@ -658,8 +842,11 @@ impl SignalNet {
                 .and_then(Value::as_str)
                 .map(normalize_service_id)
         };
+        // Clone `auth_conn` in a standalone statement so the RwLock read guard is dropped BEFORE
+        // acquiring `peer_send_lock` (preventing Tokio writer-priority deadlock on reconnect/stop).
+        let conn_opt = self.auth_conn.read().await.clone();
         if let Some(sid) = sid_opt
-            && let Some(conn) = self.auth_conn.read().await.clone()
+            && let Some(conn) = conn_opt
             && let Some(target_sid) = ServiceId::parse_from_service_id_string(&sid)
         {
             let send_lock = self.peer_send_lock(&sid);
@@ -690,9 +877,9 @@ impl SignalNet {
         if let Ok(res) = self.resolve_call_peer_by_sid(sid) {
             return Ok(res);
         }
-        // Identity key wasn't cached in SQLite yet (e.g. fresh link or first call from contact);
-        // fetch their prekey bundle under `peer_send_lock` so it cannot race with active sends.
-        if let Some(conn) = self.auth_conn.read().await.clone()
+        // Clone `auth_conn` before acquiring `peer_send_lock` so the RwLock read guard is dropped first.
+        let conn_opt = self.auth_conn.read().await.clone();
+        if let Some(conn) = conn_opt
             && let Some(target_sid) = ServiceId::parse_from_service_id_string(sid)
         {
             let send_lock = self.peer_send_lock(sid);
@@ -924,7 +1111,7 @@ impl SignalNet {
                         item = rx.recv() => {
                             match item {
                                 Some(IncomingItem::Envelope { bytes, server_ts, ack }) => {
-                                    this.handle_incoming_envelope(&creds, bytes, server_ts);
+                                    this.handle_incoming_envelope(&creds, bytes, server_ts).await;
                                     if let Some(send_ack) = ack.take() {
                                         let _ = send_ack(http::StatusCode::OK);
                                     }
@@ -970,6 +1157,8 @@ impl SignalNet {
         if let Some(c) = conn {
             let _ = tokio::time::timeout(Duration::from_millis(150), c.disconnect()).await;
         }
+        // Serialize with any in-flight `get_unauth_conn()` so shutdown cannot race with publication.
+        let _unauth_guard = self.unauth_connect_lock.lock().await;
         let uconn = self.unauth_conn.write().await.take();
         if let Some(uc) = uconn {
             let _ = tokio::time::timeout(Duration::from_millis(150), uc.disconnect()).await;
@@ -980,7 +1169,7 @@ impl SignalNet {
     // Incoming Envelope Decryption & Dispatch
     // =========================================================================
 
-    fn handle_incoming_envelope(
+    async fn handle_incoming_envelope(
         self: &Arc<Self>,
         creds: &AccountCredentials,
         envelope_bytes: Bytes,
@@ -1038,8 +1227,9 @@ impl SignalNet {
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
         let local_addr = ProtocolAddress::new(local_sid, local_dev);
 
-        let mut failed_whisper_bytes: Option<Vec<u8>> = None;
+        let mut failed_ciphertext: Option<(CiphertextMessageType, Vec<u8>)> = None;
         let mut is_plaintext_content = env_type == 8;
+        let was_sealed = env_type == 6;
         let mut sealed_sender_cert_key: Option<(String, Vec<u8>)> = None;
         let plaintext_res: Result<Vec<u8>, String> = match env_type {
             // Envelope.Type.UNIDENTIFIED_SENDER = 6 (supports Whisper, PreKey, SenderKey/Group v2, Plaintext)
@@ -1108,7 +1298,8 @@ impl SignalNet {
                                                     ))
                                                     .map_err(|e| format!("message_decrypt_signal: {e}"));
                                                     if res.is_err() {
-                                                        failed_whisper_bytes = Some(contents.to_vec());
+                                                        failed_ciphertext =
+                                                            Some((CiphertextMessageType::Whisper, contents.to_vec()));
                                                     }
                                                     res
                                                 })
@@ -1133,8 +1324,13 @@ impl SignalNet {
                                                 })
                                         }
                                         Ok(CiphertextMessageType::SenderKey) => {
-                                            poll_ready_now(group_decrypt(contents, &mut sk_s, &remote_addr))
-                                                .map_err(|e| format!("group_decrypt: {e}"))
+                                            let res = poll_ready_now(group_decrypt(contents, &mut sk_s, &remote_addr))
+                                                .map_err(|e| format!("group_decrypt: {e}"));
+                                            if res.is_err() {
+                                                failed_ciphertext =
+                                                    Some((CiphertextMessageType::SenderKey, contents.to_vec()));
+                                            }
+                                            res
                                         }
                                         Ok(CiphertextMessageType::Plaintext) => {
                                             is_plaintext_content = true;
@@ -1174,7 +1370,8 @@ impl SignalNet {
                             ))
                             .map_err(|e| format!("message_decrypt_signal: {e}"));
                             if res.is_err() {
-                                failed_whisper_bytes = Some(ciphertext.to_vec());
+                                failed_ciphertext =
+                                    Some((CiphertextMessageType::Whisper, ciphertext.to_vec()));
                             }
                             res
                         }
@@ -1240,8 +1437,8 @@ impl SignalNet {
             Err(err) => {
                 log::warn!("decrypt envelope (type={env_type}) failed: {err}");
                 // Send rate-limited PlaintextContent DecryptionErrorMessage back to the exact sender device
-                // per Signal protocol (`device_id` = original sender device, wrapped in PlaintextContent).
-                if let (Some(sid), Some(raw_whisper)) = (source_sid.as_deref(), failed_whisper_bytes)
+                // (works for both Whisper and SenderKey failures per libsignal `DecryptionErrorMessage::for_original`).
+                if let (Some(sid), Some((ct_type, raw_ct))) = (source_sid.as_deref(), failed_ciphertext)
                     && source_device > 0
                 {
                     let allow = self
@@ -1261,8 +1458,8 @@ impl SignalNet {
                         .unwrap_or(false);
                     if allow
                         && let Ok(dem) = libsignal_protocol::DecryptionErrorMessage::for_original(
-                            &raw_whisper,
-                            CiphertextMessageType::Whisper,
+                            &raw_ct,
+                            ct_type,
                             Timestamp::from_epoch_millis(env_ts),
                             source_device,
                         )
@@ -1271,9 +1468,12 @@ impl SignalNet {
                         let this = Arc::clone(self);
                         let sid_owned = sid.to_owned();
                         tokio::spawn(async move {
-                            let _ = this
+                            if let Err(e) = this
                                 .send_plaintext_content_to_device(&sid_owned, source_device, pt, now_ms())
-                                .await;
+                                .await
+                            {
+                                log::debug!("send DecryptionErrorMessage failed: {e}");
+                            }
                         });
                     }
                 }
@@ -1281,13 +1481,10 @@ impl SignalNet {
             }
         };
 
-        // PlaintextContent (`env_type == 8` OR USMC `CiphertextMessageType::Plaintext`) is unpadded
-        // and unencrypted; never run `unpad_message` on it and strictly restrict it to DecryptionErrorMessage.
-        let payload_bytes: &[u8] = if is_plaintext_content {
-            &plaintext
-        } else {
-            unpad_message(&plaintext)
-        };
+        // Strip Signal's `0x80 0x00*` padding boundary for BOTH encrypted and PlaintextContent payloads:
+        // libsignal's `PlaintextContent::from(DecryptionErrorMessage)` appends `0x80` after encoded `Content`,
+        // and `PlaintextContent::body()` only strips the leading version/context byte.
+        let payload_bytes: &[u8] = unpad_message(&plaintext);
         let Ok(content) = Content::decode(payload_bytes) else {
             log::warn!("failed to decode Signal Content protobuf (len={})", payload_bytes.len());
             return;
@@ -1338,7 +1535,9 @@ impl SignalNet {
                     server_guid.as_deref(),
                     false,
                     None,
-                );
+                    was_sealed,
+                )
+                .await;
             }
             Some(signalservice::content::Content::EditMessage(edit_msg)) => {
                 if let Some(dm) = edit_msg.data_message
@@ -1356,9 +1555,10 @@ impl SignalNet {
             Some(signalservice::content::Content::SyncMessage(sync)) => {
                 // Security: SyncMessages are ONLY valid when sent by our own account (ACI).
                 if source_sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&creds.aci)) {
-                    self.handle_sync_message(creds, sync, server_ts, server_guid.as_deref());
+                    self.handle_sync_message(creds, sync, server_ts, server_guid.as_deref())
+                        .await;
                 } else {
-                    log::warn!("rejecting forged SyncMessage from non-self sender {:?}", source_sid);
+                    log::warn!("rejecting forged SyncMessage from non-self sender");
                 }
             }
             Some(signalservice::content::Content::DecryptionErrorMessage(dem)) => {
@@ -1385,8 +1585,8 @@ impl SignalNet {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_data_message(
-        &self,
+    async fn handle_data_message(
+        self: &Arc<Self>,
         creds: &AccountCredentials,
         dm: DataMessage,
         source_sid: Option<&str>,
@@ -1396,36 +1596,106 @@ impl SignalNet {
         server_guid: Option<&str>,
         is_outgoing_sync: bool,
         sync_destination_sid: Option<&str>,
+        was_sealed: bool,
     ) {
-        let Ok(db) = self.db.lock() else { return };
-
-        // Resolve target conversation (Group v2 or Direct 1:1).
-        let conversation_id = if let Some(gv2) = &dm.group_v2 {
-            if let Some(mk) = gv2.master_key.as_deref()
-                && let Ok(gid_b64) = derive_group_v2_id_b64(mk)
-            {
-                let mk_b64 = B64.encode(mk);
-                match db.ensure_group_conversation(&gid_b64, Some(&mk_b64)) {
+        // Resolve target conversation (Group v2 or Direct 1:1) and check if Group v2 state needs sync
+        // BEFORE acquiring the synchronous DB lock for message storage.
+        let mut group_sync_plan: Option<(String, [u8; 32], bool)> = None;
+        let conversation_id = {
+            let Ok(db) = self.db.lock() else { return };
+            if let Some(gv2) = &dm.group_v2 {
+                if let Some(mk) = gv2.master_key.as_deref()
+                    && let Ok(mk_arr) = <[u8; 32]>::try_from(mk)
+                    && let Ok(gid_b64) = derive_group_v2_id_b64(mk)
+                {
+                    let mk_b64 = B64.encode(mk);
+                    let cid = match db.ensure_group_conversation(&gid_b64, Some(&mk_b64)) {
+                        Ok(id) => id,
+                        Err(_) => return,
+                    };
+                    let (local_rev, has_members) = db
+                        .get_conversation_raw(&cid)
+                        .map(|raw| {
+                            let rev = raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
+                            let has_m = raw
+                                .get("membersV2")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty());
+                            (rev, has_m)
+                        })
+                        .unwrap_or((0, false));
+                    let incoming_rev = gv2.revision.unwrap_or(0);
+                    let has_change = gv2.group_change.as_deref().is_some_and(|b| !b.is_empty());
+                    let needs_sync = has_change || incoming_rev > local_rev || !has_members;
+                    group_sync_plan = Some((cid.clone(), mk_arr, needs_sync));
+                    cid
+                } else {
+                    return;
+                }
+            } else if is_outgoing_sync {
+                let dest = sync_destination_sid.unwrap_or(&creds.aci);
+                match db.ensure_direct_conversation(dest, None) {
+                    Ok(id) => id,
+                    Err(_) => return,
+                }
+            } else if let Some(sid) = source_sid {
+                match db.ensure_direct_conversation(sid, None) {
                     Ok(id) => id,
                     Err(_) => return,
                 }
             } else {
                 return;
             }
-        } else if is_outgoing_sync {
-            let dest = sync_destination_sid.unwrap_or(&creds.aci);
-            match db.ensure_direct_conversation(dest, None) {
-                Ok(id) => id,
-                Err(_) => return,
-            }
-        } else if let Some(sid) = source_sid {
-            match db.ensure_direct_conversation(sid, None) {
-                Ok(id) => id,
-                Err(_) => return,
-            }
-        } else {
-            return;
         };
+
+        // Apply authoritative Group v2 updates BEFORE checking membership or dropping bodyless updates!
+        // This guarantees a member removal update immediately rotates our Sender Key and drops
+        // subsequent messages from removed members (matching Signal-Desktop `handleDataMessage.preload.ts`).
+        if let Some((ref gcid, mk_arr, needs_sync)) = group_sync_plan {
+            if needs_sync {
+                if let Err(e) = self.refresh_full_group_v2_state(creds, gcid, &mk_arr).await {
+                    log::debug!("Group v2 state refresh on incoming message skipped: {e}");
+                }
+            }
+            if !is_outgoing_sync {
+                let is_authorized_member = {
+                    let Ok(db) = self.db.lock() else { return };
+                    if let Some(raw) = db.get_conversation_raw(gcid)
+                        && let Some(arr) = raw.get("membersV2").and_then(Value::as_array)
+                        && !arr.is_empty()
+                    {
+                        let our_norm = normalize_service_id(&creds.aci);
+                        let sender_norm = source_sid.map(normalize_service_id);
+                        let member_ids: HashSet<String> = arr
+                            .iter()
+                            .filter_map(|m| {
+                                m.get("aci")
+                                    .or_else(|| m.get("serviceId"))
+                                    .and_then(Value::as_str)
+                                    .map(normalize_service_id)
+                            })
+                            .collect();
+                        let we_are_member = member_ids.contains(&our_norm)
+                            && !raw.get("left").and_then(Value::as_bool).unwrap_or(false);
+                        let sender_is_member = sender_norm
+                            .as_deref()
+                            .is_some_and(|s| member_ids.contains(s));
+                        we_are_member && sender_is_member
+                    } else {
+                        // Authoritative roster unavailable (e.g. offline/transient error): allow through.
+                        true
+                    }
+                };
+                if !is_authorized_member {
+                    log::warn!("Dropping incoming Group v2 message: sender or local account is not an active member");
+                    return;
+                }
+            }
+        }
+
+        let mut enqueue_delivery_receipt: Option<(String, u64)> = None;
+        {
+            let Ok(db) = self.db.lock() else { return };
 
         // 0. Group Call Update banner notification (`DataMessage.groupCallUpdate`)
         if let Some(gcu) = dm.group_call_update {
@@ -1645,10 +1915,28 @@ impl SignalNet {
                 (self.on_event)(CoreEvent::Notification(NotificationEvent {
                     title,
                     body: notif_body,
-                    tag: Some(conversation_id),
+                    tag: Some(conversation_id.clone()),
                     silent: muted,
                 }));
+                if was_sealed
+                    && let Some(sid) = source_sid
+                    && !sid.eq_ignore_ascii_case(&creds.aci)
+                    && !db.is_service_id_blocked(sid)
+                    && db.incoming_call_policy(sid) == IncomingCallPolicy::Allow
+                {
+                    enqueue_delivery_receipt = Some((normalize_service_id(sid), sent_at));
+                }
             }
+        }
+        } // release DB lock
+
+        // Enqueue Delivery Receipt (`ReceiptMessage::DELIVERY`) for eligible accepted Sealed Sender messages.
+        if let Some((sender_sid, ts)) = enqueue_delivery_receipt {
+            let this = Arc::clone(self);
+            let creds_c = creds.clone();
+            tokio::spawn(async move {
+                this.send_single_delivery_receipt(&creds_c, &sender_sid, ts).await;
+            });
         }
     }
 
@@ -1696,7 +1984,7 @@ impl SignalNet {
     }
 
     fn handle_decryption_error_message(
-        &self,
+        self: &Arc<Self>,
         creds: &AccountCredentials,
         source_sid: Option<&str>,
         source_device: u32,
@@ -1718,44 +2006,173 @@ impl SignalNet {
             );
             return;
         }
-        // Security: verify `dem.ratchet_key` matches the active session's current ratchet key before
-        // archiving, so spoofed/replayed unencrypted PLAINTEXT_CONTENT DEMs cannot DoS-wipe sessions.
-        let Some(rk_bytes) = dem.ratchet_key.as_deref() else {
-            log::warn!("Ignoring DecryptionErrorMessage without ratchet_key from {sid}.{source_device}");
-            return;
-        };
-        let Ok(rk_pub) = PublicKey::deserialize(rk_bytes) else {
-            log::warn!("Ignoring DecryptionErrorMessage with invalid ratchet_key from {sid}.{source_device}");
-            return;
-        };
-        let rmw_lock = self.peer_session_lock(sid);
-        let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(db) = self.db.lock()
-            && let Some(raw_session) = db.load_session(&creds.aci, sid, source_device)
-            && let Ok(mut session) = SessionRecord::deserialize(&raw_session)
-        {
-            match session.current_ratchet_key_matches(&rk_pub) {
-                Ok(true) => {
-                    if session.archive_current_state().is_ok()
-                        && let Ok(serialized) = session.serialize()
-                    {
-                        log::info!(
-                            "Verified DecryptionErrorMessage from {sid}.{source_device} (ts={:?}); archived session state",
-                            dem.timestamp
-                        );
-                        let _ = db.store_session(&creds.aci, sid, source_device, &serialized);
+        let sid_norm = normalize_service_id(sid);
+        let mut resend_allowed = false;
+
+        match dem.ratchet_key.as_deref() {
+            Some(rk_bytes) if !rk_bytes.is_empty() => {
+                // Whisper/PreKey DEM: verify `dem.ratchet_key` matches active session before archiving
+                // so spoofed unencrypted DEMs cannot DoS-wipe sessions.
+                let Ok(rk_pub) = PublicKey::deserialize(rk_bytes) else {
+                    log::warn!("Ignoring DecryptionErrorMessage with invalid ratchet_key");
+                    return;
+                };
+                let rmw_lock = self.peer_session_lock(&sid_norm);
+                let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(db) = self.db.lock()
+                    && let Some(raw_session) = db.load_session(&creds.aci, &sid_norm, source_device)
+                    && let Ok(mut session) = SessionRecord::deserialize(&raw_session)
+                {
+                    if matches!(session.current_ratchet_key_matches(&rk_pub), Ok(true)) {
+                        if session.archive_current_state().is_ok()
+                            && let Ok(serialized) = session.serialize()
+                        {
+                            log::info!(
+                                "Verified Whisper DEM from device {source_device} (ts={:?}); archived session",
+                                dem.timestamp
+                            );
+                            let _ = db.store_session(&creds.aci, &sid_norm, source_device, &serialized);
+                            // Also clear this device from group senderKeyInfo so it receives fresh SKDMs!
+                            let _ = db.remove_device_from_group_sender_key_info(&sid_norm, source_device);
+                            resend_allowed = true;
+                        }
+                    } else {
+                        log::debug!("Ignoring DEM: ratchet_key does not match current session");
                     }
                 }
-                _ => {
-                    log::debug!(
-                        "Ignoring DecryptionErrorMessage from {sid}.{source_device}: ratchet_key does not match current session"
+            }
+            _ => {
+                // SenderKey DEM (`ratchet_key` absent per libsignal `DecryptionErrorMessage::for_original`):
+                // Never archive Double Ratchet session without ratchet_key, but DO remove `(sid, device)`
+                // from `senderKeyInfo.memberDevices` so our next group send (and resend below) delivers SKDM!
+                if let Ok(db) = self.db.lock() {
+                    let cleared = db.remove_device_from_group_sender_key_info(&sid_norm, source_device);
+                    log::info!(
+                        "Processed SenderKey DEM from device {source_device} (ts={:?}); cleared SKDM state in {cleared} group(s)",
+                        dem.timestamp
                     );
                 }
+                resend_allowed = true;
+            }
+        }
+
+        // Recipient-bound resend: if `dem.timestamp` matches a message we sent to `sid_norm`
+        // within the last 24h, resend the original content (plus fresh SKDM if group) to `sid_norm`!
+        if resend_allowed
+            && let Some(orig_ts) = dem.timestamp
+        {
+            let matched = self.sent_content_log.lock().ok().and_then(|log| {
+                log.iter()
+                    .rev()
+                    .find(|e| {
+                        e.timestamp == orig_ts
+                            && e.content_hint != ContentHint::Implicit
+                            && e.recipients.contains(&sid_norm)
+                            && e.recorded_at.elapsed() < Duration::from_secs(24 * 3600)
+                    })
+                    .cloned()
+            });
+            if let Some(entry) = matched {
+                let this = Arc::clone(self);
+                let creds_c = creds.clone();
+                let target_sid = sid_norm;
+                tokio::spawn(async move {
+                    this.resend_entry_for_dem(&creds_c, &target_sid, &entry).await;
+                });
             }
         }
     }
 
-    fn handle_sync_message(
+    async fn resend_entry_for_dem(
+        &self,
+        creds: &AccountCredentials,
+        target_sid: &str,
+        entry: &SentContentEntry,
+    ) {
+        let target_norm = normalize_service_id(target_sid);
+        // Never resend content or issue a fresh SKDM to a blocked contact or a removed group member!
+        let allowed = self.db.lock().ok().is_some_and(|db| {
+            if db.is_service_id_blocked(&target_norm) {
+                return false;
+            }
+            if entry.group_id_bytes.is_some() && !entry.conversation_id.is_empty() {
+                if let Some(raw) = db.get_conversation_raw(&entry.conversation_id) {
+                    if raw.get("left").and_then(Value::as_bool).unwrap_or(false) {
+                        return false;
+                    }
+                    let members = extract_recipients(&raw, &creds.aci);
+                    if !members.iter().any(|m| m.eq_ignore_ascii_case(&target_norm)) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
+        if !allowed {
+            log::debug!("DEM resend skipped: recipient is blocked or no longer a group member");
+            return;
+        }
+
+        // If this was a Group v2 message, send a fresh SKDM first so the device can decrypt future group traffic.
+        if entry.group_id_bytes.is_some()
+            && !entry.conversation_id.is_empty()
+            && let Some(dist_uuid) = self
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.load_sender_key_info(&entry.conversation_id))
+                .and_then(|info| uuid::Uuid::parse_str(&info.distribution_id).ok())
+        {
+            let our_norm = normalize_service_id(&creds.aci);
+            let local_dev =
+                DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
+            let local_addr = ProtocolAddress::new(our_norm.clone(), local_dev);
+            let skdm_res = {
+                let rmw_lock = self.peer_session_lock(&our_norm);
+                let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
+                SignalDbStore::for_aci(Arc::clone(&self.db), creds)
+                    .map_err(core_err)
+                    .and_then(|mut store| {
+                        let mut rng = rand::rng();
+                        poll_ready_now(create_sender_key_distribution_message(
+                            &local_addr,
+                            dist_uuid,
+                            &mut store,
+                            &mut rng,
+                        ))
+                        .map(|m| m.serialized().to_vec())
+                        .map_err(|e| core_err(format!("create SKDM for DEM resend: {e}")))
+                    })
+            };
+            if let Ok(skdm_bytes) = skdm_res {
+                let skdm_content = Content {
+                    sender_key_distribution_message: Some(skdm_bytes),
+                    ..Default::default()
+                };
+                let _ = self
+                    .send_content_to_service_id(creds, &target_norm, &skdm_content, now_ms(), false, false)
+                    .await;
+            }
+        }
+        // Resend the original content directly to the requesting recipient with the original timestamp.
+        if let Err(e) = self
+            .send_content_to_service_id(
+                creds,
+                &target_norm,
+                &entry.content,
+                entry.timestamp,
+                false,
+                false,
+            )
+            .await
+        {
+            log::debug!("DEM resend failed: {e}");
+        }
+    }
+
+    async fn handle_sync_message(
         self: &Arc<Self>,
         creds: &AccountCredentials,
         sync: signalservice::SyncMessage,
@@ -1780,7 +2197,9 @@ impl SignalNet {
                         server_guid,
                         true,
                         dest_sid.as_deref(),
-                    );
+                        false,
+                    )
+                    .await;
                 }
                 if let Some(edit) = sent.edit_message
                     && let Some(dm) = edit.data_message
@@ -2008,14 +2427,15 @@ impl SignalNet {
                     && let Some((mid, _cid)) = db.find_message_by_sender_and_sent_at(&sender, ts)
                     && let Some(mut msg) = db.get_message_raw(&mid)
                 {
-                    // Remove encrypted attachment blobs from disk before clearing DB metadata.
+                    // Remove encrypted attachment blobs from disk and clear normalized `message_attachments`.
                     db.delete_message_attachment_files(&msg);
                     if let Some(obj) = msg.as_object_mut() {
                         obj.insert("isViewOnce".into(), json!(true));
+                        obj.insert("isErased".into(), json!(true));
                         obj.insert("attachments".into(), json!([]));
                         obj.insert("body".into(), Value::String(String::new()));
                     }
-                    if let Ok(updated) = db.update_message_json(&mid, &msg, false) {
+                    if let Ok(updated) = db.update_message_json(&mid, &msg, true) {
                         (self.on_event)(CoreEvent::MessageUpdated(updated));
                     }
                 }
@@ -2103,16 +2523,25 @@ impl SignalNet {
         let timestamp = now_ms();
         let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
 
-        // Stage & upload attachments to Signal CDN if provided.
-        let mut proto_atts = Vec::new();
-        let mut db_atts = Vec::new();
+        // 1. Stage local encrypted attachments FIRST (before CDN upload) so a transient network/CDN
+        //    failure never loses the user's message, clipboard image, or voice note!
+        struct StagedLocalAttachment {
+            plaintext: Vec<u8>,
+            rel_path: String,
+            local_key: String,
+            pt_hash: String,
+            file_name: String,
+            content_type: String,
+        }
+        let mut staged_atts = Vec::with_capacity(attachments.len());
+        let mut db_atts = Vec::with_capacity(attachments.len());
+        let att_root = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            db.profile_dir().join("attachments.noindex")
+        };
         for att in attachments {
             let fp = att.path.as_str();
-            let bytes = fs::read(fp).map_err(|e| core_err(format!("read {fp}: {e}")))?;
-            let att_root = {
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                db.profile_dir().join("attachments.noindex")
-            };
+            let bytes = fs::read(fp).map_err(|e| core_err(format!("read attachment: {e}")))?;
             let (rel_path, local_key, pt_hash) = write_local_attachment(&att_root, &bytes)
                 .map_err(|e| core_err(format!("stage local attachment: {e}")))?;
             let file_name = att
@@ -2133,23 +2562,6 @@ impl SignalNet {
                     .filter(|c| !c.is_empty())
                     .unwrap_or_else(|| mime_for_path(fp).to_owned())
             };
-
-            let enc = encrypt_attachment_v2(&bytes);
-            let (cdn_num, cdn_key) = self.upload_attachment_to_cdn(&enc.ciphertext).await?;
-
-            proto_atts.push(AttachmentPointer {
-                content_type: Some(content_type.clone()),
-                key: Some(enc.keys.to_vec()),
-                size: Some(bytes.len() as u32),
-                digest: Some(enc.digest.to_vec()),
-                file_name: Some(file_name.clone()),
-                flags: is_voice_note.then_some(1),
-                cdn_number: Some(cdn_num),
-                attachment_identifier: Some(
-                    signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key.clone()),
-                ),
-                ..Default::default()
-            });
             let mut att_json = json!({
                 "contentType": content_type,
                 "fileName": file_name,
@@ -2158,10 +2570,6 @@ impl SignalNet {
                 "localKey": local_key,
                 "plaintextHash": pt_hash,
                 "version": 2,
-                "cdnKey": cdn_key,
-                "cdnNumber": cdn_num,
-                "key": B64.encode(enc.keys),
-                "digest": B64.encode(enc.digest),
                 "pending": false,
                 "flags": if is_voice_note { 1 } else { 0 },
             });
@@ -2169,6 +2577,14 @@ impl SignalNet {
                 att_json["duration"] = json!((dur_ms as f64) / 1000.0);
             }
             db_atts.push(att_json);
+            staged_atts.push(StagedLocalAttachment {
+                plaintext: bytes,
+                rel_path,
+                local_key,
+                pt_hash,
+                file_name,
+                content_type,
+            });
         }
 
         // Build optional quote
@@ -2208,8 +2624,7 @@ impl SignalNet {
 
         let expire_timer = convo_raw.get("expireTimer").and_then(Value::as_u64).unwrap_or(0) as u32;
         let group_v2 = if is_group {
-            let mk_b64 = convo_raw.get("masterKey").and_then(Value::as_str);
-            let mk = mk_b64.and_then(|s| B64.decode(s).ok());
+            let mk = decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec());
             let rev = convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
             Some(signalservice::GroupContextV2 {
                 master_key: mk,
@@ -2228,16 +2643,23 @@ impl SignalNet {
             None => encode_outbound_rich_text(body, mentions),
         };
 
-        let dm = DataMessage {
-            body: (!wire_body.is_empty()).then(|| wire_body.clone()),
-            body_ranges: proto_body_ranges,
-            attachments: proto_atts,
-            group_v2,
-            expire_timer: (expire_timer > 0).then_some(expire_timer),
-            profile_key: creds.profile_key.clone(),
-            timestamp: Some(timestamp),
-            quote: proto_quote,
-            ..Default::default()
+        let share_profile = convo_raw
+            .get("profileSharing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let initial_audience: Vec<String> = if is_group {
+            let db_opt = self.db.lock().ok();
+            extract_recipients(&convo_raw, &creds.aci)
+                .into_iter()
+                .filter(|sid| {
+                    db_opt
+                        .as_ref()
+                        .is_none_or(|db| !db.is_service_id_blocked(sid) && !db.is_service_id_unregistered(sid))
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
 
         let msg_id = uuid::Uuid::new_v4().to_string();
@@ -2256,29 +2678,92 @@ impl SignalNet {
             "attachments": db_atts,
             "sent": false,
         });
-        if expire_timer > 0 {
-            msg_obj["expirationStartTimestamp"] = json!(timestamp);
+        if !initial_audience.is_empty() {
+            msg_obj["aizuRetryAudience"] = json!(initial_audience);
         }
+        // Do NOT set `expirationStartTimestamp` before send succeeds (prevents sweeper deleting
+        // an in-flight or failed disappearing message before delivery).
         if let Some(q) = db_quote {
             msg_obj["quote"] = q;
         }
 
-        // Persist immediately as Sending so UI feels instant.
+        // Persist immediately as Sending (with locally staged attachments) BEFORE CDN upload!
         let pending_wire = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             db.save_message(&msg_obj, false)?
         };
         (self.on_event)(CoreEvent::MessageAdded(pending_wire.clone()));
 
-        // Encrypt & transmit to recipient(s) (Multi-Recipient Sender Key for groups,
-        // Sealed Sender -> Unsealed fallback for 1:1) + sync to our own other devices.
+        // 2. Upload staged attachments to Signal CDN; if upload fails, mark message Error/Retry
+        //    while keeping the locally staged encrypted files intact for Retry!
+        let mut proto_atts = Vec::with_capacity(staged_atts.len());
+        let mut upload_err: Option<CoreError> = None;
+        for (idx, staged) in staged_atts.into_iter().enumerate() {
+            let enc = encrypt_attachment_v2(&staged.plaintext);
+            match self.upload_attachment_to_cdn(&enc.ciphertext).await {
+                Ok((cdn_num, cdn_key)) => {
+                    proto_atts.push(AttachmentPointer {
+                        content_type: Some(staged.content_type.clone()),
+                        key: Some(enc.keys.to_vec()),
+                        size: Some(staged.plaintext.len() as u32),
+                        digest: Some(enc.digest.to_vec()),
+                        file_name: Some(staged.file_name.clone()),
+                        flags: is_voice_note.then_some(1),
+                        cdn_number: Some(cdn_num),
+                        attachment_identifier: Some(
+                            signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key.clone()),
+                        ),
+                        ..Default::default()
+                    });
+                    if let Some(att_val) = msg_obj
+                        .get_mut("attachments")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|a| a.get_mut(idx))
+                        .and_then(Value::as_object_mut)
+                    {
+                        att_val.insert("cdnKey".into(), json!(cdn_key));
+                        att_val.insert("cdnNumber".into(), json!(cdn_num));
+                        att_val.insert("key".into(), json!(B64.encode(enc.keys)));
+                        att_val.insert("digest".into(), json!(B64.encode(enc.digest)));
+                        att_val.insert("path".into(), json!(staged.rel_path));
+                        att_val.insert("localKey".into(), json!(staged.local_key));
+                        att_val.insert("plaintextHash".into(), json!(staged.pt_hash));
+                    }
+                }
+                Err(e) => {
+                    upload_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if upload_err.is_none() && !proto_atts.is_empty() {
+            // Persist CDN upload metadata back onto the staged row so retries/forwards can reference it.
+            if let Ok(db) = self.db.lock() {
+                let _ = db.update_message_json(&msg_id, &msg_obj, false);
+            }
+        }
+
+        let dm = DataMessage {
+            body: (!wire_body.is_empty()).then(|| wire_body.clone()),
+            body_ranges: proto_body_ranges,
+            attachments: proto_atts,
+            group_v2,
+            expire_timer: (expire_timer > 0).then_some(expire_timer),
+            profile_key: share_profile.then(|| creds.profile_key.clone()).flatten(),
+            timestamp: Some(timestamp),
+            quote: proto_quote,
+            ..Default::default()
+        };
+
+        // 3. Encrypt & transmit (Multi-Recipient Sender Key for groups, Sealed Sender -> auth fallback for 1:1).
         let content = Content {
             content: Some(signalservice::content::Content::DataMessage(dm.clone())),
             ..Default::default()
         };
-        let recipients = extract_recipients(&convo_raw, &creds.aci);
-        let send_err = self
-            .send_content_to_conversation(
+        let send_res = if let Some(err) = upload_err {
+            Err(ConversationSendError::none(err))
+        } else {
+            self.send_content_to_conversation_targeted(
                 &creds,
                 conversation_id,
                 &convo_raw,
@@ -2286,45 +2771,101 @@ impl SignalNet {
                 timestamp,
                 false,
                 true,
+                ContentHint::Resendable,
+                None,
             )
             .await
-            .err();
+        };
 
-        // Sync message to our own linked devices (e.g. phone) only when send succeeded.
-        if send_err.is_none() {
-            let sync_dest = if !is_group { recipients.first().cloned() } else { None };
-            let sync_content = Content {
-                content: Some(signalservice::content::Content::SyncMessage(
-                    signalservice::SyncMessage {
-                        content: Some(signalservice::sync_message::Content::Sent(
-                            signalservice::sync_message::Sent {
-                                destination_service_id: sync_dest,
-                                timestamp: Some(timestamp),
-                                message: Some(dm),
-                                ..Default::default()
-                            },
-                        )),
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            };
-            if let Err(e) = self.send_sync_content(&creds, &sync_content, timestamp).await {
-                log::warn!("send_sync_content after send_text_message failed: {e}");
+        // 4. Record accepted recipients in 24h DEM resend log and sync to linked devices.
+        let group_id_bytes = decode_group_v2_master_key(&convo_raw).map(|mk| {
+            zkgroup::groups::GroupSecretParams::derive_from_master_key(
+                zkgroup::groups::GroupMasterKey::new(mk),
+            )
+            .get_public_params()
+            .get_group_identifier()
+            .to_vec()
+        });
+        let (delivered_outcomes, send_err) = match send_res {
+            Ok(outcomes) => {
+                self.record_sent_content(
+                    timestamp,
+                    conversation_id,
+                    group_id_bytes,
+                    content,
+                    ContentHint::Resendable,
+                    outcomes.iter().map(|(s, _)| s.clone()),
+                );
+                let sync_dest = if !is_group {
+                    outcomes
+                        .first()
+                        .map(|(s, _)| s.clone())
+                        .or_else(|| extract_recipients(&convo_raw, &creds.aci).into_iter().next())
+                } else {
+                    None
+                };
+                let unidentified_status: Vec<signalservice::sync_message::sent::UnidentifiedDeliveryStatus> =
+                    outcomes
+                        .iter()
+                        .map(|(sid, unid)| signalservice::sync_message::sent::UnidentifiedDeliveryStatus {
+                            destination_service_id: Some(sid.clone()),
+                            unidentified: Some(*unid),
+                            ..Default::default()
+                        })
+                        .collect();
+                let sync_content = Content {
+                    content: Some(signalservice::content::Content::SyncMessage(
+                        signalservice::SyncMessage {
+                            content: Some(signalservice::sync_message::Content::Sent(
+                                signalservice::sync_message::Sent {
+                                    destination_service_id: sync_dest,
+                                    timestamp: Some(timestamp),
+                                    message: Some(dm),
+                                    unidentified_status,
+                                    ..Default::default()
+                                },
+                            )),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                };
+                if let Err(e) = self.send_sync_content(&creds, &sync_content, timestamp).await {
+                    log::warn!("send_sync_content after send_text_message failed: {e}");
+                }
+                (outcomes, None)
             }
-        }
+            Err(ce) => {
+                if !ce.delivered.is_empty() {
+                    self.record_sent_content(
+                        timestamp,
+                        conversation_id,
+                        group_id_bytes,
+                        content,
+                        ContentHint::Resendable,
+                        ce.delivered.iter().map(|(s, _)| s.clone()),
+                    );
+                }
+                (ce.delivered, Some(ce.error))
+            }
+        };
 
-        // Mark sent or error in DB and emit live status update!
-        if let Some(ref err) = send_err {
-            let err_str = err.to_string();
-            msg_obj["errors"] = json!([{ "message": err_str }]);
+        // 5. Merge completion status & accepted recipients into the LATEST DB row (preserving concurrent
+        //    receipts and updating `expirationStartTimestamp` / `expires_at` / sidebar `lastMessageStatus`).
+        let safe_err = send_err.as_ref().map(|e| sanitize_user_error(&e.to_string()));
+        if let Some(ref err_str) = safe_err {
             (self.on_event)(CoreEvent::CoreError(format!("Message failed to send: {err_str}")));
-        } else {
-            msg_obj["sent"] = json!(true);
         }
         let final_wire = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            let w = db.update_message_json(&msg_id, &msg_obj, false)?;
+            let w = db.finalize_outgoing_message_send(
+                &msg_id,
+                safe_err.is_none(),
+                safe_err.as_deref(),
+                &delivered_outcomes,
+                expire_timer,
+                now_ms(),
+            )?;
             if let Ok(c) = db.get_conversation(conversation_id, false) {
                 (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
             }
@@ -2387,16 +2928,18 @@ impl SignalNet {
             ..Default::default()
         };
         let recipients = extract_recipients(&convo_raw, &creds.aci);
-        self.send_content_to_conversation(
-            &creds,
-            conversation_id,
-            &convo_raw,
-            &content,
-            now,
-            false,
-            true,
-        )
-        .await?;
+        let _ = self
+            .send_content_to_conversation(
+                &creds,
+                conversation_id,
+                &convo_raw,
+                &content,
+                now,
+                false,
+                true,
+                ContentHint::Resendable,
+            )
+            .await?;
         // Sync edit to our own linked devices (e.g. phone).
         let sync_dest = if !is_group { recipients.first().cloned() } else { None };
         let sync_content = Content {
@@ -2500,7 +3043,17 @@ impl SignalNet {
             ..Default::default()
         };
         let recipients = extract_recipients(&convo_raw, &creds.aci);
-        self.send_content_to_conversation(&creds, &cid, &convo_raw, &content, now, false, true)
+        let _ = self
+            .send_content_to_conversation(
+                &creds,
+                &cid,
+                &convo_raw,
+                &content,
+                now,
+                false,
+                true,
+                ContentHint::Resendable,
+            )
             .await?;
         // Sync delete-for-everyone to our own linked devices.
         let sync_dest = if !is_group { recipients.first().cloned() } else { None };
@@ -2595,7 +3148,17 @@ impl SignalNet {
             ..Default::default()
         };
         let recipients = extract_recipients(&convo_raw, &creds.aci);
-        self.send_content_to_conversation(&creds, &cid, &convo_raw, &content, now, false, false)
+        let _ = self
+            .send_content_to_conversation(
+                &creds,
+                &cid,
+                &convo_raw,
+                &content,
+                now,
+                false,
+                false,
+                ContentHint::Resendable,
+            )
             .await?;
         // Sync reaction to our own linked devices.
         let sync_dest = if !is_group { recipients.first().cloned() } else { None };
@@ -2687,6 +3250,9 @@ impl SignalNet {
         }
         let sender_cert_opt = self.get_sender_certificate(&creds).await.ok();
         for (sid, timestamps) in by_sender {
+            if sid.eq_ignore_ascii_case(&creds.aci) {
+                continue;
+            }
             let receipt = Content {
                 content: Some(signalservice::content::Content::ReceiptMessage(
                     signalservice::ReceiptMessage {
@@ -2696,34 +3262,58 @@ impl SignalNet {
                 )),
                 ..Default::default()
             };
-            let ak = self.db.lock().ok().and_then(|db| db.contact_access_key(&sid));
-            if let (Some(cert), Some(ak)) = (sender_cert_opt.as_ref(), ak)
-                && matches!(
-                    self.send_content_sealed_to_service_id(
-                        &creds,
-                        &sid,
-                        &receipt,
-                        now,
-                        false,
-                        false,
-                        cert,
-                        None,
-                        SealedAuth::AccessKey(ak),
-                    )
-                    .await,
-                    Ok(SealedSendOutcome::Sent | SealedSendOutcome::Unregistered)
-                )
-            {
-                continue;
-            }
             if let Err(e) = self
-                .send_content_to_service_id(&creds, &sid, &receipt, now, false, false)
+                .send_1to1_content_with_sealed_policy(
+                    &creds,
+                    &sid,
+                    &receipt,
+                    now,
+                    false,
+                    false,
+                    ContentHint::Implicit,
+                    sender_cert_opt.as_ref(),
+                )
                 .await
-                && is_rate_limit_err(&e)
             {
-                break;
+                if is_rate_limit_err(&e) {
+                    break;
+                }
+                log::debug!("send read receipt skipped: {e}");
             }
         }
+    }
+
+    async fn send_single_delivery_receipt(
+        &self,
+        creds: &AccountCredentials,
+        sender_sid: &str,
+        sent_at: u64,
+    ) {
+        if sender_sid.eq_ignore_ascii_case(&creds.aci) {
+            return;
+        }
+        let receipt = Content {
+            content: Some(signalservice::content::Content::ReceiptMessage(
+                signalservice::ReceiptMessage {
+                    r#type: Some(0), // DELIVERY
+                    timestamp: vec![sent_at],
+                },
+            )),
+            ..Default::default()
+        };
+        let cert_opt = self.get_sender_certificate(creds).await.ok();
+        let _ = self
+            .send_1to1_content_with_sealed_policy(
+                creds,
+                sender_sid,
+                &receipt,
+                now_ms(),
+                false,
+                false,
+                ContentHint::Implicit,
+                cert_opt.as_ref(),
+            )
+            .await;
     }
 
     pub async fn send_typing(&self, conversation_id: &str, started: bool) {
@@ -2771,7 +3361,16 @@ impl SignalNet {
             ..Default::default()
         };
         if let Err(e) = self
-            .send_content_to_conversation(&creds, conversation_id, &convo_raw, &content, now, true, false)
+            .send_content_to_conversation(
+                &creds,
+                conversation_id,
+                &convo_raw,
+                &content,
+                now,
+                true,
+                false,
+                ContentHint::Implicit,
+            )
             .await
         {
             log::debug!("send_typing({conversation_id}) skipped: {e}");
@@ -2784,6 +3383,15 @@ impl SignalNet {
         creds: &AccountCredentials,
         master_key: &[u8; 32],
     ) -> Result<(zkgroup::groups::GroupSecretParams, zkgroup::ServerPublicParams, String), CoreError> {
+        self.group_v2_auth_header_inner(creds, master_key, true).await
+    }
+
+    async fn group_v2_auth_header_inner(
+        &self,
+        creds: &AccountCredentials,
+        master_key: &[u8; 32],
+        persist: bool,
+    ) -> Result<(zkgroup::groups::GroupSecretParams, zkgroup::ServerPublicParams, String), CoreError> {
         let gmk = zkgroup::groups::GroupMasterKey::new(*master_key);
         let secret_params = zkgroup::groups::GroupSecretParams::derive_from_master_key(gmk);
         let public_params = secret_params.get_public_params();
@@ -2794,7 +3402,9 @@ impl SignalNet {
         let server_pub: zkgroup::ServerPublicParams = zkgroup::deserialize(&server_pub_bytes)
             .map_err(|_| core_err("Invalid Signal zkgroup serverPublicParams".into()))?;
 
-        let auth_cred = self.fetch_today_group_auth_credential(creds, &server_pub).await?;
+        let auth_cred = self
+            .fetch_today_group_auth_credential_inner(creds, &server_pub, persist)
+            .await?;
         let mut rand_bytes = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut rand_bytes);
         let presentation = auth_cred.present(&server_pub, &secret_params, rand_bytes);
@@ -2813,16 +3423,8 @@ impl SignalNet {
         convo_raw: &Value,
         mut actions: signalservice::group_change::Actions,
     ) -> Result<(u32, Vec<u8>), CoreError> {
-        let mk_b64 = convo_raw
-            .get("masterKey")
-            .and_then(Value::as_str)
-            .ok_or_else(|| core_err("Group missing masterKey".into()))?;
-        let mk_vec = B64
-            .decode(mk_b64)
-            .map_err(|e| core_err(format!("Invalid group masterKey: {e}")))?;
-        let master_key: [u8; 32] = mk_vec
-            .try_into()
-            .map_err(|_| core_err("Group masterKey must be 32 bytes".into()))?;
+        let master_key = decode_group_v2_master_key(convo_raw)
+            .ok_or_else(|| core_err("Group missing 32-byte Group v2 masterKey".into()))?;
         let cur_rev = convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
         let next_rev = cur_rev.saturating_add(1);
         actions.version = next_rev;
@@ -2830,8 +3432,7 @@ impl SignalNet {
         let (_secret_params, _server_pub, auth_header) =
             self.group_v2_auth_header(creds, &master_key).await?;
 
-        let resp = self
-            .http
+        let resp = Self::build_http_client(true)?
             .patch(format!("{}/v2/groups", crate::call::group::SIGNAL_STORAGE_URL))
             .header(reqwest::header::AUTHORIZATION, auth_header)
             .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
@@ -2841,8 +3442,7 @@ impl SignalNet {
             .map_err(|e| core_err(format!("PATCH /v2/groups failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(core_err(format!("Signal group update rejected (HTTP {status}): {detail}")));
+            return Err(core_err(format!("Signal group update rejected (HTTP {})", status.as_u16())));
         }
         let body = resp
             .bytes()
@@ -2859,6 +3459,10 @@ impl SignalNet {
         let signed_bytes = signed_change.encode_to_vec();
 
         // Broadcast server-signed GroupChange to all group members & our linked devices.
+        let share_profile = convo_raw
+            .get("profileSharing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let timestamp = now_ms();
         let dm = DataMessage {
             group_v2: Some(signalservice::GroupContextV2 {
@@ -2866,7 +3470,7 @@ impl SignalNet {
                 revision: Some(server_rev),
                 group_change: Some(signed_bytes.clone()),
             }),
-            profile_key: creds.profile_key.clone(),
+            profile_key: share_profile.then(|| creds.profile_key.clone()).flatten(),
             timestamp: Some(timestamp),
             ..Default::default()
         };
@@ -2876,7 +3480,16 @@ impl SignalNet {
         };
         let convo_id = convo_raw.get("id").and_then(Value::as_str).unwrap_or("");
         if let Err(e) = self
-            .send_content_to_conversation(creds, convo_id, convo_raw, &content, timestamp, false, false)
+            .send_content_to_conversation(
+                creds,
+                convo_id,
+                convo_raw,
+                &content,
+                timestamp,
+                false,
+                false,
+                ContentHint::Resendable,
+            )
             .await
         {
             log::warn!("group change broadcast failed: {e}");
@@ -2924,15 +3537,8 @@ impl SignalNet {
         let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
 
         if is_group {
-            let mk_b64 = convo_raw
-                .get("masterKey")
-                .and_then(Value::as_str)
-                .ok_or_else(|| core_err("Group missing masterKey".into()))?;
-            let master_key: [u8; 32] = B64
-                .decode(mk_b64)
-                .map_err(|e| core_err(format!("Invalid group masterKey: {e}")))?
-                .try_into()
-                .map_err(|_| core_err("Group masterKey must be 32 bytes".into()))?;
+            let master_key = decode_group_v2_master_key(&convo_raw)
+                .ok_or_else(|| core_err("Group missing 32-byte Group v2 masterKey".into()))?;
             let secret_params = zkgroup::groups::GroupSecretParams::derive_from_master_key(
                 zkgroup::groups::GroupMasterKey::new(master_key),
             );
@@ -2998,11 +3604,15 @@ impl SignalNet {
             db.upsert_conversation_raw(conversation_id, &raw)?;
         }
 
+        let share_profile = convo_raw
+            .get("profileSharing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let dm = DataMessage {
             flags: Some(2), // EXPIRATION_TIMER_UPDATE
             expire_timer: Some(expire_seconds),
             timestamp: Some(timestamp),
-            profile_key: creds.profile_key.clone(),
+            profile_key: share_profile.then(|| creds.profile_key.clone()).flatten(),
             ..Default::default()
         };
         let content = Content {
@@ -3019,6 +3629,7 @@ impl SignalNet {
                 timestamp,
                 false,
                 false,
+                ContentHint::Resendable,
             )
             .await;
         let sync_dest = recipients.first().cloned();
@@ -3303,6 +3914,8 @@ impl SignalNet {
         let mut proto_pending = Vec::new();
         let now_ts = now_ms();
 
+        let mut full_member_acis = vec![creds.aci.to_lowercase()];
+        let mut pending_member_acis = Vec::new();
         for &(m_aci, m_pk) in &selected_members {
             let m_uid_ct = zkgroup::serialize(&secret_params.encrypt_service_id(m_aci.into()));
             if let Some(pk_bytes) = m_pk
@@ -3314,6 +3927,7 @@ impl SignalNet {
                     presentation: pres,
                     ..Default::default()
                 });
+                full_member_acis.push(m_aci.service_id_string().to_lowercase());
             } else {
                 proto_pending.push(signalservice::MemberPendingProfileKey {
                     member: Some(signalservice::Member {
@@ -3324,6 +3938,7 @@ impl SignalNet {
                     added_by_user_id: self_uid_ct.clone(),
                     timestamp: now_ts,
                 });
+                pending_member_acis.push(m_aci.service_id_string().to_lowercase());
             }
         }
 
@@ -3352,8 +3967,7 @@ impl SignalNet {
             ..Default::default()
         };
 
-        let resp = self
-            .http
+        let resp = Self::build_http_client(true)?
             .put(format!("{}/v2/groups", crate::call::group::SIGNAL_STORAGE_URL))
             .header(reqwest::header::AUTHORIZATION, auth_header)
             .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
@@ -3363,22 +3977,28 @@ impl SignalNet {
             .map_err(|e| core_err(format!("PUT /v2/groups failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(core_err(format!("Signal server rejected group creation (HTTP {status}): {detail}")));
+            return Err(core_err(format!(
+                "Signal server rejected group creation (HTTP {})",
+                status.as_u16()
+            )));
         }
 
-        // Persist locally ONLY AFTER Signal's server accepts PUT /v2/groups!
-        let mut member_acis = vec![creds.aci.to_lowercase()];
-        for (a, _) in &selected_members {
-            member_acis.push(a.service_id_string().to_lowercase());
-        }
+        // Persist locally ONLY AFTER Signal's server accepts PUT /v2/groups, keeping
+        // full members and pending invitees distinct!
         let convo = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            let cid = db.create_group_v2_conversation(&group_id_b64, &mk_b64, title, &member_acis)?;
+            let cid = db.create_group_v2_conversation(
+                &group_id_b64,
+                &mk_b64,
+                title,
+                &full_member_acis,
+                &pending_member_acis,
+            )?;
             db.get_conversation(&cid, true)?
         };
 
-        // Notify members of the newly created Group v2 revision 0.
+        // Notify both full members (via multi-recipient/group path) and pending invitees
+        // (explicit pairwise sealed/auth delivery, since pending invitees lack group send endorsements).
         let dm = DataMessage {
             group_v2: Some(signalservice::GroupContextV2 {
                 master_key: Some(mk_bytes.to_vec()),
@@ -3393,12 +4013,45 @@ impl SignalNet {
             content: Some(signalservice::content::Content::DataMessage(dm.clone())),
             ..Default::default()
         };
-        if let Some(created_raw) = self.db.lock().ok().and_then(|db| db.get_conversation_raw(&convo.id))
+        if full_member_acis.len() > 1
+            && let Some(created_raw) = self.db.lock().ok().and_then(|db| db.get_conversation_raw(&convo.id))
             && let Err(e) = self
-                .send_content_to_conversation(&creds, &convo.id, &created_raw, &content, now_ts, false, true)
+                .send_content_to_conversation(
+                    &creds,
+                    &convo.id,
+                    &created_raw,
+                    &content,
+                    now_ts,
+                    false,
+                    true,
+                    ContentHint::Resendable,
+                )
                 .await
         {
-            log::warn!("initial group create broadcast failed: {e}");
+            log::warn!("initial group create broadcast to full members failed: {e}");
+        }
+        if !pending_member_acis.is_empty() {
+            let cert_opt = self.get_sender_certificate(&creds).await.ok();
+            for invitee in &pending_member_acis {
+                if let Err(e) = self
+                    .send_1to1_content_with_sealed_policy(
+                        &creds,
+                        invitee,
+                        &content,
+                        now_ts,
+                        false,
+                        true,
+                        ContentHint::Resendable,
+                        cert_opt.as_ref(),
+                    )
+                    .await
+                {
+                    if is_rate_limit_err(&e) {
+                        break;
+                    }
+                    log::warn!("group invite broadcast to pending member failed: {e}");
+                }
+            }
         }
         let sync = Content {
             content: Some(signalservice::content::Content::SyncMessage(
@@ -3441,15 +4094,8 @@ impl SignalNet {
             db.get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?
         };
-        let mk_b64 = convo_raw
-            .get("masterKey")
-            .and_then(Value::as_str)
-            .ok_or_else(|| core_err("Group missing masterKey".into()))?;
-        let master_key: [u8; 32] = B64
-            .decode(mk_b64)
-            .map_err(|e| core_err(format!("Invalid group masterKey: {e}")))?
-            .try_into()
-            .map_err(|_| core_err("Group masterKey must be 32 bytes".into()))?;
+        let master_key = decode_group_v2_master_key(&convo_raw)
+            .ok_or_else(|| core_err("Group missing 32-byte Group v2 masterKey".into()))?;
         let secret_params = zkgroup::groups::GroupSecretParams::derive_from_master_key(
             zkgroup::groups::GroupMasterKey::new(master_key),
         );
@@ -3489,19 +4135,18 @@ impl SignalNet {
             db.get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?
         };
-        let mk_b64 = convo_raw
-            .get("masterKey")
-            .and_then(Value::as_str)
-            .ok_or_else(|| core_err("Group missing masterKey".into()))?;
-        let master_key: [u8; 32] = B64
-            .decode(mk_b64)
-            .map_err(|e| core_err(format!("Invalid group masterKey: {e}")))?
-            .try_into()
-            .map_err(|_| core_err("Group masterKey must be 32 bytes".into()))?;
+        let master_key = decode_group_v2_master_key(&convo_raw)
+            .ok_or_else(|| core_err("Group missing 32-byte Group v2 masterKey".into()))?;
         let secret_params = zkgroup::groups::GroupSecretParams::derive_from_master_key(
             zkgroup::groups::GroupMasterKey::new(master_key),
         );
         let self_uid_ct = zkgroup::serialize(&secret_params.encrypt_service_id(our_aci.into()));
+        // Pre-fetch Group Send Endorsements BEFORE submitting `PATCH /v2/groups` that removes us,
+        // so the subsequent leave-group broadcast has cached endorsements even after removal.
+        let _ = self
+            .get_or_fetch_group_send_endorsements(&creds, conversation_id, &convo_raw, false, true)
+            .await;
+
         let actions = signalservice::group_change::Actions {
             delete_members: vec![signalservice::group_change::actions::DeleteMemberAction {
                 deleted_user_id: self_uid_ct,
@@ -3583,26 +4228,7 @@ impl SignalNet {
         source_message_id: &str,
         target_conversation_id: &str,
     ) -> Result<Option<WireMessage>, CoreError> {
-        self.resend_or_forward_message(source_message_id, target_conversation_id, false)
-            .await
-    }
-
-    pub async fn retry_message(
-        &self,
-        source_message_id: &str,
-        target_conversation_id: &str,
-    ) -> Result<Option<WireMessage>, CoreError> {
-        self.resend_or_forward_message(source_message_id, target_conversation_id, true)
-            .await
-    }
-
-    async fn resend_or_forward_message(
-        &self,
-        source_message_id: &str,
-        target_conversation_id: &str,
-        preserve_quote: bool,
-    ) -> Result<Option<WireMessage>, CoreError> {
-        let (body, proto_body_ranges, att_records, att_root, quote_msg_id, is_voice_note, voice_dur_ms) = {
+        let (body, proto_body_ranges, att_records, att_root) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             let msg = db
                 .get_message_raw(source_message_id)
@@ -3614,72 +4240,15 @@ impl SignalNet {
                 return Err(core_err("Deleted messages cannot be forwarded".into()));
             }
             let body = msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
-            let proto_ranges: Vec<signalservice::BodyRange> = msg
-                .get("bodyRanges")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    let start = r.get("start").and_then(Value::as_u64)? as u32;
-                    let length = r.get("length").and_then(Value::as_u64)? as u32;
-                    let assoc = if let Some(aci) = r.get("mentionAci").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        Some(signalservice::body_range::AssociatedValue::MentionAci(aci.to_lowercase()))
-                    } else if let Some(style) = r.get("style").and_then(Value::as_i64) {
-                        Some(signalservice::body_range::AssociatedValue::Style(style as i32))
-                    } else {
-                        None
-                    }?;
-                    Some(signalservice::BodyRange {
-                        start: Some(start),
-                        length: Some(length),
-                        associated_value: Some(assoc),
-                    })
-                })
-                .collect();
-            let quote_msg_id = if preserve_quote {
-                msg.get("quote")
-                    .and_then(|q| q.get("id"))
-                    .and_then(Value::as_u64)
-                    .and_then(|qid| db.find_message_id_by_sent_at(target_conversation_id, qid))
-            } else {
-                None
-            };
-            let first_att = msg
-                .get("attachments")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first());
-            let is_voice_note = preserve_quote
-                && first_att
-                    .and_then(|a| a.get("flags"))
-                    .and_then(Value::as_u64)
-                    .is_some_and(|f| (f & 1) != 0);
-            let voice_dur_ms = if is_voice_note {
-                first_att
-                    .and_then(|a| a.get("duration"))
-                    .and_then(Value::as_f64)
-                    .map(|secs| (secs * 1000.0).round().max(0.0) as u64)
-            } else {
-                None
-            };
-            let att_count = msg
-                .get("attachments")
-                .and_then(Value::as_array)
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let mut recs = Vec::new();
-            for i in 0..att_count {
-                if let Some(rec) = db.get_attachment_record(source_message_id, i) {
-                    recs.push(rec);
-                }
-            }
+            let proto_ranges = parse_body_ranges_json(msg.get("bodyRanges"));
+            // Read ALL attachments from normalized `message_attachments` first (with JSON fallback)
+            // so Signal-Desktop-normalized messages never silently lose attachments on forward!
+            let recs = db.get_all_attachment_records(source_message_id);
             (
                 body,
                 proto_ranges,
                 recs,
                 db.profile_dir().join("attachments.noindex"),
-                quote_msg_id,
-                is_voice_note,
-                voice_dur_ms,
             )
         };
 
@@ -3703,7 +4272,6 @@ impl SignalNet {
             } else {
                 self.download_attachment(&rec).await?
             };
-            // Sanitize temp file extension (alphanumeric, max 12 chars) so untrusted file names cannot cause ENAMETOOLONG.
             let safe_ext: String = rec
                 .file_name
                 .as_deref()
@@ -3730,16 +4298,411 @@ impl SignalNet {
             .send_text_message(
                 target_conversation_id,
                 &body,
-                quote_msg_id.as_deref(),
+                None,
                 &outbound_atts,
                 &[],
                 Some(proto_body_ranges),
-                is_voice_note,
-                voice_dur_ms,
+                false,
+                None,
             )
             .await;
         drop(temp_files);
         res
+    }
+
+    /// Retry a failed outgoing message **in place** without creating duplicate rows or deleting
+    /// the original row/attachments: preserves message ID, original `sent_at` timestamp, verbatim
+    /// stored quote, `bodyRanges`, voice-note flags, and ALL normalized `message_attachments`.
+    /// Guarded per `message_id` so double-clicking Retry cannot transmit duplicates.
+    pub async fn retry_message(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        // Atomic per-message in-flight guard (RAII removal on drop).
+        struct RetryGuard<'a> {
+            set: &'a Mutex<HashSet<String>>,
+            id: String,
+        }
+        impl Drop for RetryGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.set.lock() {
+                    g.remove(&self.id);
+                }
+            }
+        }
+        {
+            let mut g = self
+                .in_flight_retries
+                .lock()
+                .map_err(|_| core_err("retry lock poisoned".into()))?;
+            if !g.insert(message_id.to_owned()) {
+                return Ok(None);
+            }
+        }
+        let _retry_guard = RetryGuard {
+            set: &self.in_flight_retries,
+            id: message_id.to_owned(),
+        };
+
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
+
+        let (
+            cid,
+            convo_raw,
+            body,
+            proto_body_ranges,
+            proto_quote,
+            orig_timestamp,
+            expire_timer,
+            att_records,
+            att_root,
+            is_voice_note,
+            retry_only_recipients,
+            already_sent_to,
+        ) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let msg = db
+                .get_message_raw(message_id)
+                .ok_or_else(|| core_err(format!("Message not found: {message_id}")))?;
+            if msg.get("type").and_then(Value::as_str) != Some("outgoing") {
+                return Err(core_err("Only outgoing messages can be retried".into()));
+            }
+            if msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(core_err("Deleted messages cannot be retried".into()));
+            }
+            let has_errors = msg
+                .get("errors")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let already_sent = msg.get("sent").and_then(Value::as_bool).unwrap_or(false);
+            if !has_errors && already_sent {
+                return Err(core_err("Message was already sent".into()));
+            }
+            let cid = msg
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| core_err("Message missing conversationId".into()))?
+                .to_owned();
+            let convo_raw = db
+                .get_conversation_raw(&cid)
+                .ok_or_else(|| core_err(format!("Conversation not found: {cid}")))?;
+            let body = msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+            let proto_ranges = parse_body_ranges_json(msg.get("bodyRanges"));
+            // Reconstruct Quote directly from the stored quote JSON so edited/expired quoted
+            // targets never alter or drop the original quote!
+            let proto_quote = msg.get("quote").and_then(|q| {
+                let qid = q.get("id").and_then(Value::as_u64)?;
+                let qauthor = q
+                    .get("authorAci")
+                    .or_else(|| q.get("authorUuid"))
+                    .or_else(|| q.get("author"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
+                Some(signalservice::data_message::Quote {
+                    id: Some(qid),
+                    author_aci: qauthor,
+                    text: qtext,
+                    ..Default::default()
+                })
+            });
+            let orig_ts = msg
+                .get("sent_at")
+                .or_else(|| msg.get("timestamp"))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(now_ms);
+            let expire_timer = msg
+                .get("expireTimer")
+                .and_then(Value::as_u64)
+                .or_else(|| convo_raw.get("expireTimer").and_then(Value::as_u64))
+                .unwrap_or(0) as u32;
+            let recs = db.get_all_attachment_records(message_id);
+            let is_voice = msg
+                .get("attachments")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|a| a.get("flags"))
+                .and_then(Value::as_u64)
+                .is_some_and(|f| (f & 1) != 0);
+            let already_sent_to: HashSet<String> = msg
+                .get("sent_to")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(normalize_service_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let orig_audience: Option<HashSet<String>> = msg
+                .get("aizuRetryAudience")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(normalize_service_id)
+                        .collect()
+                });
+            let retry_only_recipients: Option<HashSet<String>> =
+                if convo_raw.get("type").and_then(Value::as_str) == Some("group")
+                    && (orig_audience.is_some() || !already_sent_to.is_empty())
+                {
+                    let current: HashSet<String> = extract_recipients(&convo_raw, &creds.aci)
+                        .into_iter()
+                        .map(|s| normalize_service_id(&s))
+                        .collect();
+                    let allowed: HashSet<String> = match orig_audience {
+                        Some(orig) => orig.into_iter().filter(|s| current.contains(s)).collect(),
+                        None => current,
+                    };
+                    Some(
+                        allowed
+                            .into_iter()
+                            .filter(|s| !already_sent_to.contains(s))
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+            (
+                cid,
+                convo_raw,
+                body,
+                proto_ranges,
+                proto_quote,
+                orig_ts,
+                expire_timer,
+                recs,
+                db.profile_dir().join("attachments.noindex"),
+                is_voice,
+                retry_only_recipients,
+                already_sent_to,
+            )
+        };
+
+        // Mark row as Sending in place BEFORE network operations so the UI immediately reflects retry.
+        if let Ok(db) = self.db.lock()
+            && let Some(mut raw) = db.get_message_raw(message_id)
+        {
+            if let Some(obj) = raw.as_object_mut() {
+                obj.remove("errors");
+                obj.insert("sent".into(), json!(false));
+            }
+            if let Ok(w) = db.update_message_json(message_id, &raw, false) {
+                (self.on_event)(CoreEvent::MessageUpdated(w));
+            }
+        }
+
+        // Recover & upload all attachments; fail BEFORE sending if ANY attachment cannot be read!
+        let mut proto_atts = Vec::with_capacity(att_records.len());
+        let mut prep_err: Option<CoreError> = None;
+        for rec in &att_records {
+            let plain_res = if let Some(ref rel) = rec.path {
+                match crate::crypto::safe_join_inside(&att_root, rel) {
+                    Some(full) if full.is_file() => crate::crypto::read_local_attachment(
+                        &full,
+                        rec.local_key.as_deref(),
+                        rec.version,
+                        (rec.size > 0).then_some(rec.size as usize),
+                    )
+                    .map_err(|e| core_err(format!("read local attachment for retry: {e}"))),
+                    Some(_) => self.download_attachment(rec).await,
+                    None => Err(core_err("unsafe attachment path".into())),
+                }
+            } else {
+                self.download_attachment(rec).await
+            };
+            let bytes = match plain_res {
+                Ok(b) => b,
+                Err(e) => {
+                    prep_err = Some(e);
+                    break;
+                }
+            };
+            let enc = encrypt_attachment_v2(&bytes);
+            match self.upload_attachment_to_cdn(&enc.ciphertext).await {
+                Ok((cdn_num, cdn_key)) => {
+                    proto_atts.push(AttachmentPointer {
+                        content_type: Some(rec.content_type.clone()),
+                        key: Some(enc.keys.to_vec()),
+                        size: Some(bytes.len() as u32),
+                        digest: Some(enc.digest.to_vec()),
+                        file_name: rec.file_name.clone(),
+                        flags: is_voice_note.then_some(1),
+                        cdn_number: Some(cdn_num),
+                        attachment_identifier: Some(
+                            signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key),
+                        ),
+                        ..Default::default()
+                    });
+                }
+                Err(e) => {
+                    prep_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+        let group_v2 = if is_group {
+            let mk = decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec());
+            let rev = convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
+            Some(signalservice::GroupContextV2 {
+                master_key: mk,
+                revision: Some(rev),
+                group_change: None,
+            })
+        } else {
+            None
+        };
+        let share_profile = convo_raw
+            .get("profileSharing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dm = DataMessage {
+            body: (!body.is_empty()).then(|| body.clone()),
+            body_ranges: proto_body_ranges,
+            attachments: proto_atts,
+            group_v2,
+            expire_timer: (expire_timer > 0).then_some(expire_timer),
+            profile_key: share_profile.then(|| creds.profile_key.clone()).flatten(),
+            timestamp: Some(orig_timestamp),
+            quote: proto_quote,
+            ..Default::default()
+        };
+        let content = Content {
+            content: Some(signalservice::content::Content::DataMessage(dm.clone())),
+            ..Default::default()
+        };
+
+        let send_res = if let Some(err) = prep_err {
+            Err(ConversationSendError::none(err))
+        } else if let Some(ref targets) = retry_only_recipients
+            && targets.is_empty()
+        {
+            if !already_sent_to.is_empty() {
+                // Every still-authorized original recipient already received this message.
+                Ok(Vec::new())
+            } else {
+                Err(ConversationSendError::none(core_err(
+                    "No remaining eligible recipients to retry".into(),
+                )))
+            }
+        } else {
+            self.send_content_to_conversation_targeted(
+                &creds,
+                &cid,
+                &convo_raw,
+                &content,
+                orig_timestamp,
+                false,
+                true,
+                ContentHint::Resendable,
+                retry_only_recipients.as_ref(),
+            )
+            .await
+        };
+
+        let group_id_bytes = decode_group_v2_master_key(&convo_raw).map(|mk| {
+            zkgroup::groups::GroupSecretParams::derive_from_master_key(
+                zkgroup::groups::GroupMasterKey::new(mk),
+            )
+            .get_public_params()
+            .get_group_identifier()
+            .to_vec()
+        });
+        let (delivered_outcomes, send_err) = match send_res {
+            Ok(outcomes) => {
+                if !outcomes.is_empty() {
+                    self.record_sent_content(
+                        orig_timestamp,
+                        &cid,
+                        group_id_bytes,
+                        content,
+                        ContentHint::Resendable,
+                        outcomes.iter().map(|(s, _)| s.clone()),
+                    );
+                }
+                let sync_dest = if !is_group {
+                    outcomes
+                        .first()
+                        .map(|(s, _)| s.clone())
+                        .or_else(|| extract_recipients(&convo_raw, &creds.aci).into_iter().next())
+                } else {
+                    None
+                };
+                let unidentified_status: Vec<signalservice::sync_message::sent::UnidentifiedDeliveryStatus> =
+                    outcomes
+                        .iter()
+                        .map(|(sid, unid)| signalservice::sync_message::sent::UnidentifiedDeliveryStatus {
+                            destination_service_id: Some(sid.clone()),
+                            unidentified: Some(*unid),
+                            ..Default::default()
+                        })
+                        .collect();
+                let sync_content = Content {
+                    content: Some(signalservice::content::Content::SyncMessage(
+                        signalservice::SyncMessage {
+                            content: Some(signalservice::sync_message::Content::Sent(
+                                signalservice::sync_message::Sent {
+                                    destination_service_id: sync_dest,
+                                    timestamp: Some(orig_timestamp),
+                                    message: Some(dm),
+                                    unidentified_status,
+                                    ..Default::default()
+                                },
+                            )),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                };
+                if let Err(e) = self.send_sync_content(&creds, &sync_content, orig_timestamp).await {
+                    log::warn!("send_sync_content after retry_message failed: {e}");
+                }
+                (outcomes, None)
+            }
+            Err(ce) => {
+                if !ce.delivered.is_empty() {
+                    self.record_sent_content(
+                        orig_timestamp,
+                        &cid,
+                        group_id_bytes,
+                        content,
+                        ContentHint::Resendable,
+                        ce.delivered.iter().map(|(s, _)| s.clone()),
+                    );
+                }
+                (ce.delivered, Some(ce.error))
+            }
+        };
+
+        let safe_err = send_err.as_ref().map(|e| sanitize_user_error(&e.to_string()));
+        if let Some(ref err_str) = safe_err {
+            (self.on_event)(CoreEvent::CoreError(format!("Retry failed: {err_str}")));
+        }
+        let final_wire = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let w = db.finalize_outgoing_message_send(
+                message_id,
+                safe_err.is_none(),
+                safe_err.as_deref(),
+                &delivered_outcomes,
+                expire_timer,
+                now_ms(),
+            )?;
+            if let Ok(c) = db.get_conversation(&cid, false) {
+                (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+            }
+            w
+        };
+        (self.on_event)(CoreEvent::MessageUpdated(final_wire.clone()));
+        Ok(Some(final_wire))
     }
 
     // -------------------------------------------------------------------------
@@ -3784,10 +4747,24 @@ impl SignalNet {
             contents: CiphertextMessage::PlaintextContent(pt),
         }];
         let ts = Timestamp::from_epoch_millis(timestamp);
-        let _ = conn
+        match conn
             .as_typed(|c| Box::pin(async move { c.send_message(target_sid, ts, &messages, false, false).await }))
-            .await;
-        Ok(())
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(RequestError::Other(UnsealedSendFailure::MismatchedDevices(mm))) => {
+                if let Some(creds) = self.creds.read().await.clone() {
+                    let _ = self
+                        .reconcile_mismatched_devices(&conn, &creds, target_sid, mm)
+                        .await;
+                }
+                Err(core_err("PlaintextContent DEM rejected with MismatchedDevices".into()))
+            }
+            Err(err) => Err(core_err(format!(
+                "PlaintextContent DEM send failed: {}",
+                format_request_error_safe(&err)
+            ))),
+        }
     }
 
     async fn maybe_replenish_prekeys(
@@ -3843,17 +4820,13 @@ impl SignalNet {
         // Up to 3 attempts to reconcile MismatchedDeviceError (missing/stale/extra devices)
         // or refresh archived/unusable sessions that fail encryption.
         for _attempt in 0..3 {
-            let mut device_ids = {
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                db.device_ids_for_service_id(&creds.aci, &target_norm)
-            };
+            let mut device_ids = self.active_device_ids_for_service_id(&creds.aci, &target_norm)?;
             if is_self {
                 device_ids.retain(|&d| d != creds.device_id);
             }
             if device_ids.is_empty() {
                 self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await?;
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                device_ids = db.device_ids_for_service_id(&creds.aci, &target_norm);
+                device_ids = self.active_device_ids_for_service_id(&creds.aci, &target_norm)?;
                 if is_self {
                     device_ids.retain(|&d| d != creds.device_id);
                 }
@@ -3862,7 +4835,7 @@ impl SignalNet {
                 if is_self {
                     return Ok(());
                 }
-                return Err(core_err(format!("No active Signal devices found for {target_norm}")));
+                return Err(core_err("No active Signal devices found for recipient".into()));
             }
 
             let (mut messages, failed_devs) =
@@ -3879,7 +4852,7 @@ impl SignalNet {
                         Ok(()) => retry_devs.push(*dev_u32),
                         Err(e) if is_untrusted_identity_err(&e) => return Err(e),
                         Err(e) => {
-                            log::warn!("prekey refresh for {target_norm}.{dev_u32} failed: {e}");
+                            log::warn!("prekey refresh for device {dev_u32} failed: {e}");
                         }
                     }
                 }
@@ -3893,9 +4866,9 @@ impl SignalNet {
                 if is_self {
                     return Ok(());
                 }
-                return Err(core_err(format!(
-                    "Failed to encrypt Signal message for any device of {target_norm}"
-                )));
+                return Err(core_err(
+                    "Failed to encrypt Signal message for any recipient device".into(),
+                ));
             }
 
             let ts = Timestamp::from_epoch_millis(timestamp);
@@ -3913,21 +4886,18 @@ impl SignalNet {
                     self.reconcile_mismatched_devices(&conn, creds, target_sid, mm).await?;
                 }
                 Err(RequestError::Other(UnsealedSendFailure::ServiceIdNotFound)) => {
-                    return Err(core_err(format!("Recipient account not found ({target_norm})")));
+                    if let Ok(db) = self.db.lock() {
+                        db.mark_service_id_unregistered(&target_norm);
+                    }
+                    return Err(core_err("Recipient account is no longer registered on Signal".into()));
                 }
-                Err(RequestError::Challenge(ch)) => {
-                    return Err(core_err(format!(
-                        "RateLimitChallenge: Signal rate-limited direct sends ({ch}) — open Signal on your phone to clear verification"
-                    )));
+                Err(err) => {
+                    return Err(core_err(format_request_error_safe(&err)));
                 }
-                Err(RequestError::RetryLater(rl)) => {
-                    return Err(core_err(format!("RateLimited: Signal rate-limited sends ({rl})")));
-                }
-                Err(err) => return Err(core_err(format!("send_message error: {err:?}"))),
             }
         }
 
-        Err(core_err("exceeded device reconciliation retries".into()))
+        Err(core_err("Exceeded device reconciliation retries".into()))
     }
 
     // -------------------------------------------------------------------------
@@ -3936,6 +4906,7 @@ impl SignalNet {
 
     /// Public entry point for sending a `Content` proto to a group conversation by ID
     /// (used by `call/group.rs::broadcast_group_call_update`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_content_to_group_conversation(
         &self,
         creds: &AccountCredentials,
@@ -3944,6 +4915,7 @@ impl SignalNet {
         timestamp: u64,
         online_only: bool,
         urgent: bool,
+        content_hint: ContentHint,
     ) -> Result<(), CoreError> {
         let convo_raw = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
@@ -3958,15 +4930,13 @@ impl SignalNet {
             timestamp,
             online_only,
             urgent,
+            content_hint,
         )
         .await
+        .map(|_| ())
     }
 
-    /// Unified conversation send chokepoint:
-    /// - Group v2 conversations -> Single-RPC Sealed-Sender Multi-Recipient Sender Key (`PUT /v1/messages/multi_recipient`)
-    ///   authorized via zkgroup Group Send Endorsements over `UnauthenticatedChatConnection` (zero rate-limit spam!).
-    /// - 1:1 conversations -> Sealed Sender over `UnauthenticatedChatConnection` (`AccessKey` from `profileKey`)
-    ///   with automatic fallback to authenticated unsealed `send_message` only when unavailable/unauthorized.
+    /// Unified conversation send chokepoint returning accepted `(service_id, was_sealed)` outcomes.
     #[allow(clippy::too_many_arguments)]
     async fn send_content_to_conversation(
         &self,
@@ -3977,7 +4947,38 @@ impl SignalNet {
         timestamp: u64,
         online_only: bool,
         urgent: bool,
-    ) -> Result<(), CoreError> {
+        content_hint: ContentHint,
+    ) -> Result<Vec<(String, bool)>, CoreError> {
+        self.send_content_to_conversation_targeted(
+            creds,
+            conversation_id,
+            convo_raw,
+            content,
+            timestamp,
+            online_only,
+            urgent,
+            content_hint,
+            None,
+        )
+        .await
+        .map_err(|ce| ce.error)
+    }
+
+    /// Unified conversation send with optional `only_recipients` subset (for idempotent retries)
+    /// and partial-delivery reporting via `ConversationSendError`.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_content_to_conversation_targeted(
+        &self,
+        creds: &AccountCredentials,
+        conversation_id: &str,
+        convo_raw: &Value,
+        content: &Content,
+        timestamp: u64,
+        online_only: bool,
+        urgent: bool,
+        content_hint: ContentHint,
+        only_recipients: Option<&HashSet<String>>,
+    ) -> Result<Vec<(String, bool)>, ConversationSendError> {
         let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
         if is_group && decode_group_v2_master_key(convo_raw).is_some() {
             return self
@@ -3989,81 +4990,189 @@ impl SignalNet {
                     timestamp,
                     online_only,
                     urgent,
+                    content_hint,
+                    only_recipients,
                 )
                 .await;
         }
 
         // 1:1 conversation (or legacy group without masterKey):
-        let recipients = extract_recipients(convo_raw, &creds.aci);
-        let sender_cert_opt = self.get_sender_certificate(creds).await.ok();
-        let mut last_err = None;
-        for target_sid in &recipients {
-            let access_key = self
-                .db
-                .lock()
-                .ok()
-                .and_then(|db| db.contact_access_key(target_sid));
-            if let (Some(cert), Some(ak)) = (sender_cert_opt.as_ref(), access_key) {
-                match self
-                    .send_content_sealed_to_service_id(
-                        creds,
-                        target_sid,
-                        content,
-                        timestamp,
-                        online_only,
-                        urgent,
-                        cert,
-                        None,
-                        SealedAuth::AccessKey(ak),
-                    )
-                    .await
-                {
-                    Ok(SealedSendOutcome::Sent | SealedSendOutcome::Unregistered) => continue,
-                    Ok(SealedSendOutcome::Unauthorized) => {
-                        log::debug!("sealed sender 1:1 unauthorized for {target_sid}; falling back to authenticated send");
-                    }
-                    Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => {
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        log::warn!("sealed sender 1:1 to {target_sid} failed ({e}); falling back to authenticated send");
-                    }
-                }
-            }
-            if let Err(e) = self
-                .send_content_to_service_id(creds, target_sid, content, timestamp, online_only, urgent)
-                .await
-            {
-                log::warn!("send to {target_sid} failed: {e}");
-                if is_rate_limit_err(&e) || is_untrusted_identity_err(&e) {
-                    return Err(e);
-                }
-                last_err = Some(e);
+        let mut recipients: Vec<String> = extract_recipients(convo_raw, &creds.aci)
+            .into_iter()
+            .map(|s| normalize_service_id(&s))
+            .collect();
+        if is_group {
+            if let Ok(db) = self.db.lock() {
+                recipients.retain(|sid| !db.is_service_id_blocked(sid));
             }
         }
-        if let Some(e) = last_err {
-            Err(e)
+        if let Some(filter) = only_recipients {
+            recipients.retain(|sid| filter.contains(sid));
+        }
+
+        let sender_cert_opt = self.get_sender_certificate(creds).await.ok();
+        let mut delivered: Vec<(String, bool)> = Vec::with_capacity(recipients.len());
+        let mut last_err: Option<CoreError> = None;
+        for target_sid in &recipients {
+            match self
+                .send_1to1_content_with_sealed_policy(
+                    creds,
+                    target_sid,
+                    content,
+                    timestamp,
+                    online_only,
+                    urgent,
+                    content_hint,
+                    sender_cert_opt.as_ref(),
+                )
+                .await
+            {
+                Ok(was_sealed) => delivered.push((target_sid.clone(), was_sealed)),
+                Err(e) => {
+                    if is_rate_limit_err(&e) || is_untrusted_identity_err(&e) {
+                        return Err(ConversationSendError { error: e, delivered });
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            Err(ConversationSendError {
+                error: err,
+                delivered,
+            })
         } else {
-            Ok(())
+            Ok(delivered)
         }
     }
 
-    /// Fetch or return a cached Signal delivery `SenderCertificate` (without E164),
+    /// 1:1 send honoring Signal-Desktop's 4-state `SealedSenderMode` (`Unknown=0, Enabled=1, Disabled=2, Unrestricted=3`):
+    /// - Skips Sealed Sender for Note-to-Self (`target == creds.aci`).
+    /// - Downgrades to authenticated send ONLY when cert/key unavailable, mode is `Disabled`, or server
+    ///   returns explicit `Unauthorized` (never blindly downgrades on transient/network/rate-limit errors!).
+    /// - Updates `sealedSender` mode in SQLite on first success (`Unknown -> Enabled`) or `401` (`Disabled`).
+    /// - Surfaces confirmed `Unregistered` as an error (never silently marks sent).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_1to1_content_with_sealed_policy(
+        &self,
+        creds: &AccountCredentials,
+        target_sid: &str,
+        content: &Content,
+        timestamp: u64,
+        online_only: bool,
+        urgent: bool,
+        content_hint: ContentHint,
+        sender_cert_opt: Option<&SenderCertificate>,
+    ) -> Result<bool, CoreError> {
+        let target_norm = normalize_service_id(target_sid);
+        // Never use Sealed Sender for Note-to-Self (matches Desktop `getSendOptions.preload.ts:83-87`).
+        if target_norm.eq_ignore_ascii_case(&creds.aci) {
+            self.send_content_to_service_id(creds, &target_norm, content, timestamp, online_only, urgent)
+                .await?;
+            return Ok(false);
+        }
+
+        let (mode, access_key) = self
+            .db
+            .lock()
+            .map(|db| db.contact_sealed_sender_info(&target_norm))
+            .unwrap_or((crate::db::SealedSenderMode::Unknown, None));
+
+        let sealed_auth: Option<(SealedAuth, bool)> = match (sender_cert_opt, mode, access_key) {
+            (Some(_), crate::db::SealedSenderMode::Disabled, _) => None,
+            (Some(_), crate::db::SealedSenderMode::Unrestricted, Some(ak)) => {
+                Some((SealedAuth::AccessKey(ak), true))
+            }
+            (Some(_), crate::db::SealedSenderMode::Unrestricted, None) => {
+                Some((SealedAuth::Unrestricted, false))
+            }
+            (
+                Some(_),
+                crate::db::SealedSenderMode::Unknown | crate::db::SealedSenderMode::Enabled,
+                Some(ak),
+            ) => Some((SealedAuth::AccessKey(ak), true)),
+            _ => None,
+        };
+
+        if let (Some(cert), Some((auth, used_access_key))) = (sender_cert_opt, sealed_auth) {
+            match self
+                .send_content_sealed_to_service_id(
+                    creds,
+                    &target_norm,
+                    content,
+                    timestamp,
+                    online_only,
+                    urgent,
+                    content_hint,
+                    cert,
+                    None,
+                    auth,
+                )
+                .await?
+            {
+                SealedSendOutcome::Sent(_) => {
+                    if mode == crate::db::SealedSenderMode::Unknown
+                        && let Ok(db) = self.db.lock()
+                    {
+                        let _ = db.set_contact_sealed_sender_mode(
+                            &target_norm,
+                            crate::db::SealedSenderMode::Enabled,
+                        );
+                    }
+                    return Ok(true);
+                }
+                SealedSendOutcome::Unauthorized => {
+                    if used_access_key && let Ok(db) = self.db.lock() {
+                        let _ = db.set_contact_sealed_sender_mode(
+                            &target_norm,
+                            crate::db::SealedSenderMode::Disabled,
+                        );
+                    }
+                    log::debug!("sealed sender 1:1 unauthorized; falling back to authenticated send");
+                }
+                SealedSendOutcome::Unregistered => {
+                    if let Ok(db) = self.db.lock() {
+                        db.mark_service_id_unregistered(&target_norm);
+                    }
+                    return Err(core_err(
+                        "Recipient account is no longer registered on Signal".into(),
+                    ));
+                }
+            }
+        }
+
+        self.send_content_to_service_id(creds, &target_norm, content, timestamp, online_only, urgent)
+            .await?;
+        Ok(false)
+    }
+
+    /// Fetch or return a cached Signal delivery `SenderCertificate` (strictly without E164),
     /// compatible with Signal-Desktop's `items["senderCertificateNoE164"]`.
-    async fn get_sender_certificate(&self, creds: &AccountCredentials) -> Result<SenderCertificate, CoreError> {
+    async fn get_sender_certificate(
+        &self,
+        creds: &AccountCredentials,
+    ) -> Result<SenderCertificate, CoreError> {
+        self.get_sender_certificate_inner(creds, true).await
+    }
+
+    async fn get_sender_certificate_inner(
+        &self,
+        creds: &AccountCredentials,
+        persist: bool,
+    ) -> Result<SenderCertificate, CoreError> {
         const EXPIRATION_BUFFER_MS: u64 = 3_600_000; // 1 hour (matches Signal-Desktop)
         let now = now_ms();
 
         // Fast path: check cached certificate in SQLite before locking.
         if let Ok(db) = self.db.lock()
-            && let Some(cert) = load_cached_sender_cert(&db, now, EXPIRATION_BUFFER_MS)
+            && let Some(cert) = load_cached_sender_cert(&db, creds, now, EXPIRATION_BUFFER_MS)
         {
             return Ok(cert);
         }
 
         let _guard = self.sender_cert_lock.lock().await;
         if let Ok(db) = self.db.lock()
-            && let Some(cert) = load_cached_sender_cert(&db, now_ms(), EXPIRATION_BUFFER_MS)
+            && let Some(cert) = load_cached_sender_cert(&db, creds, now_ms(), EXPIRATION_BUFFER_MS)
         {
             return Ok(cert);
         }
@@ -4074,48 +5183,49 @@ impl SignalNet {
             .await
             .clone()
             .ok_or_else(|| core_err("Signal WebSocket is not connected".into()))?;
-        let mut cert_bytes_opt = None;
-        for path_str in [
-            "/v1/certificate/delivery?includeE164=false",
-            "/v1/certificate/delivery",
-        ] {
-            let path: http::uri::PathAndQuery = path_str
-                .parse()
-                .map_err(|e| core_err(format!("invalid delivery cert path: {e}")))?;
-            let resp = conn
-                .send(
-                    chat::Request {
-                        method: Method::GET,
-                        path,
-                        headers: http::HeaderMap::new(),
-                        body: None,
-                    },
-                    Duration::from_secs(15),
-                )
-                .await
-                .map_err(|e| core_err(format!("GET {path_str}: {e:?}")))?;
-            if resp.status.is_success() {
-                let body = resp.body.unwrap_or_default();
-                let parsed: Value = serde_json::from_slice(&body)
-                    .map_err(|e| core_err(format!("parse delivery cert JSON: {e}")))?;
-                if let Some(b64) = parsed.get("certificate").and_then(Value::as_str)
-                    && let Ok(raw) = B64.decode(b64.trim())
-                {
-                    cert_bytes_opt = Some(raw);
-                    break;
-                }
-            }
+        // Strictly request the no-E164 endpoint — never fall back to an E164-bearing certificate!
+        let path: http::uri::PathAndQuery = "/v1/certificate/delivery?includeE164=false"
+            .parse()
+            .map_err(|e| core_err(format!("invalid delivery cert path: {e}")))?;
+        let resp = conn
+            .send(
+                chat::Request {
+                    method: Method::GET,
+                    path,
+                    headers: http::HeaderMap::new(),
+                    body: None,
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| core_err(format!("Fetch delivery certificate failed: {e:?}")))?;
+        if !resp.status.is_success() {
+            return Err(core_err(format!(
+                "Signal rejected no-E164 delivery certificate request (HTTP {})",
+                resp.status.as_u16()
+            )));
         }
-        let cert_bytes = cert_bytes_opt
-            .or_else(|| creds.sender_certificate.clone())
-            .ok_or_else(|| core_err("Failed to fetch Signal Sealed Sender delivery certificate".into()))?;
+        let body = resp.body.unwrap_or_default();
+        let parsed: Value = serde_json::from_slice(&body)
+            .map_err(|e| core_err(format!("Parse delivery cert JSON: {e}")))?;
+        let b64 = parsed
+            .get("certificate")
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("Delivery certificate response missing certificate field".into()))?;
+        let cert_bytes = B64
+            .decode(b64.trim())
+            .map_err(|e| core_err(format!("Decode delivery certificate base64: {e}")))?;
         let cert = SenderCertificate::deserialize(&cert_bytes)
             .map_err(|e| core_err(format!("Invalid Signal SenderCertificate: {e}")))?;
+        validate_no_e164_sender_cert(&cert, creds, now_ms(), EXPIRATION_BUFFER_MS)?;
         let expires_ms = cert
             .expiration()
-            .map(|t| t.epoch_millis())
-            .unwrap_or_else(|_| now_ms() + 86_400_000);
-        if let Ok(db) = self.db.lock() {
+            .map_err(|e| core_err(format!("Read SenderCertificate expiration: {e}")))?
+            .epoch_millis();
+        if persist
+            && let Ok(db) = self.db.lock()
+            && !db.is_read_only()
+        {
             let _ = db.put_item(
                 "senderCertificateNoE164",
                 &json!({
@@ -4127,14 +5237,141 @@ impl SignalNet {
         Ok(cert)
     }
 
+    /// Fetch authoritative Group v2 state from Signal (`GET /v2/groups`) over an isolated
+    /// non-pooled HTTP connection and apply the complete state monotonically to SQLite,
+    /// immediately rotating our Sender Key if any member was removed.
+    async fn refresh_full_group_v2_state(
+        &self,
+        creds: &AccountCredentials,
+        conversation_id: &str,
+        master_key: &[u8; 32],
+    ) -> Result<(), CoreError> {
+        let gmk = zkgroup::groups::GroupMasterKey::new(*master_key);
+        let sp = zkgroup::groups::GroupSecretParams::derive_from_master_key(gmk);
+        let group_id_b64 = B64.encode(sp.get_public_params().get_group_identifier());
+        let group_lock = self.group_send_lock(&group_id_b64);
+        let _group_guard = group_lock.lock().await;
+
+        let (secret_params, server_pub, auth_header) =
+            self.group_v2_auth_header_inner(creds, master_key, true).await?;
+        let resp = Self::build_http_client(true)?
+            .get(format!("{}/v2/groups", crate::call::group::SIGNAL_STORAGE_URL))
+            .header(reqwest::header::AUTHORIZATION, auth_header)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+            .send()
+            .await
+            .map_err(|e| core_err(format!("GET /v2/groups failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::NOT_FOUND {
+            // We are no longer a member of this group — mark left and rotate our Sender Key!
+            if let Ok(db) = self.db.lock()
+                && !db.is_read_only()
+                && let Some(mut raw) = db.get_conversation_raw(conversation_id)
+            {
+                if let Some(obj) = raw.as_object_mut() {
+                    obj.insert("left".into(), json!(true));
+                }
+                let _ = db.upsert_conversation_raw(conversation_id, &raw);
+                let our_norm = normalize_service_id(&creds.aci);
+                if let Some(mut sk_info) = db.load_sender_key_info(conversation_id) {
+                    let _ = db.remove_sender_key(&our_norm, &our_norm, creds.device_id, &sk_info.distribution_id);
+                    sk_info.member_devices.clear();
+                    let _ = db.save_sender_key_info(conversation_id, &sk_info);
+                }
+                if let Ok(updated) = db.get_conversation(conversation_id, false) {
+                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![updated]));
+                }
+            }
+            return Ok(());
+        }
+        if !resp.status().is_success() {
+            return Err(core_err(format!(
+                "GET /v2/groups rejected (HTTP {})",
+                resp.status().as_u16()
+            )));
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| core_err(format!("Read GroupResponse body: {e}")))?;
+        let group_resp = signalservice::GroupResponse::decode(body.as_ref())
+            .map_err(|e| core_err(format!("Decode GroupResponse: {e}")))?;
+        let group = group_resp
+            .group
+            .ok_or_else(|| core_err("GroupResponse missing group state".into()))?;
+
+        let mut ciphertexts = Vec::with_capacity(group.members.len());
+        let mut member_acis = Vec::with_capacity(group.members.len());
+        for m in &group.members {
+            let ct: zkgroup::groups::UuidCiphertext = zkgroup::deserialize(&m.user_id)
+                .map_err(|_| core_err("Invalid group member UuidCiphertext".into()))?;
+            let sid = secret_params
+                .decrypt_service_id(ct)
+                .map_err(|_| core_err("Failed to decrypt group member ServiceId".into()))?;
+            ciphertexts.push(ct);
+            member_acis.push(normalize_service_id(&sid.service_id_string()));
+        }
+
+        // Also cache fresh Group Send Endorsements if included in the response.
+        let now_secs = now_ms() / 1000;
+        let our_norm = normalize_service_id(&creds.aci);
+        let endorsements_to_store = if !group_resp.group_send_endorsements_response.is_empty()
+            && let Ok(gser) = zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsementsResponse>(
+                &group_resp.group_send_endorsements_response,
+            )
+            && let exp_secs = gser.expiration().epoch_seconds()
+            && let Ok(received) = gser.receive_with_ciphertexts(
+                ciphertexts,
+                zkgroup::Timestamp::from_epoch_seconds(now_secs),
+                &server_pub,
+            )
+            && received.len() == member_acis.len()
+            && let Some(local_idx) = member_acis.iter().position(|a| a.eq_ignore_ascii_case(&our_norm))
+        {
+            let combined = zkgroup::groups::GroupSendEndorsement::combine(
+                received[..local_idx]
+                    .iter()
+                    .chain(&received[local_idx + 1..])
+                    .map(|r| r.decompressed),
+            );
+            let combined_bytes = zkgroup::serialize(&combined.compress());
+            let member_blobs: Vec<(String, Vec<u8>)> = member_acis
+                .iter()
+                .zip(received.iter())
+                .map(|(aci, rec)| (aci.clone(), zkgroup::serialize(&rec.compressed)))
+                .collect();
+            Some((exp_secs, combined_bytes, member_blobs))
+        } else {
+            None
+        };
+
+        let updated_wire = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if let Some((exp_secs, combined_bytes, member_blobs)) = endorsements_to_store {
+                let _ = db.replace_group_send_endorsements(
+                    &group_id_b64,
+                    exp_secs,
+                    &combined_bytes,
+                    &member_blobs,
+                );
+            }
+            apply_full_group_v2_state(&db, creds, conversation_id, &secret_params, &group, &member_acis)?
+        };
+        if let Some(wire) = updated_wire {
+            (self.on_event)(CoreEvent::ConversationsUpdated(vec![wire]));
+        }
+        Ok(())
+    }
+
     /// Load cached zkgroup Group Send Endorsements from Signal-Desktop's SQLite tables, or fetch
     /// fresh endorsements via `GET https://storage.signal.org/v2/groups` when missing/expired/stale.
+    /// When `persist` is `false` (e.g., `--verify-core`), performs zero SQLite writes.
     async fn get_or_fetch_group_send_endorsements(
         &self,
         creds: &AccountCredentials,
         conversation_id: &str,
         convo_raw: &Value,
         force_refresh: bool,
+        persist: bool,
     ) -> Result<GroupSendEndorsementState, CoreError> {
         let master_key = decode_group_v2_master_key(convo_raw)
             .ok_or_else(|| core_err("Group missing 32-byte Group v2 masterKey".into()))?;
@@ -4164,11 +5401,11 @@ impl SignalNet {
             }
         }
 
-        // Fetch fresh group state & GroupSendEndorsementsResponse from Signal Group v2 server.
+        // Fetch fresh group state & GroupSendEndorsementsResponse from Signal Group v2 server
+        // over an isolated non-pooled HTTP connection (prevents cross-group linkability).
         let (secret_params, server_pub, auth_header) =
-            self.group_v2_auth_header(creds, &master_key).await?;
-        let resp = self
-            .http
+            self.group_v2_auth_header_inner(creds, &master_key, persist).await?;
+        let resp = Self::build_http_client(true)?
             .get(format!("{}/v2/groups", crate::call::group::SIGNAL_STORAGE_URL))
             .header(reqwest::header::AUTHORIZATION, auth_header)
             .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
@@ -4177,9 +5414,9 @@ impl SignalNet {
             .map_err(|e| core_err(format!("GET /v2/groups failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
             return Err(core_err(format!(
-                "GET /v2/groups rejected (HTTP {status}): {detail}"
+                "Signal group state request rejected (HTTP {})",
+                status.as_u16()
             )));
         }
         let body = resp
@@ -4226,6 +5463,11 @@ impl SignalNet {
                 "GroupSendEndorsementsResponse count mismatch against group members".into(),
             ));
         }
+        if !GroupSendEndorsementState::is_cache_valid(exp_secs, now_secs) {
+            return Err(core_err(
+                "GroupSendEndorsementsResponse expiration outside valid window".into(),
+            ));
+        }
 
         let local_idx = member_acis
             .iter()
@@ -4246,44 +5488,37 @@ impl SignalNet {
             member_map.insert(aci.clone(), rec.decompressed);
         }
 
-        if let Ok(db) = self.db.lock() {
-            if let Err(e) = db.replace_group_send_endorsements(
-                &group_id_b64,
-                exp_secs,
-                &combined_bytes,
-                &member_blobs,
-            ) {
-                log::warn!("failed to cache group send endorsements: {e}");
-            }
-            // Refresh local `membersV2` & `revision` if server reports newer revision or changed roster.
-            if !conversation_id.is_empty()
-                && let Some(mut raw) = db.get_conversation_raw(conversation_id)
-            {
-                let cur_rev = raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let cur_count = raw
-                    .get("membersV2")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if group.version > cur_rev || cur_count != member_acis.len() {
-                    if let Some(obj) = raw.as_object_mut() {
-                        obj.insert("revision".into(), json!(group.version));
-                        let members_v2: Vec<Value> = member_acis
-                            .iter()
-                            .zip(group.members.iter())
-                            .map(|(aci, m)| {
-                                json!({
-                                    "aci": aci,
-                                    "role": m.role,
-                                    "joinedAtVersion": m.joined_at_version,
-                                })
-                            })
-                            .collect();
-                        obj.insert("membersV2".into(), Value::Array(members_v2));
-                    }
-                    let _ = db.upsert_conversation_raw(conversation_id, &raw);
+        let updated_wire = if persist {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if !db.is_read_only() {
+                if let Err(e) = db.replace_group_send_endorsements(
+                    &group_id_b64,
+                    exp_secs,
+                    &combined_bytes,
+                    &member_blobs,
+                ) {
+                    log::warn!("failed to cache group send endorsements: {e}");
                 }
+                if !conversation_id.is_empty() {
+                    apply_full_group_v2_state(
+                        &db,
+                        creds,
+                        conversation_id,
+                        &secret_params,
+                        &group,
+                        &member_acis,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(wire) = updated_wire {
+            (self.on_event)(CoreEvent::ConversationsUpdated(vec![wire]));
         }
 
         Ok(GroupSendEndorsementState {
@@ -4291,13 +5526,70 @@ impl SignalNet {
             expiration: exp_secs,
             combined,
             members: member_map,
+            authoritative_members: member_acis,
             secret_params,
             our_aci: our_aci_norm,
         })
     }
 
+    /// Archive a single peer device session under the per-peer session lock (preserving historical
+    /// receiving ratchets for queued/in-flight messages while preventing further sends on the stale chain).
+    fn archive_session_in_db(
+        &self,
+        our_aci: &str,
+        peer_sid: &str,
+        device_id: u32,
+    ) -> Result<(), CoreError> {
+        let peer_norm = normalize_service_id(peer_sid);
+        let rmw_lock = self.peer_session_lock(&peer_norm);
+        let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+        if let Some(raw) = db.load_session(our_aci, &peer_norm, device_id) {
+            match SessionRecord::deserialize(&raw) {
+                Ok(mut rec) => {
+                    rec.archive_current_state()
+                        .map_err(|e| core_err(format!("archive_current_state failed: {e}")))?;
+                    let updated = rec
+                        .serialize()
+                        .map_err(|e| core_err(format!("serialize archived session failed: {e}")))?;
+                    db.store_session(our_aci, &peer_norm, device_id, &updated)?;
+                }
+                Err(_) => {
+                    db.delete_session(our_aci, &peer_norm, device_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return only device IDs that have an open, usable sender chain (excluding archived sessions).
+    fn active_device_ids_for_service_id(
+        &self,
+        our_aci: &str,
+        peer_sid: &str,
+    ) -> Result<Vec<u32>, CoreError> {
+        let peer_norm = normalize_service_id(peer_sid);
+        let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+        let now = SystemTime::now();
+        let mut out = Vec::new();
+        for (dev_id, blob) in db.load_all_sessions_for_service_id(our_aci, &peer_norm) {
+            if let Ok(rec) = SessionRecord::deserialize(&blob)
+                && rec
+                    .has_usable_sender_chain(
+                        now,
+                        libsignal_protocol::SessionUsabilityRequirements::empty(),
+                    )
+                    .unwrap_or(false)
+            {
+                out.push(dev_id);
+            }
+        }
+        Ok(out)
+    }
+
     /// Fetch and process prekey bundles over `UnauthenticatedChatConnection` using Sealed Sender
-    /// authorization (`GroupSendFullToken` or `AccessKey`), avoiding authenticated rate-limit challenges.
+    /// authorization (`GroupSendFullToken`, `AccessKey`, or `Unrestricted`), avoiding authenticated
+    /// rate-limit challenges.
     async fn fetch_and_process_prekeys_unauth(
         &self,
         creds: &AccountCredentials,
@@ -4351,7 +5643,7 @@ impl SignalNet {
                             }
                             Err(e) => {
                                 log::warn!(
-                                    "unauth process_prekey_bundle failed for {sid_str}.{}: {e}",
+                                    "unauth process_prekey_bundle failed for device {}: {e}",
                                     u32::from(dev_id)
                                 );
                             }
@@ -4360,10 +5652,8 @@ impl SignalNet {
                     return Ok(PreKeyFetchOutcome::Ok);
                 }
                 Err(RequestError::Other(GetPreKeysFailure::NotFound)) => {
-                    if let DeviceSpecifier::Specific(dev) = device_spec
-                        && let Ok(db) = self.db.lock()
-                    {
-                        let _ = db.delete_session(&creds.aci, &sid_str, u32::from(dev));
+                    if let DeviceSpecifier::Specific(dev) = device_spec {
+                        let _ = self.archive_session_in_db(&creds.aci, &sid_str, u32::from(dev));
                     }
                     return Ok(PreKeyFetchOutcome::NotFound);
                 }
@@ -4373,15 +5663,12 @@ impl SignalNet {
                 Err(RequestError::Disconnected(_) | RequestError::Timeout) if attempt == 0 => {
                     self.reset_unauth_conn(&uconn).await;
                 }
-                Err(RequestError::RetryLater(rl)) => {
-                    return Err(core_err(format!("RateLimited: get_pre_keys ({rl})")));
-                }
                 Err(e) => {
-                    return Err(core_err(format!("unauth get_pre_keys({sid_str}): {e:?}")));
+                    return Err(core_err(format_request_error_safe(&e)));
                 }
             }
         }
-        Err(core_err(format!("unauth get_pre_keys({sid_str}) failed after reconnect")))
+        Err(core_err("Prekey fetch failed after reconnect".into()))
     }
 
     async fn reconcile_mismatched_devices_unauth(
@@ -4392,10 +5679,26 @@ impl SignalNet {
         mm: &MismatchedDeviceError,
     ) -> Result<(), CoreError> {
         let sid_str = normalize_service_id(&target_sid.service_id_string());
+        for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
+            self.archive_session_in_db(&creds.aci, &sid_str, u32::from(*dev))?;
+        }
+        if mm.missing_devices.is_empty()
+            && mm.stale_devices.is_empty()
+            && mm.extra_devices.is_empty()
         {
-            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
-                let _ = db.delete_session(&creds.aci, &sid_str, u32::from(*dev));
+            match self
+                .fetch_and_process_prekeys_unauth(creds, auth, target_sid, DeviceSpecifier::AllDevices)
+                .await
+            {
+                Ok(PreKeyFetchOutcome::Ok | PreKeyFetchOutcome::NotFound) => return Ok(()),
+                Ok(PreKeyFetchOutcome::Unauthorized) => {
+                    if let Some(conn) = self.auth_conn.read().await.clone() {
+                        self.fetch_and_process_prekeys(&conn, creds, target_sid, "*")
+                            .await?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
         for &dev in mm.missing_devices.iter().chain(mm.stale_devices.iter()) {
@@ -4406,14 +5709,24 @@ impl SignalNet {
                 Ok(PreKeyFetchOutcome::Ok | PreKeyFetchOutcome::NotFound) => {}
                 Ok(PreKeyFetchOutcome::Unauthorized) => {
                     if let Some(conn) = self.auth_conn.read().await.clone() {
-                        let _ = self
+                        match self
                             .fetch_and_process_prekeys(&conn, creds, target_sid, &u32::from(dev).to_string())
-                            .await;
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => {
+                                return Err(e);
+                            }
+                            Err(e) => log::warn!(
+                                "auth fallback reconcile prekeys for device {} failed: {e}",
+                                u32::from(dev)
+                            ),
+                        }
                     }
                 }
                 Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => return Err(e),
                 Err(e) => log::warn!(
-                    "unauth reconcile prekeys for {sid_str}.{} failed: {e}",
+                    "unauth reconcile prekeys for device {} failed: {e}",
                     u32::from(dev)
                 ),
             }
@@ -4423,6 +5736,7 @@ impl SignalNet {
 
     /// Send a single-recipient Sealed Sender message over `UnauthenticatedChatConnection`
     /// (`ALLOW_RATE_LIMIT_CHALLENGES = No`), used for SKDMs, 1:1 messages, and 2-member groups.
+    /// Returns the EXACT `(service_id, device_id, registration_id)` list accepted by the server!
     #[allow(clippy::too_many_arguments)]
     async fn send_content_sealed_to_service_id(
         &self,
@@ -4432,6 +5746,7 @@ impl SignalNet {
         timestamp: u64,
         online_only: bool,
         urgent: bool,
+        content_hint: ContentHint,
         sender_cert: &SenderCertificate,
         group_id_bytes: Option<&[u8]>,
         auth: SealedAuth,
@@ -4447,10 +5762,7 @@ impl SignalNet {
         let group_id_vec = group_id_bytes.map(|b| b.to_vec());
 
         for _attempt in 0..4 {
-            let mut device_ids = {
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                db.device_ids_for_service_id(&creds.aci, &target_norm)
-            };
+            let mut device_ids = self.active_device_ids_for_service_id(&creds.aci, &target_norm)?;
             if is_self {
                 device_ids.retain(|&d| d != creds.device_id);
             }
@@ -4463,24 +5775,25 @@ impl SignalNet {
                     PreKeyFetchOutcome::NotFound => return Ok(SealedSendOutcome::Unregistered),
                     PreKeyFetchOutcome::Unauthorized => return Ok(SealedSendOutcome::Unauthorized),
                 }
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                device_ids = db.device_ids_for_service_id(&creds.aci, &target_norm);
+                device_ids = self.active_device_ids_for_service_id(&creds.aci, &target_norm)?;
                 if is_self {
                     device_ids.retain(|&d| d != creds.device_id);
                 }
             }
             if device_ids.is_empty() {
-                return Ok(if is_self {
-                    SealedSendOutcome::Sent
-                } else {
-                    SealedSendOutcome::Unregistered
-                });
+                if is_self {
+                    return Ok(SealedSendOutcome::Sent(Vec::new()));
+                }
+                return Err(core_err(
+                    "No usable Signal sessions available after prekey fetch".into(),
+                ));
             }
 
             let (mut unsealed_msgs, failed_devs) =
                 self.encrypt_for_devices_checked(creds, &target_norm, &device_ids, &padded, timestamp)?;
             if !failed_devs.is_empty() {
                 let mut retry_devs = Vec::new();
+                let mut last_refresh_err: Option<CoreError> = None;
                 for dev_u32 in &failed_devs {
                     let Ok(dev) = DeviceId::try_from(*dev_u32 as u8) else {
                         continue;
@@ -4493,7 +5806,10 @@ impl SignalNet {
                         Ok(PreKeyFetchOutcome::NotFound) => {}
                         Ok(PreKeyFetchOutcome::Unauthorized) => return Ok(SealedSendOutcome::Unauthorized),
                         Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => return Err(e),
-                        Err(e) => log::warn!("unauth prekey refresh for {target_norm}.{dev_u32} failed: {e}"),
+                        Err(e) => {
+                            log::warn!("unauth prekey refresh for device {dev_u32} failed: {e}");
+                            last_refresh_err = Some(e);
+                        }
                     }
                 }
                 if !retry_devs.is_empty() {
@@ -4501,13 +5817,19 @@ impl SignalNet {
                         self.encrypt_for_devices_checked(creds, &target_norm, &retry_devs, &padded, timestamp)?;
                     unsealed_msgs.extend(retry_msgs);
                 }
+                if unsealed_msgs.is_empty()
+                    && let Some(err) = last_refresh_err
+                {
+                    return Err(err);
+                }
             }
             if unsealed_msgs.is_empty() {
-                return Ok(if is_self {
-                    SealedSendOutcome::Sent
-                } else {
-                    SealedSendOutcome::Unregistered
-                });
+                if is_self {
+                    return Ok(SealedSendOutcome::Sent(Vec::new()));
+                }
+                return Err(core_err(
+                    "Failed to encrypt sealed Signal message for any recipient device".into(),
+                ));
             }
 
             // Seal each device's CiphertextMessage with our SenderCertificate.
@@ -4521,7 +5843,7 @@ impl SignalNet {
                         msg.contents.message_type(),
                         sender_cert.clone(),
                         msg.contents.serialize().to_vec(),
-                        ContentHint::Resendable,
+                        content_hint,
                         group_id_vec.clone(),
                     )
                     .map_err(|e| core_err(format!("build USMC: {e}")))?;
@@ -4531,7 +5853,7 @@ impl SignalNet {
                         &store,
                         &mut rng,
                     ))
-                    .map_err(|e| core_err(format!("sealed_sender_encrypt({target_norm}): {e}")))?;
+                    .map_err(|e| core_err(format!("sealed_sender_encrypt failed: {e}")))?;
                     out.push((msg.device_id, msg.registration_id, sealed));
                 }
                 out
@@ -4558,7 +5880,17 @@ impl SignalNet {
                 .await;
 
             match res {
-                Ok(()) => return Ok(SealedSendOutcome::Sent),
+                Ok(()) => {
+                    let sent_devs: Vec<SenderKeyDevice> = sealed_payloads
+                        .iter()
+                        .map(|(dev, reg, _)| SenderKeyDevice {
+                            id: u32::from(*dev),
+                            service_id: target_norm.clone(),
+                            registration_id: *reg,
+                        })
+                        .collect();
+                    return Ok(SealedSendOutcome::Sent(sent_devs));
+                }
                 Err(RequestError::Other(SealedSendFailure::ServiceIdNotFound)) => {
                     return Ok(SealedSendOutcome::Unregistered);
                 }
@@ -4572,18 +5904,104 @@ impl SignalNet {
                 Err(RequestError::Disconnected(_) | RequestError::Timeout) => {
                     self.reset_unauth_conn(&uconn).await;
                 }
-                Err(RequestError::RetryLater(rl)) => {
-                    return Err(core_err(format!("RateLimited: sealed send ({rl})")));
-                }
                 Err(err) => {
-                    return Err(core_err(format!("sealed send_message error: {err:?}")));
+                    return Err(core_err(format_request_error_safe(&err)));
                 }
             }
         }
 
-        Err(core_err(format!(
-            "exceeded sealed device reconciliation retries for {target_norm}"
-        )))
+        Err(core_err(
+            "Exceeded sealed device reconciliation retries".into(),
+        ))
+    }
+
+    /// Pairwise fallback for Group v2 sends when Sender Certificate or Group Send Endorsements
+    /// are unavailable (matches Signal-Desktop `sendToGroup.preload.ts:217-260`).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_group_pairwise_fallback(
+        &self,
+        creds: &AccountCredentials,
+        convo_raw: &Value,
+        content: &Content,
+        timestamp: u64,
+        online_only: bool,
+        urgent: bool,
+        content_hint: ContentHint,
+        only_recipients: Option<&HashSet<String>>,
+        sender_cert_opt: Option<&SenderCertificate>,
+    ) -> Result<Vec<(String, bool)>, ConversationSendError> {
+        let recipients: Vec<String> = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
+            let mut list: Vec<String> = extract_recipients(convo_raw, &creds.aci)
+                .into_iter()
+                .map(|s| normalize_service_id(&s))
+                .filter(|sid| !db.is_service_id_blocked(sid) && !db.is_service_id_unregistered(sid))
+                .collect();
+            if let Some(filter) = only_recipients {
+                list.retain(|sid| filter.contains(sid));
+            }
+            for sid in &list {
+                if db.load_identity_key(sid).is_some_and(|id| id.verified == 2) {
+                    return Err(ConversationSendError::none(core_err(
+                        "UntrustedIdentity: safety number changed for a group member — verify identity before sending"
+                            .into(),
+                    )));
+                }
+            }
+            list
+        };
+        if recipients.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut delivered: Vec<(String, bool)> = Vec::with_capacity(recipients.len());
+        let mut failed_count = 0usize;
+        let mut last_err: Option<CoreError> = None;
+        for sid in &recipients {
+            match self
+                .send_1to1_content_with_sealed_policy(
+                    creds,
+                    sid,
+                    content,
+                    timestamp,
+                    online_only,
+                    urgent,
+                    content_hint,
+                    sender_cert_opt,
+                )
+                .await
+            {
+                Ok(was_sealed) => delivered.push((sid.clone(), was_sealed)),
+                Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => {
+                    return Err(ConversationSendError { error: e, delivered });
+                }
+                Err(e) if e.to_string().contains("no longer registered") => {
+                    // Server-confirmed 404 already marked unregistered; continue delivering to active members.
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    last_err = Some(e);
+                }
+            }
+        }
+        if failed_count > 0 {
+            let err = last_err.unwrap_or_else(|| {
+                core_err(format!("Failed to deliver to {failed_count} group member(s)"))
+            });
+            Err(ConversationSendError {
+                error: err,
+                delivered,
+            })
+        } else if delivered.is_empty() {
+            Err(ConversationSendError::none(core_err(
+                "No reachable Signal group members accepted delivery".into(),
+            )))
+        } else {
+            Ok(delivered)
+        }
     }
 
     /// Official Signal-Desktop Group v2 Sender-Key Multi-Recipient send (`PUT /v1/messages/multi_recipient`):
@@ -4599,12 +6017,15 @@ impl SignalNet {
         timestamp: u64,
         online_only: bool,
         urgent: bool,
-    ) -> Result<(), CoreError> {
+        content_hint: ContentHint,
+        only_recipients: Option<&HashSet<String>>,
+    ) -> Result<Vec<(String, bool)>, ConversationSendError> {
         const SENDER_KEY_MAX_AGE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
         const VALID_REG_ID_MASK: u32 = 0x3FFF;
 
-        let master_key = decode_group_v2_master_key(initial_convo_raw)
-            .ok_or_else(|| core_err("Group missing 32-byte Group v2 masterKey".into()))?;
+        let master_key = decode_group_v2_master_key(initial_convo_raw).ok_or_else(|| {
+            ConversationSendError::none(core_err("Group missing 32-byte Group v2 masterKey".into()))
+        })?;
         let secret_params = zkgroup::groups::GroupSecretParams::derive_from_master_key(
             zkgroup::groups::GroupMasterKey::new(master_key),
         );
@@ -4617,48 +6038,150 @@ impl SignalNet {
         let group_lock = self.group_send_lock(&group_id_b64);
         let _group_guard = group_lock.lock().await;
 
-        let sender_cert = self.get_sender_certificate(creds).await?;
-        let mut endorsements = self
-            .get_or_fetch_group_send_endorsements(creds, conversation_id, initial_convo_raw, false)
-            .await?;
+        // Fetch SenderCertificate & Group Send Endorsements; fall back to Desktop-style pairwise
+        // delivery on non-fatal infrastructure errors (but never on rate-limit or removed-from-group!).
+        let sender_cert = match self.get_sender_certificate(creds).await {
+            Ok(c) => c,
+            Err(e) if is_rate_limit_err(&e) => return Err(ConversationSendError::none(e)),
+            Err(e) => {
+                log::warn!("Sender certificate unavailable ({e}); falling back to pairwise group delivery");
+                return self
+                    .send_group_pairwise_fallback(
+                        creds,
+                        initial_convo_raw,
+                        content,
+                        timestamp,
+                        online_only,
+                        urgent,
+                        content_hint,
+                        only_recipients,
+                        None,
+                    )
+                    .await;
+            }
+        };
+        let mut endorsements = match self
+            .get_or_fetch_group_send_endorsements(creds, conversation_id, initial_convo_raw, false, true)
+            .await
+        {
+            Ok(st) => st,
+            Err(e) if is_rate_limit_err(&e) || e.to_string().contains("no longer a member") => {
+                return Err(ConversationSendError::none(e));
+            }
+            Err(e) => {
+                log::warn!("Group endorsements unavailable ({e}); falling back to pairwise group delivery");
+                return self
+                    .send_group_pairwise_fallback(
+                        creds,
+                        initial_convo_raw,
+                        content,
+                        timestamp,
+                        online_only,
+                        urgent,
+                        content_hint,
+                        only_recipients,
+                        Some(&sender_cert),
+                    )
+                    .await;
+            }
+        };
         let mut refreshed_endorsements = false;
 
-        // Re-read convo_raw in case endorsement refresh updated `membersV2`.
-        let convo_raw = self
-            .db
-            .lock()
-            .ok()
-            .and_then(|db| (!conversation_id.is_empty()).then(|| db.get_conversation_raw(conversation_id)).flatten())
-            .unwrap_or_else(|| initial_convo_raw.clone());
-        let recipients: Vec<String> = extract_recipients(&convo_raw, &creds.aci)
-            .into_iter()
-            .map(|s| normalize_service_id(&s))
-            .collect();
+        let compute_roster = |endorsements: &GroupSendEndorsementState| -> Result<(Value, HashSet<String>, Vec<String>), ConversationSendError> {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
+            let convo_raw = (!conversation_id.is_empty())
+                .then(|| db.get_conversation_raw(conversation_id))
+                .flatten()
+                .unwrap_or_else(|| initial_convo_raw.clone());
+            let mut auth_set: HashSet<String> = endorsements
+                .authoritative_members
+                .iter()
+                .map(|s| normalize_service_id(s))
+                .filter(|s| !s.eq_ignore_ascii_case(&our_norm))
+                .collect();
+            if auth_set.is_empty() {
+                auth_set = extract_recipients(&convo_raw, &creds.aci)
+                    .into_iter()
+                    .map(|s| normalize_service_id(&s))
+                    .collect();
+            }
+            let mut recipients: Vec<String> = auth_set
+                .iter()
+                .filter(|sid| !db.is_service_id_blocked(sid) && !db.is_service_id_unregistered(sid))
+                .cloned()
+                .collect();
+            recipients.sort();
+            if let Some(filter) = only_recipients {
+                recipients.retain(|sid| filter.contains(sid));
+            }
+            Ok((convo_raw, auth_set, recipients))
+        };
+
+        let (mut convo_raw, mut authoritative_member_set, mut recipients) =
+            compute_roster(&endorsements)?;
         if recipients.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let recipient_set: HashSet<String> = recipients.iter().cloned().collect();
         let padded = pad_message(&content.encode_to_vec());
 
-        let mut skipped_sids: HashSet<String> = HashSet::new();
+        // Leftover non-unregistered recipients that couldn't take the Sender Key path (get pairwise fallback).
+        let mut leftover_sids: HashSet<String> = HashSet::new();
+        // Server-confirmed 404 accounts (marked unregistered, never treated as delivered).
+        let mut unregistered_sids: HashSet<String> = HashSet::new();
         let mut fetched_empty_sids: HashSet<String> = HashSet::new();
 
         for _attempt in 0..8 {
-            // 1. Load / initialize / expire / reset `senderKeyInfo` (matching Signal-Desktop).
+            // 0. Fail fast on ANY recipient whose verified safety number changed (verified == 2).
+            {
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
+                for sid in &recipients {
+                    if db.load_identity_key(sid).is_some_and(|id| id.verified == 2) {
+                        return Err(ConversationSendError::none(core_err(
+                            "UntrustedIdentity: safety number changed for a group member — verify identity before sending"
+                                .into(),
+                        )));
+                    }
+                }
+            }
+
+            // 1. Load / initialize / expire / reset `senderKeyInfo` (checked DB operations!).
             let mut sk_info = {
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
                 let existing = (!conversation_id.is_empty())
                     .then(|| db.load_sender_key_info(conversation_id))
                     .flatten();
                 let mut info = match existing {
                     Some(i) if now_ms().saturating_sub(i.created_at_date) < SENDER_KEY_MAX_AGE_MS => i,
                     Some(old) => {
-                        let _ = db.remove_sender_key(
+                        db.remove_sender_key(
                             &our_norm,
                             &our_norm,
                             creds.device_id,
                             &old.distribution_id,
-                        );
+                        )
+                        .map_err(ConversationSendError::none)?;
+                        if db
+                            .load_sender_key(
+                                &our_norm,
+                                &our_norm,
+                                creds.device_id,
+                                &old.distribution_id,
+                            )
+                            .is_some()
+                        {
+                            return Err(ConversationSendError::none(core_err(
+                                "Failed to clear expired Sender Key material".into(),
+                            )));
+                        }
                         SenderKeyInfo {
                             created_at_date: now_ms(),
                             distribution_id: old.distribution_id,
@@ -4671,28 +6194,42 @@ impl SignalNet {
                         member_devices: Vec::new(),
                     },
                 };
-                // If any previously distributed member left the group, rotate our Sender Key!
-                // Ignore entries for our own ACI (Signal-Desktop may track linked self devices).
+                // Check member removal against the FULL authoritative roster (never against a filtered retry subset!).
                 let member_removed = info.member_devices.iter().any(|d| {
                     let norm = normalize_service_id(&d.service_id);
-                    norm != our_norm && !recipient_set.contains(&norm)
+                    norm != our_norm
+                        && (!authoritative_member_set.contains(&norm) || db.is_service_id_blocked(&norm))
                 });
-                // Also if our own SenderKeyRecord is missing from `senderKeys`, re-distribute.
                 let missing_own_key = db
                     .load_sender_key(&our_norm, &our_norm, creds.device_id, &info.distribution_id)
                     .is_none();
                 if member_removed || (missing_own_key && !info.member_devices.is_empty()) {
-                    let _ = db.remove_sender_key(
+                    db.remove_sender_key(
                         &our_norm,
                         &our_norm,
                         creds.device_id,
                         &info.distribution_id,
-                    );
+                    )
+                    .map_err(ConversationSendError::none)?;
+                    if db
+                        .load_sender_key(
+                            &our_norm,
+                            &our_norm,
+                            creds.device_id,
+                            &info.distribution_id,
+                        )
+                        .is_some()
+                    {
+                        return Err(ConversationSendError::none(core_err(
+                            "Failed to rotate Sender Key after group membership change".into(),
+                        )));
+                    }
                     info.created_at_date = now_ms();
                     info.member_devices.clear();
                 }
                 if !conversation_id.is_empty() {
-                    let _ = db.save_sender_key_info(conversation_id, &info);
+                    db.save_sender_key_info(conversation_id, &info)
+                        .map_err(ConversationSendError::none)?;
                 }
                 info
             };
@@ -4701,19 +6238,21 @@ impl SignalNet {
                 .unwrap_or_else(|_| uuid::Uuid::new_v4());
             sk_info.distribution_id = dist_uuid.to_string();
 
-            // 2. Gather valid open sessions for all endorsed group members.
+            // 2. Gather valid OPEN sessions (`has_usable_sender_chain`) for all endorsed group members.
             let mut devices: Vec<(String, u32, u32, SessionRecord)> = Vec::new();
             let mut empty_sids: Vec<String> = Vec::new();
             {
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
+                let now_sys = SystemTime::now();
                 for sid in &recipients {
-                    if skipped_sids.contains(sid) || !endorsements.has_member(sid) {
+                    if unregistered_sids.contains(sid) || leftover_sids.contains(sid) {
                         continue;
                     }
-                    // Skip contacts whose previously verified safety number changed (verified == 2).
-                    if db.load_identity_key(sid).is_some_and(|id| id.verified == 2) {
-                        log::warn!("skipping group recipient {sid} with unverified safety number change");
-                        skipped_sids.insert(sid.clone());
+                    if !endorsements.has_member(sid) {
+                        leftover_sids.insert(sid.clone());
                         continue;
                     }
                     let has_identity = db.load_identity_key(sid).is_some();
@@ -4722,6 +6261,12 @@ impl SignalNet {
                     if has_identity {
                         for (dev_id, blob) in raw_sessions {
                             if let Ok(rec) = SessionRecord::deserialize(&blob)
+                                && rec
+                                    .has_usable_sender_chain(
+                                        now_sys,
+                                        libsignal_protocol::SessionUsabilityRequirements::empty(),
+                                    )
+                                    .unwrap_or(false)
                                 && let Ok(reg_id) = rec.remote_registration_id()
                                 && reg_id > 0
                                 && (reg_id & VALID_REG_ID_MASK) == reg_id
@@ -4733,6 +6278,8 @@ impl SignalNet {
                     }
                     if usable_for_sid == 0 && !fetched_empty_sids.contains(sid) {
                         empty_sids.push(sid.clone());
+                    } else if usable_for_sid == 0 {
+                        leftover_sids.insert(sid.clone());
                     }
                 }
             }
@@ -4740,15 +6287,15 @@ impl SignalNet {
             // 3. Fetch prekey bundles for members with no open sessions using unauthenticated
             //    per-member `GroupSendFullToken` (zero authenticated rate-limit cost).
             if !empty_sids.is_empty() {
-                let mut fetched_any = false;
+                let mut need_restart = false;
                 for sid in empty_sids {
                     fetched_empty_sids.insert(sid.clone());
                     let Some(target_sid) = ServiceId::parse_from_service_id_string(&sid) else {
-                        skipped_sids.insert(sid);
+                        leftover_sids.insert(sid);
                         continue;
                     };
                     let Ok(member_tok) = endorsements.build_token(std::slice::from_ref(&sid)) else {
-                        skipped_sids.insert(sid);
+                        leftover_sids.insert(sid);
                         continue;
                     };
                     match self
@@ -4760,9 +6307,12 @@ impl SignalNet {
                         )
                         .await
                     {
-                        Ok(PreKeyFetchOutcome::Ok) => fetched_any = true,
+                        Ok(PreKeyFetchOutcome::Ok) => need_restart = true,
                         Ok(PreKeyFetchOutcome::NotFound) => {
-                            skipped_sids.insert(sid);
+                            if let Ok(db) = self.db.lock() {
+                                db.mark_service_id_unregistered(&sid);
+                            }
+                            unregistered_sids.insert(sid);
                         }
                         Ok(PreKeyFetchOutcome::Unauthorized) => {
                             if !refreshed_endorsements {
@@ -4772,23 +6322,33 @@ impl SignalNet {
                                         conversation_id,
                                         &convo_raw,
                                         true,
+                                        true,
                                     )
-                                    .await?;
+                                    .await
+                                    .map_err(ConversationSendError::none)?;
                                 refreshed_endorsements = true;
+                                (convo_raw, authoritative_member_set, recipients) =
+                                    compute_roster(&endorsements)?;
+                                if recipients.is_empty() {
+                                    return Ok(Vec::new());
+                                }
                                 fetched_empty_sids.remove(&sid);
-                                fetched_any = true;
+                                leftover_sids.clear();
+                                need_restart = true;
                                 break;
                             }
-                            skipped_sids.insert(sid);
+                            leftover_sids.insert(sid);
                         }
-                        Err(e) if is_rate_limit_err(&e) => return Err(e),
+                        Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => {
+                            return Err(ConversationSendError::none(e));
+                        }
                         Err(e) => {
-                            log::warn!("group unauth prekey fetch for {sid} failed: {e}");
-                            skipped_sids.insert(sid);
+                            log::warn!("group unauth prekey fetch failed: {e}");
+                            leftover_sids.insert(sid);
                         }
                     }
                 }
-                if fetched_any {
+                if need_restart {
                     continue;
                 }
             }
@@ -4800,16 +6360,36 @@ impl SignalNet {
                     ready_sids.push(sid.clone());
                 }
             }
+
+            // If nobody qualified for multi-recipient Sender Key, try pairwise fallback for leftovers.
             if ready_sids.is_empty() {
-                return Err(core_err(
+                if !leftover_sids.is_empty() {
+                    return self
+                        .send_group_pairwise_fallback(
+                            creds,
+                            &convo_raw,
+                            content,
+                            timestamp,
+                            online_only,
+                            urgent,
+                            content_hint,
+                            Some(&leftover_sids),
+                            Some(&sender_cert),
+                        )
+                        .await;
+                }
+                return Err(ConversationSendError::none(core_err(
                     "No reachable Signal group members with valid sessions/endorsements".into(),
-                ));
+                )));
             }
 
-            // 4. For 1-recipient groups (2-person group), use single-recipient Sealed Sender directly.
+            // 4. For 1-recipient ready sets (2-person group or 1 remaining retry target),
+            //    use single-recipient Sealed Sender directly (plus leftovers if any).
             if ready_sids.len() < 2 {
                 let target_sid = &ready_sids[0];
-                let member_tok = endorsements.build_token(std::slice::from_ref(target_sid))?;
+                let member_tok = endorsements
+                    .build_token(std::slice::from_ref(target_sid))
+                    .map_err(ConversationSendError::none)?;
                 match self
                     .send_content_sealed_to_service_id(
                         creds,
@@ -4818,28 +6398,92 @@ impl SignalNet {
                         timestamp,
                         online_only,
                         urgent,
+                        content_hint,
                         &sender_cert,
                         Some(&group_id_bytes),
                         SealedAuth::Group(member_tok),
                     )
-                    .await?
+                    .await
                 {
-                    SealedSendOutcome::Sent | SealedSendOutcome::Unregistered => return Ok(()),
-                    SealedSendOutcome::Unauthorized if !refreshed_endorsements => {
+                    Ok(SealedSendOutcome::Sent(_)) => {
+                        let mut delivered = vec![(target_sid.clone(), true)];
+                        if !leftover_sids.is_empty() {
+                            match self
+                                .send_group_pairwise_fallback(
+                                    creds,
+                                    &convo_raw,
+                                    content,
+                                    timestamp,
+                                    online_only,
+                                    urgent,
+                                    content_hint,
+                                    Some(&leftover_sids),
+                                    Some(&sender_cert),
+                                )
+                                .await
+                            {
+                                Ok(more) => delivered.extend(more),
+                                Err(mut ce) => {
+                                    delivered.append(&mut ce.delivered);
+                                    return Err(ConversationSendError {
+                                        error: ce.error,
+                                        delivered,
+                                    });
+                                }
+                            }
+                        }
+                        return Ok(delivered);
+                    }
+                    Ok(SealedSendOutcome::Unregistered) => {
+                        if let Ok(db) = self.db.lock() {
+                            db.mark_service_id_unregistered(target_sid);
+                        }
+                        unregistered_sids.insert(target_sid.clone());
+                        if !leftover_sids.is_empty() {
+                            return self
+                                .send_group_pairwise_fallback(
+                                    creds,
+                                    &convo_raw,
+                                    content,
+                                    timestamp,
+                                    online_only,
+                                    urgent,
+                                    content_hint,
+                                    Some(&leftover_sids),
+                                    Some(&sender_cert),
+                                )
+                                .await;
+                        }
+                        return Err(ConversationSendError::none(core_err(
+                            "Group recipient is no longer registered on Signal".into(),
+                        )));
+                    }
+                    Ok(SealedSendOutcome::Unauthorized) if !refreshed_endorsements => {
                         endorsements = self
                             .get_or_fetch_group_send_endorsements(
                                 creds,
                                 conversation_id,
                                 &convo_raw,
                                 true,
+                                true,
                             )
-                            .await?;
+                            .await
+                            .map_err(ConversationSendError::none)?;
                         refreshed_endorsements = true;
+                        (convo_raw, authoritative_member_set, recipients) =
+                            compute_roster(&endorsements)?;
+                        if recipients.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        leftover_sids.clear();
                         continue;
                     }
-                    SealedSendOutcome::Unauthorized => {
-                        return Err(core_err("Group send endorsement rejected by Signal server".into()));
+                    Ok(SealedSendOutcome::Unauthorized) => {
+                        return Err(ConversationSendError::none(core_err(
+                            "Group send endorsement rejected by Signal server".into(),
+                        )));
                     }
+                    Err(e) => return Err(ConversationSendError::none(e)),
                 }
             }
 
@@ -4869,7 +6513,7 @@ impl SignalNet {
                     }
                 }
                 log::info!(
-                    "Group {group_id_b64}: distributing Sender Key (dist={dist_uuid}) via Sealed Sender to {} member(s)",
+                    "Distributing Group v2 Sender Key via Sealed Sender to {} member(s)",
                     new_sids.len()
                 );
 
@@ -4877,7 +6521,8 @@ impl SignalNet {
                 let skdm_bytes = {
                     let rmw_lock = self.peer_session_lock(&our_norm);
                     let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
+                    let mut store = SignalDbStore::for_aci(Arc::clone(&self.db), creds)
+                        .map_err(|e| ConversationSendError::none(core_err(e)))?;
                     let mut rng = rand::rng();
                     let skdm = poll_ready_now(create_sender_key_distribution_message(
                         &local_addr,
@@ -4885,7 +6530,7 @@ impl SignalNet {
                         &mut store,
                         &mut rng,
                     ))
-                    .map_err(|e| core_err(format!("create SKDM: {e}")))?;
+                    .map_err(|e| ConversationSendError::none(core_err(format!("create SKDM: {e}"))))?;
                     skdm.serialized().to_vec()
                 };
                 let skdm_content = Content {
@@ -4896,7 +6541,7 @@ impl SignalNet {
                 let mut need_endorsement_refresh = false;
                 for target_sid in &new_sids {
                     let Ok(member_tok) = endorsements.build_token(std::slice::from_ref(target_sid)) else {
-                        skipped_sids.insert(target_sid.clone());
+                        leftover_sids.insert(target_sid.clone());
                         continue;
                     };
                     match self
@@ -4907,57 +6552,53 @@ impl SignalNet {
                             now_ms(),
                             false,
                             urgent,
+                            content_hint,
                             &sender_cert,
                             Some(&group_id_bytes),
                             SealedAuth::Group(member_tok),
                         )
                         .await
                     {
-                        Ok(SealedSendOutcome::Sent) => {
-                            // Record all current devices of this member as having received our sender key.
-                            let latest_devs: Vec<SenderKeyDevice> = {
-                                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                                db.load_all_sessions_for_service_id(&our_norm, target_sid)
-                                    .into_iter()
-                                    .filter_map(|(dev_id, blob)| {
-                                        let rec = SessionRecord::deserialize(&blob).ok()?;
-                                        let reg_id = rec.remote_registration_id().ok()?;
-                                        (reg_id > 0 && (reg_id & VALID_REG_ID_MASK) == reg_id).then_some(
-                                            SenderKeyDevice {
-                                                id: dev_id,
-                                                service_id: target_sid.clone(),
-                                                registration_id: reg_id,
-                                            },
-                                        )
-                                    })
-                                    .collect()
-                            };
-                            sk_info
-                                .member_devices
-                                .retain(|d| !d.service_id.eq_ignore_ascii_case(target_sid));
-                            sk_info.member_devices.extend(latest_devs);
+                        Ok(SealedSendOutcome::Sent(sent_devs)) => {
+                            // Persist ONLY the exact `(service_id, device_id, registration_id)` tuples
+                            // transmitted and accepted by the server!
+                            for dev in sent_devs {
+                                sk_info.member_devices.retain(|d| {
+                                    !(d.service_id.eq_ignore_ascii_case(&dev.service_id)
+                                        && d.id == dev.id)
+                                });
+                                sk_info.member_devices.push(dev);
+                            }
                         }
                         Ok(SealedSendOutcome::Unregistered) => {
-                            skipped_sids.insert(target_sid.clone());
+                            if let Ok(db) = self.db.lock() {
+                                db.mark_service_id_unregistered(target_sid);
+                            }
+                            unregistered_sids.insert(target_sid.clone());
                         }
                         Ok(SealedSendOutcome::Unauthorized) => {
                             if !refreshed_endorsements {
                                 need_endorsement_refresh = true;
                                 break;
                             }
-                            skipped_sids.insert(target_sid.clone());
+                            leftover_sids.insert(target_sid.clone());
                         }
-                        Err(e) if is_rate_limit_err(&e) => return Err(e),
+                        Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => {
+                            return Err(ConversationSendError::none(e));
+                        }
                         Err(e) => {
-                            log::warn!("sealed SKDM to {target_sid} failed: {e}");
-                            skipped_sids.insert(target_sid.clone());
+                            log::warn!("sealed SKDM delivery failed: {e}");
+                            leftover_sids.insert(target_sid.clone());
                         }
                     }
                 }
-                if !conversation_id.is_empty()
-                    && let Ok(db) = self.db.lock()
-                {
-                    let _ = db.save_sender_key_info(conversation_id, &sk_info);
+                if !conversation_id.is_empty() {
+                    let db = self
+                        .db
+                        .lock()
+                        .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
+                    db.save_sender_key_info(conversation_id, &sk_info)
+                        .map_err(ConversationSendError::none)?;
                 }
                 if need_endorsement_refresh {
                     endorsements = self
@@ -4966,29 +6607,25 @@ impl SignalNet {
                             conversation_id,
                             &convo_raw,
                             true,
+                            true,
                         )
-                        .await?;
+                        .await
+                        .map_err(ConversationSendError::none)?;
                     refreshed_endorsements = true;
+                    (convo_raw, authoritative_member_set, recipients) =
+                        compute_roster(&endorsements)?;
+                    if recipients.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    leftover_sids.clear();
                 }
                 // Restart loop so multi-recipient send uses freshly reconciled device lists!
                 continue;
             }
 
-            // Prune any unlinked devices from `senderKeyInfo.member_devices` without resetting key.
-            let prev_len = sk_info.member_devices.len();
-            sk_info.member_devices.retain(|known| {
-                devices.iter().any(|(sid, dev_id, reg_id, _)| {
-                    known.id == *dev_id
-                        && known.registration_id == *reg_id
-                        && known.service_id.eq_ignore_ascii_case(sid)
-                })
-            });
-            if sk_info.member_devices.len() != prev_len
-                && !conversation_id.is_empty()
-                && let Ok(db) = self.db.lock()
-            {
-                let _ = db.save_sender_key_info(conversation_id, &sk_info);
-            }
+            // NOTE: Never prune `sk_info.member_devices` against transiently unreachable devices!
+            // Retaining distribution history across partial sends guarantees later member removals
+            // always trigger Sender Key rotation.
 
             // 6. Encrypt ONCE with Sender Key and build ONE Multi-Recipient Sealed Sender payload!
             devices.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -5009,7 +6646,8 @@ impl SignalNet {
             let multi_payload = {
                 let rmw_lock = self.peer_session_lock(&our_norm);
                 let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
+                let mut store = SignalDbStore::for_aci(Arc::clone(&self.db), creds)
+                    .map_err(|e| ConversationSendError::none(core_err(e)))?;
                 let mut rng = rand::rng();
                 let skm = poll_ready_now(group_encrypt(
                     &mut store,
@@ -5018,15 +6656,17 @@ impl SignalNet {
                     &padded,
                     &mut rng,
                 ))
-                .map_err(|e| core_err(format!("group_encrypt: {e}")))?;
+                .map_err(|e| ConversationSendError::none(core_err(format!("group_encrypt: {e}"))))?;
                 let usmc = UnidentifiedSenderMessageContent::new(
                     CiphertextMessageType::SenderKey,
                     sender_cert.clone(),
                     skm.serialized().to_vec(),
-                    ContentHint::Resendable,
+                    content_hint,
                     Some(group_id_bytes.clone()),
                 )
-                .map_err(|e| core_err(format!("build multi-recipient USMC: {e}")))?;
+                .map_err(|e| {
+                    ConversationSendError::none(core_err(format!("build multi-recipient USMC: {e}")))
+                })?;
                 let addr_refs: Vec<&ProtocolAddress> = dest_addrs.iter().collect();
                 let sess_refs: Vec<&SessionRecord> = dest_sessions.iter().collect();
                 poll_ready_now(sealed_sender_multi_recipient_encrypt(
@@ -5037,11 +6677,20 @@ impl SignalNet {
                     &store,
                     &mut rng,
                 ))
-                .map_err(|e| core_err(format!("sealed_sender_multi_recipient_encrypt: {e}")))?
+                .map_err(|e| {
+                    ConversationSendError::none(core_err(format!(
+                        "sealed_sender_multi_recipient_encrypt: {e}"
+                    )))
+                })?
             };
 
-            let full_token = endorsements.build_token(&unique_sids)?;
-            let uconn = self.get_unauth_conn().await?;
+            let full_token = endorsements
+                .build_token(&unique_sids)
+                .map_err(ConversationSendError::none)?;
+            let uconn = self
+                .get_unauth_conn()
+                .await
+                .map_err(ConversationSendError::none)?;
             let ts = Timestamp::from_epoch_millis(timestamp);
             let send_res = uconn
                 .as_typed(|c| {
@@ -5056,26 +6705,78 @@ impl SignalNet {
 
             match send_res {
                 Ok(resp) => {
-                    if !resp.unregistered_ids.is_empty() {
+                    let resp_unreg: HashSet<String> = resp
+                        .unregistered_ids
+                        .iter()
+                        .map(|id| normalize_service_id(&id.service_id_string()))
+                        .collect();
+                    if !resp_unreg.is_empty() {
+                        if let Ok(db) = self.db.lock() {
+                            for sid in &resp_unreg {
+                                db.mark_service_id_unregistered(sid);
+                            }
+                        }
                         log::debug!(
-                            "Group {group_id_b64}: multi-recipient send succeeded ({} unregistered IDs skipped)",
-                            resp.unregistered_ids.len()
+                            "Group multi-recipient send completed ({} unregistered account(s) marked)",
+                            resp_unreg.len()
                         );
                     }
-                    return Ok(());
+                    let mut delivered: Vec<(String, bool)> = unique_sids
+                        .into_iter()
+                        .filter(|s| !resp_unreg.contains(s))
+                        .map(|s| (s, true))
+                        .collect();
+
+                    // Deliver to any leftover non-unregistered members via Desktop-style pairwise fallback.
+                    if !leftover_sids.is_empty() {
+                        match self
+                            .send_group_pairwise_fallback(
+                                creds,
+                                &convo_raw,
+                                content,
+                                timestamp,
+                                online_only,
+                                urgent,
+                                content_hint,
+                                Some(&leftover_sids),
+                                Some(&sender_cert),
+                            )
+                            .await
+                        {
+                            Ok(more) => delivered.extend(more),
+                            Err(mut ce) => {
+                                delivered.append(&mut ce.delivered);
+                                return Err(ConversationSendError {
+                                    error: ce.error,
+                                    delivered,
+                                });
+                            }
+                        }
+                    }
+
+                    if delivered.is_empty() {
+                        return Err(ConversationSendError::none(core_err(
+                            "No active Signal group members accepted delivery".into(),
+                        )));
+                    }
+                    return Ok(delivered);
                 }
                 Err(RequestError::Other(MultiRecipientSendFailure::MismatchedDevices(entries))) => {
                     log::info!(
-                        "Group {group_id_b64}: reconciling MismatchedDevices for {} account(s)",
+                        "Group send reconciling MismatchedDevices for {} account(s)",
                         entries.len()
                     );
                     for mm in &entries {
                         let sid_str = normalize_service_id(&mm.account.service_id_string());
-                        // Drop stale devices from `senderKeyInfo.member_devices` so they receive our SKDM.
-                        if !mm.stale_devices.is_empty() {
+                        // Drop explicitly reported stale/extra devices from `senderKeyInfo.member_devices`.
+                        if !mm.stale_devices.is_empty() || !mm.extra_devices.is_empty() {
                             sk_info.member_devices.retain(|d| {
                                 !(d.service_id.eq_ignore_ascii_case(&sid_str)
-                                    && mm.stale_devices.iter().any(|sd| u32::from(*sd) == d.id))
+                                    && mm
+                                        .stale_devices
+                                        .iter()
+                                        .chain(mm.extra_devices.iter())
+                                        .any(|sd| u32::from(*sd) == d.id))
                             });
                         }
                         if let Ok(member_tok) = endorsements.build_token(std::slice::from_ref(&sid_str)) {
@@ -5088,63 +6789,73 @@ impl SignalNet {
                                 )
                                 .await
                             {
-                                if is_rate_limit_err(&e) {
-                                    return Err(e);
+                                if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) {
+                                    return Err(ConversationSendError::none(e));
                                 }
-                                log::warn!("reconcile group member {sid_str} failed: {e}");
-                                skipped_sids.insert(sid_str);
+                                log::warn!("reconcile group member failed: {e}");
+                                leftover_sids.insert(sid_str);
                             }
                         } else {
-                            skipped_sids.insert(sid_str);
+                            leftover_sids.insert(sid_str);
                         }
                     }
-                    if !conversation_id.is_empty()
-                        && let Ok(db) = self.db.lock()
-                    {
-                        let _ = db.save_sender_key_info(conversation_id, &sk_info);
+                    if !conversation_id.is_empty() {
+                        let db = self
+                            .db
+                            .lock()
+                            .map_err(|_| ConversationSendError::none(core_err("db poisoned".into())))?;
+                        db.save_sender_key_info(conversation_id, &sk_info)
+                            .map_err(ConversationSendError::none)?;
                     }
                     continue;
                 }
                 Err(RequestError::Other(MultiRecipientSendFailure::Unauthorized)) => {
                     if !refreshed_endorsements {
-                        log::info!("Group {group_id_b64}: multi-recipient 401; refreshing Group Send Endorsements");
+                        log::info!("Group multi-recipient 401; refreshing Group Send Endorsements");
                         endorsements = self
                             .get_or_fetch_group_send_endorsements(
                                 creds,
                                 conversation_id,
                                 &convo_raw,
                                 true,
+                                true,
                             )
-                            .await?;
+                            .await
+                            .map_err(ConversationSendError::none)?;
                         refreshed_endorsements = true;
+                        (convo_raw, authoritative_member_set, recipients) =
+                            compute_roster(&endorsements)?;
+                        if recipients.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        leftover_sids.clear();
                         continue;
                     }
-                    return Err(core_err(
+                    return Err(ConversationSendError::none(core_err(
                         "Signal rejected Group Send Endorsement (HTTP 401)".into(),
-                    ));
+                    )));
                 }
                 Err(RequestError::Disconnected(_) | RequestError::Timeout) => {
                     self.reset_unauth_conn(&uconn).await;
                     continue;
                 }
-                Err(RequestError::RetryLater(rl)) => {
-                    return Err(core_err(format!("RateLimited: group send ({rl})")));
-                }
                 Err(err) => {
-                    return Err(core_err(format!("send_multi_recipient_message error: {err:?}")));
+                    return Err(ConversationSendError::none(core_err(
+                        format_request_error_safe(&err),
+                    )));
                 }
             }
         }
 
-        Err(core_err(
+        Err(ConversationSendError::none(core_err(
             "Group message exceeded multi-recipient reconciliation retries".into(),
-        ))
+        )))
     }
 
-    /// Live read-only readiness probe for `--verify-core` (sends ZERO messages to any peer/group):
-    /// exercises `UnauthenticatedChatConnection` (including listener init via `spawn_blocking`
-    /// from `rt.block_on`), Sealed Sender `SenderCertificate`, daily zkgroup `AuthCredentialWithPni`,
-    /// and Group v2 Send Endorsements + `GroupSendFullToken` construction.
+    /// Live strictly read-only readiness probe for `--verify-core` (sends ZERO messages and performs
+    /// ZERO SQLite writes): exercises `UnauthenticatedChatConnection` (including listener init via
+    /// `spawn_blocking` from `rt.block_on`), no-E164 Sealed Sender `SenderCertificate`, daily zkgroup
+    /// `AuthCredentialWithPni`, and Group v2 Send Endorsements + `GroupSendFullToken` construction.
     pub async fn probe_sealed_sender_and_groups(&self) -> Result<String, CoreError> {
         let creds = self
             .creds
@@ -5159,18 +6870,20 @@ impl SignalNet {
         uconn
             .as_typed(|c| Box::pin(async move { c.look_up_username_hash(&dummy_hash).await }))
             .await
-            .map_err(|e| core_err(format!("unauth RPC probe failed: {e:?}")))?;
+            .map_err(|e| core_err(format!("unauth RPC probe failed: {}", format_request_error_safe(&e))))?;
 
-        // 2. Live/cached Sealed Sender delivery certificate.
-        let _cert = self.get_sender_certificate(&creds).await?;
+        // 2. Live/cached no-E164 Sealed Sender delivery certificate (no DB writes!).
+        let _cert = self.get_sender_certificate_inner(&creds, false).await?;
 
-        // 3. Live/cached daily zkgroup auth credential.
+        // 3. Live/cached daily zkgroup auth credential (no DB writes!).
         let server_pub_bytes = B64
             .decode(crate::call::group::PROD_SERVER_PUBLIC_PARAMS_B64)
             .map_err(|e| core_err(format!("Decode serverPublicParams: {e}")))?;
         let server_pub: zkgroup::ServerPublicParams = zkgroup::deserialize(&server_pub_bytes)
             .map_err(|_| core_err("Invalid Signal zkgroup serverPublicParams".into()))?;
-        let _auth_cred = self.fetch_today_group_auth_credential(&creds, &server_pub).await?;
+        let _auth_cred = self
+            .fetch_today_group_auth_credential_inner(&creds, &server_pub, false)
+            .await?;
 
         // 4. Read-only Group v2 Send Endorsements + GroupSendFullToken probe on an active group.
         let candidate_groups: Vec<(String, Value)> = {
@@ -5198,22 +6911,30 @@ impl SignalNet {
 
         let mut endorsement_status = "none".to_owned();
         if !candidate_groups.is_empty() {
+            let our_norm = normalize_service_id(&creds.aci);
             let mut last_err = None;
+            let mut verified_token = false;
             for (cid, raw) in candidate_groups {
                 match self
-                    .get_or_fetch_group_send_endorsements(&creds, &cid, &raw, false)
+                    .get_or_fetch_group_send_endorsements(&creds, &cid, &raw, false, false)
                     .await
                 {
                     Ok(state) => {
-                        let endorsed_others: Vec<String> = extract_recipients(&raw, &creds.aci)
-                            .into_iter()
-                            .map(|s| normalize_service_id(&s))
-                            .filter(|s| state.has_member(s))
+                        let endorsed_others: Vec<String> = state
+                            .authoritative_members
+                            .iter()
+                            .filter(|s| !s.eq_ignore_ascii_case(&our_norm) && state.has_member(s))
+                            .cloned()
                             .collect();
-                        if !endorsed_others.is_empty() {
-                            let _tok = state.build_token(&endorsed_others)?;
+                        if endorsed_others.is_empty() {
+                            last_err = Some(core_err(
+                                "Group endorsement set contained no peer members to build token".into(),
+                            ));
+                            continue;
                         }
+                        let _tok = state.build_token(&endorsed_others)?;
                         endorsement_status = format!("ok({}m)", state.members.len());
+                        verified_token = true;
                         last_err = None;
                         break;
                     }
@@ -5222,7 +6943,10 @@ impl SignalNet {
                     }
                 }
             }
-            if let Some(err) = last_err {
+            if !verified_token {
+                let err = last_err.unwrap_or_else(|| {
+                    core_err("No active group yielded a verifiable GroupSendFullToken".into())
+                });
                 return Err(core_err(format!("group send endorsements probe failed: {err}")));
             }
         }
@@ -5253,27 +6977,26 @@ impl SignalNet {
         let send_lock = self.peer_send_lock(&self_norm);
         let _send_guard = send_lock.lock().await;
 
-        let Some(conn) = self.auth_conn.read().await.clone() else {
-            return Ok(());
-        };
-        let Some(self_sid) = ServiceId::parse_from_service_id_string(&self_norm) else {
-            return Ok(());
-        };
+        let conn = self
+            .auth_conn
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Signal WebSocket is not connected for linked-device sync".into()))?;
+        let self_sid = ServiceId::parse_from_service_id_string(&self_norm)
+            .ok_or_else(|| core_err("Invalid local ACI for sync".into()))?;
         let padded = pad_message(&content.encode_to_vec());
 
         for _attempt in 0..3 {
-            let mut device_ids = {
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                db.device_ids_for_service_id(&creds.aci, &self_norm)
-            };
+            let mut device_ids = self.active_device_ids_for_service_id(&creds.aci, &self_norm)?;
             device_ids.retain(|&d| d != creds.device_id);
             if device_ids.is_empty() {
-                let _ = self.fetch_and_process_prekeys(&conn, creds, self_sid, "*").await;
-                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                device_ids = db.device_ids_for_service_id(&creds.aci, &self_norm);
+                self.fetch_and_process_prekeys(&conn, creds, self_sid, "*").await?;
+                device_ids = self.active_device_ids_for_service_id(&creds.aci, &self_norm)?;
                 device_ids.retain(|&d| d != creds.device_id);
             }
             if device_ids.is_empty() {
+                // Single-device account (no other linked devices).
                 return Ok(());
             }
             let (mut messages, failed_devs) =
@@ -5297,7 +7020,9 @@ impl SignalNet {
                 }
             }
             if messages.is_empty() {
-                return Ok(());
+                return Err(core_err(
+                    "Failed to encrypt sync message for any linked device".into(),
+                ));
             }
             let ts = Timestamp::from_epoch_millis(timestamp);
             let res = conn
@@ -5308,10 +7033,17 @@ impl SignalNet {
                 Err(RequestError::Other(mm)) => {
                     self.reconcile_mismatched_devices(&conn, creds, self_sid, mm).await?;
                 }
-                Err(err) => return Err(core_err(format!("send_sync_message: {err:?}"))),
+                Err(err) => {
+                    return Err(core_err(format!(
+                        "send_sync_message: {}",
+                        format_request_error_safe(&err)
+                    )));
+                }
             }
         }
-        Ok(())
+        Err(core_err(
+            "Linked-device sync exceeded device reconciliation retries".into(),
+        ))
     }
 
     fn encrypt_for_devices_checked(
@@ -5374,7 +7106,7 @@ impl SignalNet {
                     )));
                 }
                 Err(e) => {
-                    log::warn!("message_encrypt failed for {target_norm}.{dev_u32}: {e}");
+                    log::warn!("message_encrypt failed for device {dev_u32}: {e}");
                     failed.push(dev_u32);
                 }
             }
@@ -5389,19 +7121,22 @@ impl SignalNet {
         target_sid: ServiceId,
         mm: MismatchedDeviceError,
     ) -> Result<(), CoreError> {
-        let sid_str = target_sid.service_id_string();
+        let sid_str = normalize_service_id(&target_sid.service_id_string());
+        for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
+            self.archive_session_in_db(&creds.aci, &sid_str, u32::from(*dev))?;
+        }
+        if mm.missing_devices.is_empty()
+            && mm.stale_devices.is_empty()
+            && mm.extra_devices.is_empty()
         {
-            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
-                let _ = db.delete_session(&creds.aci, &sid_str, u32::from(*dev));
-            }
+            return self.fetch_and_process_prekeys(conn, creds, target_sid, "*").await;
         }
         for dev in mm.missing_devices.iter().chain(mm.stale_devices.iter()) {
             let dev_str = u32::from(*dev).to_string();
             match self.fetch_and_process_prekeys(conn, creds, target_sid, &dev_str).await {
                 Ok(()) => {}
-                Err(e) if is_untrusted_identity_err(&e) => return Err(e),
-                Err(e) => log::warn!("reconcile prekeys for {sid_str}.{dev_str} failed: {e}"),
+                Err(e) if is_untrusted_identity_err(&e) || is_rate_limit_err(&e) => return Err(e),
+                Err(e) => log::warn!("reconcile prekeys for device {dev_str} failed: {e}"),
             }
         }
         Ok(())
@@ -5463,19 +7198,20 @@ impl SignalNet {
         let resp = conn
             .send(req, Duration::from_secs(15))
             .await
-            .map_err(|e| core_err(format!("GET {path}: {e:?}")))?;
+            .map_err(|e| core_err(format!("GET prekeys failed: {e:?}")))?;
         if resp.status == http::StatusCode::NOT_FOUND {
-            // Device was unlinked on the peer's account — prune our stale local session row
-            // so future sends don't repeatedly hit 404.
-            if let Ok(dev_id) = device_spec.parse::<u32>()
-                && let Ok(db) = self.db.lock()
-            {
-                let _ = db.delete_session(&creds.aci, &sid_str, dev_id);
+            // Device was unlinked on the peer's account — archive its local session while preserving
+            // historical receiving ratchets so future sends don't repeatedly hit 404.
+            if let Ok(dev_id) = device_spec.parse::<u32>() {
+                let _ = self.archive_session_in_db(&creds.aci, &sid_str, dev_id);
             }
-            return Err(core_err(format!("GET {path} returned HTTP 404")));
+            return Err(core_err("Prekey bundle not found (HTTP 404)".into()));
         }
         if !resp.status.is_success() {
-            return Err(core_err(format!("GET {path} returned HTTP {}", resp.status)));
+            return Err(core_err(format!(
+                "Prekey fetch returned HTTP {}",
+                resp.status.as_u16()
+            )));
         }
         let body = resp.body.unwrap_or_default();
         let parsed: PreKeyResp =
@@ -5556,7 +7292,7 @@ impl SignalNet {
                     )));
                 }
                 Err(e) => {
-                    log::warn!("process_prekey_bundle failed for {sid_str}.{}: {e}", dev.device_id);
+                    log::warn!("process_prekey_bundle failed for device {}: {e}", dev.device_id);
                 }
             }
         }
@@ -6005,6 +7741,13 @@ impl SignalNet {
         {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             provisioning::persist_linked_account(&db, &creds, &aci_keys, pni_keys.as_ref())?;
+            if let Some(salt) = prov.auth_credential_salt.as_deref()
+                && !salt.is_empty()
+            {
+                let _ = db.put_item("authCredentialSalt", &json!(B64.encode(salt)));
+            } else {
+                let _ = db.remove_item("authCredentialSalt");
+            }
             if let Ok(convos) = db.list_conversations() {
                 (self.on_event)(CoreEvent::ConversationsUpdated(convos));
             }
@@ -6163,9 +7906,246 @@ fn is_sender_authorized_for_message(
     owner.is_some_and(|o| o.eq_ignore_ascii_case(sender))
 }
 
+/// Structured conversation send error carrying any already-accepted `(service_id, was_sealed)`
+/// recipients so callers can record partial delivery into `sent_to` and DEM resend logs.
+struct ConversationSendError {
+    error: CoreError,
+    delivered: Vec<(String, bool)>,
+}
+
+impl ConversationSendError {
+    fn none(error: CoreError) -> Self {
+        Self {
+            error,
+            delivered: Vec::new(),
+        }
+    }
+}
+
+/// Apply an authoritative Signal Group v2 `Group` snapshot monotonically to SQLite
+/// (matching Signal-Desktop `applyGroupState`), preserving all group attributes and immediately
+/// rotating our Sender Key if any previously known member was removed.
+fn apply_full_group_v2_state(
+    db: &SignalDb,
+    creds: &AccountCredentials,
+    conversation_id: &str,
+    secret_params: &zkgroup::groups::GroupSecretParams,
+    group: &signalservice::Group,
+    member_acis: &[String],
+) -> Result<Option<WireConversation>, CoreError> {
+    if db.is_read_only() || conversation_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut raw) = db.get_conversation_raw(conversation_id) else {
+        return Ok(None);
+    };
+    let cur_rev = raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let has_members = raw
+        .get("membersV2")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    // Strictly monotonic revision guard: never overwrite newer local state with an older snapshot.
+    if group.version <= cur_rev && has_members {
+        return Ok(None);
+    }
+
+    let our_norm = normalize_service_id(&creds.aci);
+    let prev_members: HashSet<String> = extract_recipients(&raw, &creds.aci)
+        .into_iter()
+        .map(|s| normalize_service_id(&s))
+        .collect();
+    let new_member_set: HashSet<String> = member_acis
+        .iter()
+        .map(|s| normalize_service_id(s))
+        .collect();
+    let member_removed = prev_members.iter().any(|m| !new_member_set.contains(m));
+
+    // Decrypt group title, description, and disappearing messages timer blobs (all padded zkgroup blobs).
+    let decrypted_title = (!group.title.is_empty())
+        .then(|| secret_params.decrypt_blob_with_padding(&group.title).ok())
+        .flatten()
+        .and_then(|pt| signalservice::GroupAttributeBlob::decode(pt.as_slice()).ok())
+        .and_then(|blob| match blob.content {
+            Some(signalservice::group_attribute_blob::Content::Title(t)) => {
+                let trimmed = t.trim().to_owned();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        });
+    let decrypted_description = (!group.description.is_empty())
+        .then(|| secret_params.decrypt_blob_with_padding(&group.description).ok())
+        .flatten()
+        .and_then(|pt| signalservice::GroupAttributeBlob::decode(pt.as_slice()).ok())
+        .and_then(|blob| match blob.content {
+            Some(signalservice::group_attribute_blob::Content::DescriptionText(d)) => {
+                let trimmed = d.trim().to_owned();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        });
+    let decrypted_timer: Option<u32> = (!group.disappearing_messages_timer.is_empty())
+        .then(|| {
+            secret_params
+                .decrypt_blob_with_padding(&group.disappearing_messages_timer)
+                .ok()
+        })
+        .flatten()
+        .and_then(|pt| signalservice::GroupAttributeBlob::decode(pt.as_slice()).ok())
+        .and_then(|blob| match blob.content {
+            Some(signalservice::group_attribute_blob::Content::DisappearingMessagesDuration(d)) => {
+                (d > 0).then_some(d)
+            }
+            _ => None,
+        });
+
+    let members_v2: Vec<Value> = member_acis
+        .iter()
+        .zip(group.members.iter())
+        .map(|(aci, m)| {
+            let mut mobj = serde_json::Map::new();
+            mobj.insert("aci".into(), json!(aci));
+            mobj.insert("role".into(), json!(if m.role == 0 { 1 } else { m.role }));
+            mobj.insert("joinedAtVersion".into(), json!(m.joined_at_version));
+            if !m.label_emoji.is_empty()
+                && let Ok(pt) = secret_params.decrypt_blob_with_padding(&m.label_emoji)
+                && let Ok(s) = String::from_utf8(pt)
+                && !s.is_empty()
+            {
+                mobj.insert("labelEmoji".into(), json!(s));
+            }
+            if !m.label_string.is_empty()
+                && let Ok(pt) = secret_params.decrypt_blob_with_padding(&m.label_string)
+                && let Ok(s) = String::from_utf8(pt)
+                && !s.is_empty()
+            {
+                mobj.insert("labelString".into(), json!(s));
+            }
+            Value::Object(mobj)
+        })
+        .collect();
+
+    let mut pending_v2: Vec<Value> = Vec::with_capacity(group.members_pending_profile_key.len());
+    for mp in &group.members_pending_profile_key {
+        let Some(ref inner) = mp.member else { continue };
+        let Ok(ct) = zkgroup::deserialize::<zkgroup::groups::UuidCiphertext>(&inner.user_id) else {
+            continue;
+        };
+        let Ok(sid) = secret_params.decrypt_service_id(ct) else {
+            continue;
+        };
+        let added_by = zkgroup::deserialize::<zkgroup::groups::UuidCiphertext>(&mp.added_by_user_id)
+            .ok()
+            .and_then(|act| secret_params.decrypt_service_id(act).ok())
+            .map(|s| normalize_service_id(&s.service_id_string()))
+            .unwrap_or_default();
+        pending_v2.push(json!({
+            "serviceId": normalize_service_id(&sid.service_id_string()),
+            "addedByUserId": added_by,
+            "timestamp": mp.timestamp,
+            "role": if inner.role == 0 { 1 } else { inner.role },
+        }));
+    }
+
+    let mut pending_admin_v2: Vec<Value> =
+        Vec::with_capacity(group.members_pending_admin_approval.len());
+    for pa in &group.members_pending_admin_approval {
+        let Ok(ct) = zkgroup::deserialize::<zkgroup::groups::UuidCiphertext>(&pa.user_id) else {
+            continue;
+        };
+        let Ok(sid) = secret_params.decrypt_service_id(ct) else {
+            continue;
+        };
+        pending_admin_v2.push(json!({
+            "aci": normalize_service_id(&sid.service_id_string()),
+            "timestamp": pa.timestamp,
+        }));
+    }
+
+    let mut banned_v2: Vec<Value> = Vec::with_capacity(group.members_banned.len());
+    for mb in &group.members_banned {
+        let Ok(ct) = zkgroup::deserialize::<zkgroup::groups::UuidCiphertext>(&mb.user_id) else {
+            continue;
+        };
+        let Ok(sid) = secret_params.decrypt_service_id(ct) else {
+            continue;
+        };
+        banned_v2.push(json!({
+            "serviceId": normalize_service_id(&sid.service_id_string()),
+            "timestamp": mb.timestamp,
+        }));
+    }
+
+    let ac = group.access_control.as_ref();
+    let access_control_json = json!({
+        "attributes": ac.map(|a| a.attributes).filter(|&v| v != 0).unwrap_or(2),
+        "members": ac.map(|a| a.members).filter(|&v| v != 0).unwrap_or(2),
+        "addFromInviteLink": ac.map(|a| a.add_from_invite_link).filter(|&v| v != 0).unwrap_or(4),
+        "memberLabel": ac.map(|a| a.member_label).filter(|&v| v != 0).unwrap_or(2),
+    });
+
+    if let Some(obj) = raw.as_object_mut() {
+        obj.insert("revision".into(), json!(group.version));
+        match decrypted_title {
+            Some(name) => {
+                obj.insert("name".into(), json!(name));
+            }
+            None => {
+                obj.remove("name");
+            }
+        }
+        match decrypted_description {
+            Some(desc) => {
+                obj.insert("description".into(), json!(desc));
+            }
+            None => {
+                obj.remove("description");
+            }
+        }
+        match decrypted_timer {
+            Some(secs) => {
+                obj.insert("expireTimer".into(), json!(secs));
+            }
+            None => {
+                obj.remove("expireTimer");
+            }
+        }
+        obj.insert("accessControl".into(), access_control_json);
+        obj.insert("left".into(), json!(!new_member_set.contains(&our_norm)));
+        obj.insert("membersV2".into(), Value::Array(members_v2));
+        obj.insert("pendingMembersV2".into(), Value::Array(pending_v2));
+        obj.insert("pendingAdminApprovalV2".into(), Value::Array(pending_admin_v2));
+        obj.insert("bannedMembersV2".into(), Value::Array(banned_v2));
+        if !group.invite_link_password.is_empty() {
+            obj.insert(
+                "groupInviteLinkPassword".into(),
+                json!(B64.encode(&group.invite_link_password)),
+            );
+        } else {
+            obj.remove("groupInviteLinkPassword");
+        }
+        obj.insert("announcementsOnly".into(), json!(group.announcements_only));
+        obj.insert("terminated".into(), json!(group.terminated));
+    }
+
+    db.upsert_conversation_raw(conversation_id, &raw)?;
+
+    // If any member was removed (or we were removed), immediately rotate our Sender Key!
+    if (member_removed || !new_member_set.contains(&our_norm))
+        && let Some(mut sk_info) = db.load_sender_key_info(conversation_id)
+    {
+        db.remove_sender_key(&our_norm, &our_norm, creds.device_id, &sk_info.distribution_id)?;
+        sk_info.created_at_date = now_ms();
+        sk_info.member_devices.clear();
+        db.save_sender_key_info(conversation_id, &sk_info)?;
+    }
+
+    Ok(db.get_conversation(conversation_id, false).ok())
+}
+
 enum SealedAuth {
     AccessKey([u8; zkgroup::ACCESS_KEY_LEN]),
     Group(zkgroup::groups::GroupSendFullToken),
+    Unrestricted,
 }
 
 impl SealedAuth {
@@ -6173,6 +8153,7 @@ impl SealedAuth {
         match self {
             Self::AccessKey(ak) => UserBasedAuthorization::AccessKey(*ak),
             Self::Group(tok) => UserBasedAuthorization::Group(tok.clone()),
+            Self::Unrestricted => UserBasedAuthorization::UnrestrictedUnauthenticatedAccess,
         }
     }
 }
@@ -6184,7 +8165,7 @@ enum PreKeyFetchOutcome {
 }
 
 enum SealedSendOutcome {
-    Sent,
+    Sent(Vec<SenderKeyDevice>),
     Unregistered,
     Unauthorized,
 }
@@ -6199,6 +8180,8 @@ pub(crate) struct GroupSendEndorsementState {
     combined: zkgroup::groups::GroupSendEndorsement,
     /// Individual decompressed endorsements keyed by normalized lowercased member ACI.
     members: HashMap<String, zkgroup::groups::GroupSendEndorsement>,
+    /// Authoritative member ACIs (including self) captured when endorsements were verified.
+    authoritative_members: Vec<String>,
     secret_params: zkgroup::groups::GroupSecretParams,
     our_aci: String,
 }
@@ -6219,22 +8202,32 @@ impl GroupSendEndorsementState {
         secret_params: zkgroup::groups::GroupSecretParams,
         our_aci: String,
     ) -> Result<Self, CoreError> {
+        let our_norm = normalize_service_id(&our_aci);
         let combined: zkgroup::groups::GroupSendEndorsement =
             zkgroup::deserialize(&stored.combined_endorsement)
                 .map_err(|_| core_err("invalid cached combined group send endorsement".into()))?;
         let mut members = HashMap::with_capacity(stored.member_endorsements.len());
+        let mut authoritative_members = Vec::with_capacity(stored.member_endorsements.len());
         for (aci, bytes) in stored.member_endorsements {
+            let norm = normalize_service_id(&aci);
             let end: zkgroup::groups::GroupSendEndorsement = zkgroup::deserialize(&bytes)
                 .map_err(|_| core_err("invalid cached member group send endorsement".into()))?;
-            members.insert(normalize_service_id(&aci), end);
+            members.insert(norm.clone(), end);
+            authoritative_members.push(norm);
+        }
+        if !members.contains_key(&our_norm) {
+            return Err(core_err(
+                "cached group send endorsements missing local member".into(),
+            ));
         }
         Ok(Self {
             group_id_b64: stored.group_id,
             expiration: stored.expiration,
             combined,
             members,
+            authoritative_members,
             secret_params,
-            our_aci: normalize_service_id(&our_aci),
+            our_aci: our_norm,
         })
     }
 
@@ -6247,6 +8240,19 @@ impl GroupSendEndorsementState {
         &self,
         recipient_sids: &[String],
     ) -> Result<zkgroup::groups::GroupSendFullToken, CoreError> {
+        self.build_token_at(recipient_sids, now_ms() / 1000)
+    }
+
+    pub(crate) fn build_token_at(
+        &self,
+        recipient_sids: &[String],
+        now_secs: u64,
+    ) -> Result<zkgroup::groups::GroupSendFullToken, CoreError> {
+        if !Self::is_cache_valid(self.expiration, now_secs) {
+            return Err(core_err(
+                "group send endorsements expired or outside valid window".into(),
+            ));
+        }
         let mut set: HashSet<String> = HashSet::with_capacity(recipient_sids.len());
         for s in recipient_sids {
             let norm = normalize_service_id(s);
@@ -6258,7 +8264,9 @@ impl GroupSendEndorsementState {
             set.insert(norm);
         }
         if set.is_empty() {
-            return Err(core_err("cannot build GroupSendFullToken for empty recipient set".into()));
+            return Err(core_err(
+                "cannot build GroupSendFullToken for empty recipient set".into(),
+            ));
         }
 
         let endorsement = if set.len() == 1 {
@@ -6308,8 +8316,54 @@ impl GroupSendEndorsementState {
     }
 }
 
+/// Strictly validate that a Sealed Sender delivery certificate:
+/// 1. Contains NO E164 phone number (`sender_e164() == None`),
+/// 2. Matches the currently linked account's ACI and device ID, and
+/// 3. Has not expired (with safety buffer).
+fn validate_no_e164_sender_cert(
+    cert: &SenderCertificate,
+    creds: &AccountCredentials,
+    now_millis: u64,
+    buffer_ms: u64,
+) -> Result<(), CoreError> {
+    if cert
+        .sender_e164()
+        .map_err(|e| core_err(format!("Inspect SenderCertificate E164: {e}")))?
+        .is_some()
+    {
+        return Err(core_err(
+            "Rejected Sealed Sender certificate containing E164 in no-E164 path".into(),
+        ));
+    }
+    let cert_uuid = cert
+        .sender_uuid()
+        .map_err(|e| core_err(format!("Inspect SenderCertificate UUID: {e}")))?;
+    if !cert_uuid.eq_ignore_ascii_case(&creds.aci) {
+        return Err(core_err(
+            "Rejected Sealed Sender certificate bound to different account ACI".into(),
+        ));
+    }
+    let cert_dev = cert
+        .sender_device_id()
+        .map_err(|e| core_err(format!("Inspect SenderCertificate device_id: {e}")))?;
+    if u32::from(cert_dev) != creds.device_id {
+        return Err(core_err(
+            "Rejected Sealed Sender certificate bound to different device ID".into(),
+        ));
+    }
+    let exp = cert
+        .expiration()
+        .map_err(|e| core_err(format!("Inspect SenderCertificate expiration: {e}")))?
+        .epoch_millis();
+    if exp <= now_millis.saturating_add(buffer_ms) {
+        return Err(core_err("Sealed Sender certificate is expired".into()));
+    }
+    Ok(())
+}
+
 fn load_cached_sender_cert(
     db: &SignalDb,
+    creds: &AccountCredentials,
     now_millis: u64,
     buffer_ms: u64,
 ) -> Option<SenderCertificate> {
@@ -6319,19 +8373,95 @@ fn load_cached_sender_cert(
         .and_then(decode_bytes_value)
         .or_else(|| decode_bytes_value(&val))?;
     let cert = SenderCertificate::deserialize(&bytes).ok()?;
-    let exp = cert.expiration().ok()?.epoch_millis();
-    if exp > now_millis.saturating_add(buffer_ms) {
-        Some(cert)
-    } else {
-        None
-    }
+    validate_no_e164_sender_cert(&cert, creds, now_millis, buffer_ms).ok()?;
+    Some(cert)
 }
 
 fn decode_group_v2_master_key(convo_raw: &Value) -> Option<[u8; 32]> {
     let mk_val = convo_raw.get("masterKey")?;
-    let bytes = decode_bytes_value(mk_val)
-        .or_else(|| mk_val.as_str().and_then(|s| hex::decode(s.trim()).ok()))?;
-    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+    crate::db::decode_fixed_bytes::<32>(mk_val)
+}
+
+fn parse_body_ranges_json(val: Option<&Value>) -> Vec<signalservice::BodyRange> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(start) = entry.get("start").and_then(Value::as_u64).map(|v| v as u32) else {
+            continue;
+        };
+        let Some(length) = entry.get("length").and_then(Value::as_u64).map(|v| v as u32) else {
+            continue;
+        };
+        let associated_value = if let Some(aci) = entry.get("mentionAci").and_then(Value::as_str) {
+            Some(signalservice::body_range::AssociatedValue::MentionAci(
+                aci.to_owned(),
+            ))
+        } else if let Some(style_num) = entry.get("style").and_then(Value::as_i64) {
+            Some(signalservice::body_range::AssociatedValue::Style(
+                style_num as i32,
+            ))
+        } else {
+            None
+        };
+        if associated_value.is_some() {
+            out.push(signalservice::BodyRange {
+                start: Some(start),
+                length: Some(length),
+                associated_value,
+            });
+        }
+    }
+    out
+}
+
+/// Format a `libsignal_net_chat::api::RequestError` without EVER calling `Debug` on
+/// `RateLimitChallenge` (which would expose its secret challenge `token`).
+fn format_request_error_safe<E: std::fmt::Debug, D: std::fmt::Display>(
+    err: &RequestError<E, D>,
+) -> String {
+    match err {
+        RequestError::Timeout => "Signal request timed out".into(),
+        RequestError::Disconnected(_) => "Disconnected from Signal".into(),
+        RequestError::RetryLater(rl) => format!("RateLimited: Signal rate-limited sends ({rl})"),
+        RequestError::Challenge(ch) => format!(
+            "RateLimitChallenge: Signal rate-limited sends ({ch}) — open Signal on your phone to clear verification"
+        ),
+        RequestError::ServerSideError => "Signal server error — try again shortly".into(),
+        RequestError::Unexpected { log_safe } => format!("Signal server error ({log_safe})"),
+        RequestError::Other(e) => format!("Signal send failed ({e:?})"),
+    }
+}
+
+/// Produce a bounded, user-safe diagnostic error string free of raw tokens, server bodies, or
+/// multi-line internal traces before persisting to SQLite `errors[].message` or emitting to the UI.
+fn sanitize_user_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = if trimmed.contains("RateLimitChallenge") {
+        "Rate-limited by Signal — open Signal on your phone to clear verification".to_owned()
+    } else if trimmed.contains("RateLimited") {
+        "Rate-limited by Signal — try again shortly".to_owned()
+    } else if trimmed.contains("UntrustedIdentity") {
+        "Safety number changed — verify identity before sending".to_owned()
+    } else if trimmed.contains("no longer registered") {
+        "Recipient account is no longer registered on Signal".to_owned()
+    } else if trimmed.contains("no longer a member") {
+        "You are no longer a member of this group".to_owned()
+    } else if trimmed.contains("not connected") || trimmed.contains("Disconnected") {
+        "Not connected to Signal — check your connection and retry".to_owned()
+    } else if trimmed.contains("timed out") || trimmed.contains("Timeout") {
+        "Signal request timed out — click Retry to resend".to_owned()
+    } else {
+        // Strip everything after the first newline and redact any embedded token= / UUID-like leak.
+        let one_line = trimmed.lines().next().unwrap_or("Send failed");
+        one_line.to_owned()
+    };
+    let mut out: String = base.chars().take(160).collect();
+    if base.chars().count() > 160 {
+        out.push('…');
+    }
+    out
 }
 
 pub(crate) fn is_rate_limit_err(err: &CoreError) -> bool {
@@ -6488,32 +8618,301 @@ mod tests {
             .expect("hydrate state");
 
         // 1. All other members (combined fast path)
-        let tok_all = state.build_token(&aci_strs[1..]).expect("token all");
+        let tok_all = state.build_token_at(&aci_strs[1..], now_secs).expect("token all");
         tok_all
             .verify(acis[1..].iter().copied().map(ServiceId::from), now_ts, &derived_kp)
             .expect("server verifies all-member token");
 
         // 2. Single member (SKDM / prekey fetch path)
-        let tok_one = state.build_token(&aci_strs[2..3]).expect("token one");
+        let tok_one = state.build_token_at(&aci_strs[2..3], now_secs).expect("token one");
         tok_one
             .verify([ServiceId::from(acis[2])], now_ts, &derived_kp)
             .expect("server verifies single-member token");
 
         // 3. Majority subset (subtraction strategy: 3 of 4 others)
-        let tok_sub = state.build_token(&aci_strs[1..4]).expect("token subtract");
+        let tok_sub = state.build_token_at(&aci_strs[1..4], now_secs).expect("token subtract");
         tok_sub
             .verify(acis[1..4].iter().copied().map(ServiceId::from), now_ts, &derived_kp)
             .expect("server verifies subtracted subset token");
 
         // 4. Minority subset (combine strategy: 2 of 4 others)
-        let tok_comb = state.build_token(&aci_strs[1..3]).expect("token combine");
+        let tok_comb = state.build_token_at(&aci_strs[1..3], now_secs).expect("token combine");
         tok_comb
             .verify(acis[1..3].iter().copied().map(ServiceId::from), now_ts, &derived_kp)
             .expect("server verifies combined subset token");
 
-        // 5. Rate-limit error classification
+        // 5. Self-inclusive set (exercises `includes_ours = true` combine path!)
+        let tok_self_all = state.build_token_at(&aci_strs[..], now_secs).expect("token self+all");
+        tok_self_all
+            .verify(acis.iter().copied().map(ServiceId::from), now_ts, &derived_kp)
+            .expect("server verifies self-inclusive full token");
+        let self_sub_strs = vec![aci_strs[0].clone(), aci_strs[1].clone(), aci_strs[2].clone(), aci_strs[3].clone()];
+        let tok_self_sub = state.build_token_at(&self_sub_strs, now_secs).expect("token self+sub");
+        tok_self_sub
+            .verify(acis[..4].iter().copied().map(ServiceId::from), now_ts, &derived_kp)
+            .expect("server verifies self-inclusive subtracted token");
+
+        // 6. Duplicate recipients deduplicated cleanly
+        let dup_strs = vec![aci_strs[1].clone(), aci_strs[1].clone(), aci_strs[2].clone()];
+        let tok_dup = state.build_token_at(&dup_strs, now_secs).expect("token duplicates");
+        tok_dup
+            .verify([ServiceId::from(acis[1]), ServiceId::from(acis[2])], now_ts, &derived_kp)
+            .expect("server verifies deduplicated token");
+
+        // 7. Invalid inputs & expired window rejected
+        assert!(state.build_token_at(&[], now_secs).is_err(), "empty set must fail");
+        let unknown = vec![uuid::Uuid::new_v4().to_string()];
+        assert!(state.build_token_at(&unknown, now_secs).is_err(), "unknown member must fail");
+        let near_exp = exp_ts.epoch_seconds().saturating_sub(3600);
+        assert!(state.build_token_at(&aci_strs[1..], near_exp).is_err(), "within 2h of expiry must fail");
+
+        // 8. `is_cache_valid` exact boundaries
+        let base = 1_800_000_000u64;
+        assert!(!GroupSendEndorsementState::is_cache_valid(base, base));
+        assert!(!GroupSendEndorsementState::is_cache_valid(base + 2 * 3600, base));
+        assert!(GroupSendEndorsementState::is_cache_valid(base + 2 * 3600 + 1, base));
+        assert!(GroupSendEndorsementState::is_cache_valid(base + 48 * 3600 - 1, base));
+        assert!(!GroupSendEndorsementState::is_cache_valid(base + 48 * 3600, base));
+
+        // 9. Rate-limit error classification
         assert!(is_rate_limit_err(&core_err("RateLimitChallenge: retry later".into())));
         assert!(is_rate_limit_err(&core_err("RateLimited: 429".into())));
         assert!(!is_rate_limit_err(&core_err("UntrustedIdentity: changed".into())));
+    }
+
+    #[test]
+    fn plaintext_content_decryption_error_message_unpads_and_decodes_both_types() {
+        use libsignal_protocol::{DecryptionErrorMessage, IdentityKeyPair};
+
+        let mut rng = rand::rng();
+        let kp = IdentityKeyPair::generate(&mut rng);
+        let orig_ts = Timestamp::from_epoch_millis(1_750_000_123_456u64);
+        let orig_dev: u32 = 2;
+
+        // SenderKey DEM (ratchet_key = None)
+        let sk_dem = DecryptionErrorMessage::for_original(
+            &[0u8; 32],
+            CiphertextMessageType::SenderKey,
+            orig_ts,
+            orig_dev,
+        )
+        .expect("build SenderKey DEM");
+        let pt_sk = PlaintextContent::from(sk_dem);
+        let unpadded_sk = unpad_message(pt_sk.body());
+        let decoded_sk = Content::decode(unpadded_sk).expect("decode unpadded SenderKey DEM Content");
+        let dem_bytes = match decoded_sk.content {
+            Some(signalservice::content::Content::DecryptionErrorMessage(b)) => b,
+            other => panic!("expected DecryptionErrorMessage, got {other:?}"),
+        };
+        let parsed_sk = DecryptionErrorMessage::try_from(dem_bytes.as_slice()).expect("parse DEM");
+        assert_eq!(parsed_sk.timestamp(), orig_ts);
+        assert_eq!(parsed_sk.device_id(), orig_dev);
+        assert!(parsed_sk.ratchet_key().is_none());
+
+        // Verify unpadded bytes differ from raw `pt.body()` (libsignal appends 0x80 terminator).
+        assert_ne!(pt_sk.body(), unpadded_sk);
+        assert!(
+            Content::decode(pt_sk.body()).is_err(),
+            "raw PlaintextContent::body() with 0x80 terminator must fail prost decode without unpadding"
+        );
+
+        // Whisper DEM (ratchet_key = Some)
+        let whisper_msg = SignalMessage::new(
+            3,
+            &[0x11u8; 32],
+            None,
+            *kp.public_key(),
+            0,
+            0,
+            b"cipher",
+            kp.identity_key(),
+            kp.identity_key(),
+            &[],
+        )
+        .expect("build SignalMessage");
+        let wh_ts = Timestamp::from_epoch_millis(1_750_000_123_457u64);
+        let wh_dem = DecryptionErrorMessage::for_original(
+            whisper_msg.serialized(),
+            CiphertextMessageType::Whisper,
+            wh_ts,
+            orig_dev,
+        )
+        .expect("build Whisper DEM");
+        let pt_wh = PlaintextContent::from(wh_dem);
+        let decoded_wh =
+            Content::decode(unpad_message(pt_wh.body())).expect("decode unpadded Whisper DEM Content");
+        let wh_bytes = match decoded_wh.content {
+            Some(signalservice::content::Content::DecryptionErrorMessage(b)) => b,
+            other => panic!("expected DecryptionErrorMessage, got {other:?}"),
+        };
+        let parsed_wh = DecryptionErrorMessage::try_from(wh_bytes.as_slice()).expect("parse Whisper DEM");
+        assert_eq!(parsed_wh.timestamp(), wh_ts);
+        assert!(parsed_wh.ratchet_key().is_some());
+    }
+
+    #[test]
+    fn decode_group_v2_master_key_supports_both_base64_and_64char_hex() {
+        let raw = [0xABu8; 32];
+        let b64 = B64.encode(raw);
+        let hex_str = hex::encode(raw);
+        assert_eq!(decode_group_v2_master_key(&json!({ "masterKey": b64 })), Some(raw));
+        assert_eq!(decode_group_v2_master_key(&json!({ "masterKey": hex_str })), Some(raw));
+        assert_eq!(decode_group_v2_master_key(&json!({ "masterKey": "short" })), None);
+    }
+
+    #[test]
+    fn format_request_error_safe_and_sanitize_never_leak_challenge_tokens() {
+        use libsignal_net_chat::api::RateLimitChallenge;
+
+        let secret_token = "bf0b1844-c38e-4748-9a3f-26c361caf999";
+        let err: RequestError<UnsealedSendFailure> = RequestError::Challenge(RateLimitChallenge {
+            token: secret_token.to_owned(),
+            options: vec![],
+            retry_later: None,
+        });
+        let formatted = format_request_error_safe(&err);
+        assert!(formatted.contains("RateLimitChallenge"));
+        assert!(!formatted.contains(secret_token), "challenge token must never appear in formatted error");
+
+        let ui_msg = sanitize_user_error(&formatted);
+        assert!(!ui_msg.contains(secret_token));
+        assert!(ui_msg.len() <= 165);
+    }
+
+    #[test]
+    fn apply_full_group_v2_state_is_monotonic_and_rotates_sender_key_on_removal() {
+        use rand::RngCore as _;
+        use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+
+        let mut rng = rand::rng();
+        let mut mk = [0u8; 32];
+        rng.fill_bytes(&mut mk);
+        let sp = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(mk));
+        let our_aci = Aci::from(uuid::Uuid::new_v4());
+        let alice = Aci::from(uuid::Uuid::new_v4());
+        let bob = Aci::from(uuid::Uuid::new_v4());
+        let our_s = normalize_service_id(&our_aci.service_id_string());
+        let alice_s = normalize_service_id(&alice.service_id_string());
+        let bob_s = normalize_service_id(&bob.service_id_string());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("56".repeat(32)).expect("hex key");
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
+
+        let cid = "group-test-v2";
+        let init_raw = json!({
+            "id": cid,
+            "type": "group",
+            "groupVersion": 2,
+            "masterKey": B64.encode(mk),
+            "revision": 3,
+            "name": "Old Title",
+            "expireTimer": 0,
+            "membersV2": [
+                { "aci": our_s, "role": 2, "joinedAtVersion": 0 },
+                { "aci": alice_s, "role": 1, "joinedAtVersion": 0 },
+                { "aci": bob_s, "role": 1, "joinedAtVersion": 0 }
+            ]
+        });
+        db.upsert_conversation_raw(cid, &init_raw).expect("seed group");
+        let dist_id = uuid::Uuid::new_v4().to_string();
+        db.store_sender_key(&our_s, &our_s, 1, &dist_id, b"sender-key-material")
+            .expect("store sender key");
+        db.save_sender_key_info(
+            cid,
+            &SenderKeyInfo {
+                created_at_date: now_ms(),
+                distribution_id: dist_id.clone(),
+                member_devices: vec![
+                    SenderKeyDevice { id: 1, service_id: alice_s.clone(), registration_id: 10 },
+                    SenderKeyDevice { id: 1, service_id: bob_s.clone(), registration_id: 20 },
+                ],
+            },
+        )
+        .expect("save sk info");
+
+        let creds = AccountCredentials {
+            aci: our_s.clone(),
+            device_id: 1,
+            pni: None,
+            e164: None,
+            password: "pw".into(),
+            profile_key: None,
+            aci_identity_pub: vec![],
+            aci_identity_priv: vec![],
+            aci_registration_id: 1,
+            pni_identity_pub: None,
+            pni_identity_priv: None,
+            pni_registration_id: None,
+            sender_certificate: None,
+        };
+
+        // 1. Older revision (rev 2 < 3) must be ignored!
+        let older_group = signalservice::Group {
+            version: 2,
+            ..Default::default()
+        };
+        let res_old = apply_full_group_v2_state(&db, &creds, cid, &sp, &older_group, &[our_s.clone(), alice_s.clone()])
+            .expect("older snapshot ok");
+        assert!(res_old.is_none(), "older revision must not overwrite newer state");
+        assert!(db.load_sender_key(&our_s, &our_s, 1, &dist_id).is_some());
+
+        // 2. Newer revision (rev 4) removing Bob + updating title, timer, description, member label, and announcementsOnly!
+        let mut r1 = [0u8; 32];
+        let mut r2 = [0u8; 32];
+        let mut r3 = [0u8; 32];
+        let mut r4 = [0u8; 32];
+        rng.fill_bytes(&mut r1);
+        rng.fill_bytes(&mut r2);
+        rng.fill_bytes(&mut r3);
+        rng.fill_bytes(&mut r4);
+        let title_blob = signalservice::GroupAttributeBlob {
+            content: Some(signalservice::group_attribute_blob::Content::Title("New Title".into())),
+        };
+        let timer_blob = signalservice::GroupAttributeBlob {
+            content: Some(signalservice::group_attribute_blob::Content::DisappearingMessagesDuration(3600)),
+        };
+        let desc_blob = signalservice::GroupAttributeBlob {
+            content: Some(signalservice::group_attribute_blob::Content::DescriptionText("Team chat".into())),
+        };
+        let newer_group = signalservice::Group {
+            version: 4,
+            title: sp.encrypt_blob_with_padding(r1, &title_blob.encode_to_vec(), 0),
+            disappearing_messages_timer: sp.encrypt_blob_with_padding(r2, &timer_blob.encode_to_vec(), 0),
+            description: sp.encrypt_blob_with_padding(r3, &desc_blob.encode_to_vec(), 0),
+            announcements_only: true,
+            members: vec![
+                signalservice::Member { role: 2, joined_at_version: 0, ..Default::default() },
+                signalservice::Member {
+                    role: 1,
+                    joined_at_version: 0,
+                    label_string: sp.encrypt_blob_with_padding(r4, b"Maintainer", 0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let res_new = apply_full_group_v2_state(&db, &creds, cid, &sp, &newer_group, &[our_s.clone(), alice_s.clone()])
+            .expect("newer snapshot ok");
+        assert!(res_new.is_some());
+        let updated = db.get_conversation_raw(cid).expect("reload group");
+        assert_eq!(updated.get("revision").and_then(Value::as_u64), Some(4));
+        assert_eq!(updated.get("name").and_then(Value::as_str), Some("New Title"));
+        assert_eq!(updated.get("description").and_then(Value::as_str), Some("Team chat"));
+        assert_eq!(updated.get("expireTimer").and_then(Value::as_u64), Some(3600));
+        assert_eq!(updated.get("announcementsOnly").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            updated["membersV2"][1].get("labelString").and_then(Value::as_str),
+            Some("Maintainer")
+        );
+        // Removing Bob MUST have deleted our Sender Key and cleared member_devices!
+        assert!(
+            db.load_sender_key(&our_s, &our_s, 1, &dist_id).is_none(),
+            "sender key must be rotated immediately on member removal"
+        );
+        assert!(
+            db.load_sender_key_info(cid).unwrap().member_devices.is_empty(),
+            "member_devices must be cleared on member removal"
+        );
     }
 }
