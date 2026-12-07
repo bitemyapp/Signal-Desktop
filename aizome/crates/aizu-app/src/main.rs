@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use aizu_app::instance::try_handoff_existing;
 use aizu_app::{AizuApp, LaunchOptions};
 use aizu_core::NativeCore;
-use aizu_keyring::backup::ensure_safety_backup;
 use aizu_keyring::{CandidateStatus, discover_all};
 
 enum Command {
@@ -116,25 +115,11 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         eprintln!("verify-core: verified candidate missing key");
         return 2;
     };
-    if profile.has_db {
-        let state_dir = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")).join(".local/state")
-            })
-            .join("aizome/aizu");
-        match ensure_safety_backup(&profile.path, &state_dir) {
-            Ok(Some(b)) => println!("Safety backup created: {}", b.backup_dir.display()),
-            Ok(None) => println!("Safety backup: already exists"),
-            Err(e) => {
-                eprintln!("verify-core: backup failed: {e}");
-                return 4;
-            }
-        }
-    }
+    let live_client_active = aizu_core::db::is_profile_locked_by_another_process(&profile.path);
     println!(
-        "Starting native Rust Signal core (offline={}) using {} ({})…",
+        "Starting native Rust Signal core (read-only, offline={}, live_client={}) using {} ({})…",
         opts.offline_only,
+        live_client_active,
         profile.path.display(),
         cand.label
     );
@@ -184,12 +169,18 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
     };
     let mut socket_label = init.socket_status.display_label();
     if !opts.offline_only && init.status == "linked" {
-        match core.connect_read_only_for_verify() {
-            Ok(()) => socket_label = "Connected",
-            Err(e) => {
-                eprintln!("verify-core: read-only socket connect failed: {e}");
-                core.shutdown();
-                return 10;
+        if live_client_active {
+            // Never open a duplicate authenticated linked-device WebSocket while Desktop or
+            // another Aizu process is live (Signal closes the live client with HTTP 4409!).
+            socket_label = "Passive(live-client)";
+        } else {
+            match core.connect_read_only_for_verify() {
+                Ok(()) => socket_label = "Connected",
+                Err(e) => {
+                    eprintln!("verify-core: read-only socket connect failed: {e}");
+                    core.shutdown();
+                    return 10;
+                }
             }
         }
     }
@@ -219,7 +210,11 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         }
     }
     let calling_probe = if !opts.offline_only && init.status == "linked" {
-        core.probe_calling_relays().unwrap_or_else(|e| format!("err({e})"))
+        if live_client_active {
+            "skipped(live-client)".to_owned()
+        } else {
+            core.probe_calling_relays().unwrap_or_else(|e| format!("err({e})"))
+        }
     } else {
         "offline".to_owned()
     };

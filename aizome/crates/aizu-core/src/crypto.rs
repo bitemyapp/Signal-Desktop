@@ -190,19 +190,48 @@ pub fn read_local_attachment(
 
 /// Write plaintext bytes as a Signal-Desktop `version: 2` encrypted local attachment
 /// under `<attachments_root>/<xx>/<hexname>` and return `(relative_path, local_key_b64, plaintext_hash_b64)`.
+/// Rejects symlinked shard directories or destinations that escape `attachments_root`.
 pub fn write_local_attachment(
     attachments_root: &Path,
     plaintext: &[u8],
 ) -> Result<(String, String, String), CryptoError> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    fs::create_dir_all(attachments_root)?;
+    let canon_root = fs::canonicalize(attachments_root)?;
+
     let enc = encrypt_attachment_v2(plaintext);
     let mut name_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut name_bytes);
     let name_hex = hex::encode(name_bytes);
     let prefix = &name_hex[..2];
-    let dir = attachments_root.join(prefix);
+    let dir = canon_root.join(prefix);
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CryptoError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to write attachment through symlinked shard directory",
+        )));
+    }
     fs::create_dir_all(&dir)?;
-    let abs = dir.join(&name_hex);
-    fs::write(&abs, &enc.ciphertext)?;
+    let canon_dir = fs::canonicalize(&dir)?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(CryptoError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "attachment shard directory escaped attachments root",
+        )));
+    }
+    let abs = canon_dir.join(&name_hex);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(&abs)?;
+    f.write_all(&enc.ciphertext)?;
+    f.flush()?;
     let rel = format!("{prefix}/{name_hex}");
     Ok((rel, B64.encode(enc.keys), enc.plaintext_hash_b64))
 }

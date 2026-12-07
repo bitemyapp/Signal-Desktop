@@ -283,6 +283,108 @@ impl ConvoIndex {
     }
 }
 
+/// Exclusive profile writer lock coordinating BOTH Aizu instances (via `.aizu-writer.lock`
+/// advisory `flock`) AND Signal-Desktop / Electron (via bidirectional `SingletonLock` symlink
+/// `<hostname>-<pid>`). On `Drop`, removes `SingletonLock` only if it still points to our own PID.
+struct ProfileWriterLock {
+    _flock_file: fs::File,
+    #[cfg(unix)]
+    singleton_path: PathBuf,
+    #[cfg(unix)]
+    singleton_target: String,
+}
+
+impl Drop for ProfileWriterLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Ok(cur) = fs::read_link(&self.singleton_path)
+                && cur.to_str() == Some(self.singleton_target.as_str())
+            {
+                let _ = fs::remove_file(&self.singleton_path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn local_hostname() -> String {
+    let mut host_buf = [0u8; 256];
+    unsafe {
+        if libc::gethostname(host_buf.as_mut_ptr().cast(), host_buf.len()) == 0 {
+            std::ffi::CStr::from_ptr(host_buf.as_ptr().cast())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM means the process exists (owned by another UID); only ESRCH confirms it is dead!
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn check_singleton_lock_conflict(profile_dir: &Path) -> Result<(), CoreError> {
+    let singleton = profile_dir.join("SingletonLock");
+    let Ok(target) = fs::read_link(&singleton) else {
+        return Ok(());
+    };
+    let Some(target_str) = target.to_str() else {
+        return Err(core_err(format!(
+            "Signal profile {} has an unreadable SingletonLock; close any running Signal client first.",
+            profile_dir.display()
+        )));
+    };
+    let Some((lock_host, pid_str)) = target_str.rsplit_once('-') else {
+        return Ok(());
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return Ok(());
+    };
+    if pid == std::process::id() {
+        return Ok(());
+    }
+    let our_host = local_hostname();
+    if our_host.is_empty() || our_host != lock_host {
+        // Lock belongs to another host on a shared filesystem — fail closed!
+        return Err(core_err(format!(
+            "Signal profile {} is locked by another host ({lock_host}, PID {pid}). Close the other Signal client first to prevent E2EE ratchet/sender-key corruption.",
+            profile_dir.display()
+        )));
+    }
+    if is_pid_alive(pid) {
+        // Fail closed whenever the PID is alive — never bypass on empty/unreadable `/proc/<pid>/cmdline`!
+        let proc_name = fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).replace('\0', " ").trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let client = if proc_name
+            .as_deref()
+            .is_some_and(|s| s.contains("aizome-aizu"))
+        {
+            "another Aizu instance"
+        } else {
+            "Signal-Desktop or another process"
+        };
+        return Err(core_err(format!(
+            "Signal profile {} is currently open in {client} (PID {pid}). Close it before opening this profile in Aizu to prevent E2EE session/sender-key corruption.",
+            profile_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 pub struct SignalDb {
     conn: Connection,
     profile_dir: PathBuf,
@@ -290,52 +392,23 @@ pub struct SignalDb {
     has_messages_fts: bool,
     message_cols: HashSet<String>,
     convo_cols: HashSet<String>,
+    attachment_cols: HashSet<String>,
     read_only: bool,
-    /// Exclusive advisory file lock held while this writable `SignalDb` is open, preventing
-    /// concurrent Aizu processes (including `--isolated`) from racing on sender keys / ratchets.
-    _writer_lock: Option<fs::File>,
+    /// Exclusive bidirectional writer lock held while this writable `SignalDb` is open, preventing
+    /// Signal-Desktop or another Aizu instance from concurrently writing sessions / sender keys.
+    _writer_lock: Option<ProfileWriterLock>,
 }
 
 /// Refuse concurrent writable access when Signal-Desktop or another writable Aizu process
-/// holds the same Signal profile directory (preventing sender-key IV/message-key reuse).
-fn acquire_profile_writer_lock(profile_dir: &Path) -> Result<fs::File, CoreError> {
+/// holds the same Signal profile directory, and claim Electron's `SingletonLock` symlink so
+/// launching Signal-Desktop afterward sees our live PID and refuses concurrent access too.
+fn acquire_profile_writer_lock(profile_dir: &Path) -> Result<ProfileWriterLock, CoreError> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
 
-        // 1. Check Electron/Signal-Desktop `SingletonLock` symlink (`<hostname>-<pid>`).
-        let singleton = profile_dir.join("SingletonLock");
-        if let Ok(target) = fs::read_link(&singleton)
-            && let Some(target_str) = target.to_str()
-            && let Some((lock_host, pid_str)) = target_str.rsplit_once('-')
-            && let Ok(pid) = pid_str.parse::<u32>()
-            && pid != std::process::id()
-        {
-            let mut host_buf = [0u8; 256];
-            let our_host = unsafe {
-                if libc::gethostname(host_buf.as_mut_ptr().cast(), host_buf.len()) == 0 {
-                    std::ffi::CStr::from_ptr(host_buf.as_ptr().cast())
-                        .to_string_lossy()
-                        .into_owned()
-                } else {
-                    String::new()
-                }
-            };
-            if !our_host.is_empty() && our_host == lock_host {
-                let proc_cmd = fs::read(format!("/proc/{pid}/cmdline")).ok();
-                if let Some(cmd_bytes) = proc_cmd {
-                    let cmd = String::from_utf8_lossy(&cmd_bytes);
-                    if !cmd.is_empty() && !cmd.contains("aizome-aizu") {
-                        return Err(core_err(format!(
-                            "Signal profile {} is currently open in Signal-Desktop (PID {pid}). Close Signal-Desktop before opening this profile in Aizu to prevent E2EE session/sender-key corruption.",
-                            profile_dir.display()
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 2. Acquire non-blocking exclusive advisory flock on `<profile_dir>/.aizu-writer.lock`.
+        // 1. Acquire non-blocking exclusive advisory flock on `<profile_dir>/.aizu-writer.lock`.
         let lock_path = profile_dir.join(".aizu-writer.lock");
         let file = fs::OpenOptions::new()
             .create(true)
@@ -351,18 +424,85 @@ fn acquire_profile_writer_lock(profile_dir: &Path) -> Result<fs::File, CoreError
                 profile_dir.display()
             )));
         }
-        return Ok(file);
+
+        // 2. Check existing Electron/Chromium `SingletonLock` symlink (`<hostname>-<pid>`).
+        check_singleton_lock_conflict(profile_dir)?;
+
+        // 3. Publish our own `<hostname>-<our_pid>` `SingletonLock` symlink so Signal-Desktop's
+        //    Electron `requestSingleInstanceLock()` sees Aizu is alive and won't open the shared DB!
+        let singleton_path = profile_dir.join("SingletonLock");
+        let our_host = local_hostname();
+        let singleton_target = if our_host.is_empty() {
+            format!("localhost-{}", std::process::id())
+        } else {
+            format!("{our_host}-{}", std::process::id())
+        };
+        if singleton_path.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&singleton_path);
+        }
+        if let Err(e) = symlink(&singleton_target, &singleton_path) {
+            // Race: Desktop may have just created `SingletonLock` between check and symlink!
+            check_singleton_lock_conflict(profile_dir)?;
+            return Err(core_err(format!(
+                "create profile SingletonLock {}: {e}",
+                singleton_path.display()
+            )));
+        }
+        // Re-verify ownership after publishing so a concurrent Electron symlink race fails closed.
+        let verified = fs::read_link(&singleton_path)
+            .ok()
+            .and_then(|p| p.to_str().map(ToOwned::to_owned));
+        if verified.as_deref() != Some(singleton_target.as_str()) {
+            return Err(core_err(format!(
+                "Signal profile {} was claimed concurrently by another Signal client.",
+                profile_dir.display()
+            )));
+        }
+
+        Ok(ProfileWriterLock {
+            _flock_file: file,
+            singleton_path,
+            singleton_target,
+        })
     }
     #[cfg(not(unix))]
     {
         let lock_path = profile_dir.join(".aizu-writer.lock");
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|e| core_err(format!("open profile lock {}: {e}", lock_path.display())))
+            .map_err(|e| core_err(format!("open profile lock {}: {e}", lock_path.display())))?;
+        Ok(ProfileWriterLock { _flock_file: file })
+    }
+}
+
+/// Non-mutating probe used by `--verify-core` to detect whether Signal-Desktop or a live Aizu
+/// process already holds this profile (so `--verify-core` won't displace its authenticated socket!).
+pub fn is_profile_locked_by_another_process(profile_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        if check_singleton_lock_conflict(profile_dir).is_err() {
+            return true;
+        }
+        let lock_path = profile_dir.join(".aizu-writer.lock");
+        if let Ok(file) = fs::OpenOptions::new().read(true).open(&lock_path) {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                return true;
+            }
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = profile_dir;
+        false
     }
 }
 
@@ -426,6 +566,11 @@ impl SignalDb {
         let has_messages_fts = table_exists(&conn, "messages_fts");
         let message_cols = table_columns(&conn, "messages");
         let convo_cols = table_columns(&conn, "conversations");
+        let attachment_cols = if has_message_attachments {
+            table_columns(&conn, "message_attachments")
+        } else {
+            HashSet::new()
+        };
 
         Ok(Self {
             conn,
@@ -434,6 +579,7 @@ impl SignalDb {
             has_messages_fts,
             message_cols,
             convo_cols,
+            attachment_cols,
             read_only: false,
             _writer_lock: Some(writer_lock),
         })
@@ -474,6 +620,11 @@ impl SignalDb {
         let has_messages_fts = table_exists(&conn, "messages_fts");
         let message_cols = table_columns(&conn, "messages");
         let convo_cols = table_columns(&conn, "conversations");
+        let attachment_cols = if has_message_attachments {
+            table_columns(&conn, "message_attachments")
+        } else {
+            HashSet::new()
+        };
 
         Ok(Self {
             conn,
@@ -482,6 +633,7 @@ impl SignalDb {
             has_messages_fts,
             message_cols,
             convo_cols,
+            attachment_cols,
             read_only: true,
             _writer_lock: None,
         })
@@ -702,12 +854,67 @@ impl SignalDb {
     }
 
     pub fn find_conversation_id_by_service_id(&self, service_id: &str) -> Option<String> {
+        let norm = normalize_service_id(service_id);
+        let bare = norm.strip_prefix("PNI:").unwrap_or(&norm);
+        // Fast SQL column lookup first (avoids full-table JSON reparse under the DB mutex!).
+        if self.convo_cols.contains("serviceId") {
+            let sql = if self.convo_cols.contains("uuid") {
+                "SELECT id FROM conversations WHERE lower(serviceId) = lower(?1) OR lower(uuid) = lower(?2) LIMIT 1"
+            } else {
+                "SELECT id FROM conversations WHERE lower(serviceId) = lower(?1) OR lower(serviceId) = lower(?2) LIMIT 1"
+            };
+            if let Ok(Some(id)) = self
+                .conn
+                .query_row(sql, params![&norm, bare], |r| r.get::<_, String>(0))
+                .optional()
+            {
+                return Some(id);
+            }
+        }
         let our_aci = self.our_aci();
         let idx = ConvoIndex::load(&self.conn, our_aci.as_deref()).ok()?;
         idx.lookup(service_id)
             .and_then(|v| v.get("id"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
+    }
+
+    pub fn set_conversation_profile_sharing(&self, conversation_id: &str, enabled: bool) {
+        if self.read_only {
+            return;
+        }
+        if let Some(mut raw) = self.get_conversation_raw(conversation_id)
+            && raw.get("profileSharing").and_then(Value::as_bool) != Some(enabled)
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.insert("profileSharing".into(), json!(enabled));
+            let _ = self.upsert_conversation_raw(conversation_id, &raw);
+        }
+    }
+
+    /// Clear stale protocol state (sessions, sender keys, prekeys, endorsements) before saving a
+    /// freshly linked/re-linked device identity.
+    pub fn clear_protocol_state_for_relink(&self) -> Result<(), CoreError> {
+        if self.read_only {
+            return Err(core_err("Cannot clear protocol state on read-only DB".into()));
+        }
+        for table in [
+            "sessions",
+            "senderKeys",
+            "preKeys",
+            "signedPreKeys",
+            "kyberPreKeys",
+            "groupSendCombinedEndorsement",
+            "groupSendMemberEndorsement",
+        ] {
+            if table_exists(&self.conn, table) {
+                let sql = format!("DELETE FROM {table}");
+                self.conn
+                    .execute(&sql, [])
+                    .map_err(|e| core_err(format!("clear {table} on relink: {e}")))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn find_conversation_id_by_group_id(&self, group_id_b64: &str) -> Option<String> {
@@ -951,12 +1158,14 @@ impl SignalDb {
             .iter()
             .map(|aci| {
                 json!({
-                    "aci": aci.to_lowercase(),
+                    "serviceId": aci.to_lowercase(),
                     "role": 1,
                 })
             })
             .collect();
-        let obj = json!({
+        let (secret_params_b64, public_params_b64) =
+            derive_group_v2_params_b64(&json!(master_key_b64));
+        let mut obj = json!({
             "id": cid,
             "type": "group",
             "groupId": group_id_b64,
@@ -966,11 +1175,18 @@ impl SignalDb {
             "name": title,
             "membersV2": members_v2,
             "pendingMembersV2": pending_members_v2,
+            "profileSharing": true,
             "active_at": now,
             "timestamp": now,
             "color": "ultramarine",
             "unreadCount": 0,
         });
+        if let (Some(sp), Some(pp)) = (secret_params_b64, public_params_b64)
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("secretParams".into(), json!(sp));
+            m.insert("publicParams".into(), json!(pp));
+        }
         self.upsert_conversation_raw(&cid, &obj)?;
         Ok(cid)
     }
@@ -1034,35 +1250,82 @@ impl SignalDb {
             .ok()?
     }
 
-    /// Securely delete local encrypted attachment blobs referenced by `msg` from `attachments.noindex`.
+    /// Securely delete local encrypted attachment blobs referenced by `msg` from `attachments.noindex`,
+    /// ONLY unlinking paths with ZERO surviving references in other `message_attachments` or `messages`
+    /// rows (matching Signal-Desktop `isAttachmentSafeToDelete` so deduplicated attachments stay intact!).
     pub fn delete_message_attachment_files(&self, msg: &Value) {
         let att_root = self.profile_dir().join("attachments.noindex");
+        let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
         let mut att_vals: Vec<Value> = msg
             .get("attachments")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if let Some(mid) = msg.get("id").and_then(Value::as_str) {
-            let norm = self.load_attachments_for_messages(&[mid.to_owned()]);
-            if let Some(list) = norm.get(mid) {
+        if !msg_id.is_empty() {
+            let norm = self.load_attachments_for_messages(&[msg_id.to_owned()]);
+            if let Some(list) = norm.get(msg_id) {
                 att_vals.extend(list.iter().cloned());
             }
         }
+        let mut candidate_paths: HashSet<String> = HashSet::new();
         for att in &att_vals {
             if let Some(rel) = att.get("path").and_then(Value::as_str)
-                && let Some(full) = crate::crypto::safe_join_inside(&att_root, rel)
+                && !rel.is_empty()
             {
-                let _ = fs::remove_file(full);
+                candidate_paths.insert(rel.to_owned());
             }
             if let Some(trel) = att
                 .get("thumbnail")
                 .and_then(|t| t.get("path"))
                 .and_then(Value::as_str)
-                && let Some(full) = crate::crypto::safe_join_inside(&att_root, trel)
+                && !trel.is_empty()
             {
+                candidate_paths.insert(trel.to_owned());
+            }
+        }
+        for rel in candidate_paths {
+            if !self.is_attachment_path_safe_to_delete(msg_id, &rel) {
+                continue;
+            }
+            if let Some(full) = crate::crypto::safe_join_inside(&att_root, &rel) {
                 let _ = fs::remove_file(full);
             }
         }
+    }
+
+    /// Returns `true` iff no OTHER message (in `message_attachments` or `messages.json`) references `rel_path`.
+    fn is_attachment_path_safe_to_delete(&self, excluding_msg_id: &str, rel_path: &str) -> bool {
+        if self.has_message_attachments {
+            let has_thumb_col = self.attachment_cols.contains("thumbnailPath");
+            let sql = if has_thumb_col {
+                "SELECT 1 FROM message_attachments WHERE messageId != ?1 AND (path = ?2 OR thumbnailPath = ?2) LIMIT 1"
+            } else {
+                "SELECT 1 FROM message_attachments WHERE messageId != ?1 AND path = ?2 LIMIT 1"
+            };
+            let referenced: bool = self
+                .conn
+                .query_row(sql, params![excluding_msg_id, rel_path], |_| Ok(true))
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if referenced {
+                return false;
+            }
+        }
+        // Also check `messages.json` for legacy / un-normalized messages sharing the same relative path.
+        let json_referenced: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE id != ?1 AND instr(json, ?2) > 0 LIMIT 1",
+                params![excluding_msg_id, rel_path],
+                |_| Ok(true),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        !json_referenced
     }
 
     pub fn is_service_id_blocked(&self, service_id: &str) -> bool {
@@ -1075,6 +1338,7 @@ impl SignalDb {
 
     /// Record Signal-Desktop's `unregisteredTimestamp` on a contact conversation when the Signal
     /// server confirms HTTP 404 (`ServiceIdNotFound` / `unregistered_ids`).
+    /// Expires automatically after 6 hours (matching Desktop `isConversationUnregistered.dom.ts`).
     pub fn mark_service_id_unregistered(&self, service_id: &str) {
         if self.read_only {
             return;
@@ -1089,13 +1353,31 @@ impl SignalDb {
         }
     }
 
-    /// Check whether a contact conversation has been marked unregistered (`unregisteredTimestamp`).
+    /// Clear any cached `unregisteredTimestamp` when we receive traffic from or deliver to `service_id`.
+    pub fn clear_service_id_unregistered(&self, service_id: &str) {
+        if self.read_only {
+            return;
+        }
+        let norm = normalize_service_id(service_id);
+        if let Some(cid) = self.find_conversation_id_by_service_id(&norm)
+            && let Some(mut raw) = self.get_conversation_raw(&cid)
+            && raw.get("unregisteredTimestamp").is_some()
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.remove("unregisteredTimestamp");
+            let _ = self.upsert_conversation_raw(&cid, &raw);
+        }
+    }
+
+    /// Check whether a contact conversation was marked unregistered within the last 6 hours
+    /// (matching Signal-Desktop `ts/util/isConversationUnregistered.dom.ts:9-25`).
     pub fn is_service_id_unregistered(&self, service_id: &str) -> bool {
+        const UNREGISTERED_TTL_MS: u64 = 6 * 3600 * 1000;
         let norm = normalize_service_id(service_id);
         self.find_conversation_id_by_service_id(&norm)
             .and_then(|cid| self.get_conversation_raw(&cid))
             .and_then(|c| c.get("unregisteredTimestamp").and_then(Value::as_u64))
-            .is_some_and(|ts| ts > 0)
+            .is_some_and(|ts| ts > 0 && now_ms().saturating_sub(ts) < UNREGISTERED_TTL_MS)
     }
 
     /// Check whether `source_sid` (and optional conversation row) is blocked under either
@@ -1252,7 +1534,7 @@ impl SignalDb {
         }
         let cid = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
-        let obj = json!({
+        let mut obj = json!({
             "id": cid,
             "type": "group",
             "groupId": group_id_b64,
@@ -1264,6 +1546,15 @@ impl SignalDb {
             "color": "ultramarine",
             "unreadCount": 0,
         });
+        if let Some(mk_str) = master_key_b64 {
+            let (sp, pp) = derive_group_v2_params_b64(&json!(mk_str));
+            if let (Some(sp), Some(pp)) = (sp, pp)
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert("secretParams".into(), json!(sp));
+                m.insert("publicParams".into(), json!(pp));
+            }
+        }
         self.upsert_conversation_raw(&cid, &obj)?;
         Ok(cid)
     }
@@ -1450,8 +1741,9 @@ impl SignalDb {
         Ok(newly_read)
     }
 
-    /// Sets `expirationStartTimestamp = now` for any message in `conversation_id` that has
-    /// `expireTimer > 0` and hasn't started its countdown yet.
+    /// Sets `expirationStartTimestamp = now` for any INCOMING message in `conversation_id` that has
+    /// `expireTimer > 0` and hasn't started its countdown yet. Explicitly excludes outgoing messages
+    /// so opening a conversation never expires staged or failed outgoing drafts before delivery!
     pub fn start_expiring_in_conversation(&self, conversation_id: &str, now: u64) {
         if !self.message_cols.contains("expireTimer")
             || !self.message_cols.contains("expirationStartTimestamp")
@@ -1461,7 +1753,9 @@ impl SignalDb {
         let mut ids = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
             "SELECT id FROM messages
-             WHERE conversationId = ?1 AND expireTimer > 0
+             WHERE conversationId = ?1
+               AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
+               AND expireTimer > 0
                AND (expirationStartTimestamp IS NULL OR expirationStartTimestamp = 0)",
         ) && let Ok(rows) = stmt.query_map([conversation_id], |r| r.get::<_, String>(0))
         {
@@ -1477,6 +1771,101 @@ impl SignalDb {
                 let _ = self.update_message_json(&id, &raw, false);
             }
         }
+    }
+
+    /// Apply a linked-device `SyncMessage::Read` entry strictly to the exact target message
+    /// identified by `(sender_sid, sent_at)` across ALL conversations (groups AND 1:1 DMs!),
+    /// marking ONLY that message (and unread incoming messages in that same conversation at or
+    /// before `sent_at`) read and starting only their disappearing timers. Returns the affected
+    /// `conversationId` if a matching message was found.
+    pub fn mark_read_by_sync_entry(
+        &self,
+        sender_sid: &str,
+        sent_at: u64,
+        read_at: u64,
+    ) -> Option<String> {
+        if self.read_only || sent_at == 0 {
+            return None;
+        }
+        let norm_sender = normalize_service_id(sender_sid);
+        let (target_id, cid) = self.find_message_by_sender_and_sent_at(&norm_sender, sent_at)?;
+        let has_read_status = self.message_cols.contains("readStatus");
+        let has_unread = self.message_cols.contains("unread");
+        let has_exp = self.message_cols.contains("expireTimer")
+            && self.message_cols.contains("expirationStartTimestamp");
+
+        // Mark this specific incoming message (and earlier unread incoming messages in the SAME conversation) read.
+        let mut target_ids: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id FROM messages
+             WHERE conversationId = ?1
+               AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
+               AND (id = ?2 OR (sent_at <= ?3 AND (unread = 1 OR readStatus = 1)))",
+        ) && let Ok(rows) = stmt.query_map(params![&cid, &target_id, sent_at as i64], |r| {
+            r.get::<_, String>(0)
+        }) {
+            for id in rows.flatten() {
+                target_ids.push(id);
+            }
+        }
+        if target_ids.is_empty() {
+            target_ids.push(target_id);
+        }
+
+        for id in &target_ids {
+            if has_read_status {
+                let _ = self
+                    .conn
+                    .execute("UPDATE messages SET readStatus = 0 WHERE id = ?1", [id]);
+            }
+            if has_unread {
+                let _ = self
+                    .conn
+                    .execute("UPDATE messages SET unread = NULL WHERE id = ?1", [id]);
+            }
+            if has_exp
+                && let Some(mut raw) = self.get_message_raw(id)
+                && raw.get("expireTimer").and_then(Value::as_u64).unwrap_or(0) > 0
+                && raw
+                    .get("expirationStartTimestamp")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    == 0
+                && let Some(obj) = raw.as_object_mut()
+            {
+                obj.insert("expirationStartTimestamp".into(), json!(read_at));
+                let _ = self.update_message_json(id, &raw, false);
+            }
+        }
+
+        // Recompute remaining unread count for ONLY this target conversation.
+        let remaining_unread: u64 = if has_unread {
+            self.conn
+                .query_row(
+                    "SELECT count(*) FROM messages
+                     WHERE conversationId = ?1
+                       AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
+                       AND unread = 1",
+                    [&cid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as u64
+        } else {
+            0
+        };
+        if let Some(mut convo) = self.get_conversation_raw(&cid)
+            && let Some(obj) = convo.as_object_mut()
+        {
+            obj.insert("unreadCount".into(), json!(remaining_unread));
+            if remaining_unread == 0 {
+                obj.insert("unreadMentionsCount".into(), json!(0));
+                obj.insert("markedUnread".into(), json!(false));
+            }
+            let _ = self.upsert_conversation_raw(&cid, &convo);
+        }
+
+        Some(cid)
     }
 
     /// Deletes all locally expired disappearing messages (`expireTimer > 0` and
@@ -1680,7 +2069,8 @@ impl SignalDb {
             Some(s) if s > 0 && expire_timer > 0 => Some(s.saturating_add(expire_timer.saturating_mul(1000))),
             _ => None,
         };
-        let is_view_once: i64 = if msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false) {
+        let is_view_once: i64 = if is_view_once_message_json(msg) { 1 } else { 0 };
+        let is_erased: i64 = if msg.get("isErased").and_then(Value::as_bool).unwrap_or(false) {
             1
         } else {
             0
@@ -1712,6 +2102,10 @@ impl SignalDb {
         if self.message_cols.contains("isViewOnce") {
             vals.push(is_view_once.into());
             sets.push(format!("isViewOnce = ?{}", vals.len()));
+        }
+        if self.message_cols.contains("isErased") && is_erased == 1 {
+            vals.push(1i64.into());
+            sets.push(format!("isErased = ?{}", vals.len()));
         }
         if self.message_cols.contains("hasErrors") {
             vals.push(has_errors.into());
@@ -1822,13 +2216,20 @@ impl SignalDb {
                     obj.insert("unidentifiedDeliveries".into(), json!(unid));
                 }
             }
+            // Start disappearing timer on first successful delivery (even partial) and NEVER
+            // overwrite an already-started `expirationStartTimestamp` on later retries!
+            let already_started = obj
+                .get("expirationStartTimestamp")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0;
+            if expire_timer > 0 && !already_started && (sent_ok || !delivered_outcomes.is_empty()) {
+                obj.insert("expirationStartTimestamp".into(), json!(now));
+            }
             if sent_ok {
                 obj.insert("sent".into(), json!(true));
                 obj.remove("errors");
                 obj.remove("aizuRetryAudience");
-                if expire_timer > 0 {
-                    obj.insert("expirationStartTimestamp".into(), json!(now));
-                }
             } else {
                 let text = err_text.unwrap_or("Message failed to send");
                 obj.insert("sent".into(), json!(false));
@@ -1840,8 +2241,8 @@ impl SignalDb {
 
     /// Convert stale outgoing messages left in `MessageStatus::Sending` by a previous interrupted
     /// session (e.g., crash or kill mid-send) into retryable `Error` messages so they never remain
-    /// permanently stuck with a clock icon. Paginates across all outgoing rows older than `min_age_ms`
-    /// and hydrates SQL columns so messages whose JSON omitted `type` are handled properly.
+    /// permanently stuck with a clock icon. Queries only unsent outgoing rows, paginates, hydrates
+    /// SQL columns, and leaves Signal-Desktop's own `sendStateByConversationId` queued rows alone.
     pub fn mark_interrupted_sending_messages_as_failed(&self, min_age_ms: u64) -> Result<usize, CoreError> {
         if self.read_only {
             return Ok(0);
@@ -1851,6 +2252,7 @@ impl SignalDb {
         let sql = format!(
             "SELECT {select_cols} FROM messages \
              WHERE COALESCE(type, json_extract(json, '$.type')) = 'outgoing' \
+               AND COALESCE(json_extract(json, '$.sent'), 0) = 0 \
                AND received_at IS NOT NULL AND received_at <= ?1 \
                AND (received_at < ?2 OR (received_at = ?2 AND id < ?3)) \
              ORDER BY received_at DESC, id DESC LIMIT 200"
@@ -1879,6 +2281,14 @@ impl SignalDb {
                 cursor_ts = ts;
                 cursor_id = id.clone();
                 if id.is_empty() || compute_message_status(&msg) != Some(MessageStatus::Sending) {
+                    continue;
+                }
+                // Do not flag Signal-Desktop's own queued `sendStateByConversationId` pending rows.
+                if msg
+                    .get("sendStateByConversationId")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty())
+                {
                     continue;
                 }
                 if let Some(obj) = msg.as_object_mut() {
@@ -1935,11 +2345,7 @@ impl SignalDb {
         };
         let has_file: i64 = if has_atts == 1 && has_visual == 0 { 1 } else { 0 };
 
-        let is_view_once: i64 = if msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false) {
-            1
-        } else {
-            0
-        };
+        let is_view_once: i64 = if is_view_once_message_json(msg) { 1 } else { 0 };
         let has_errors: i64 = if msg
             .get("errors")
             .and_then(Value::as_array)
@@ -2000,46 +2406,9 @@ impl SignalDb {
             .execute(&sql, rusqlite::params_from_iter(col_vals.iter()))
             .map_err(|e| core_err(format!("save_message: {e}")))?;
 
-        // Sync message_attachments rows if the table exists.
-        if self.has_message_attachments
-            && let Some(arr) = atts
-        {
-            let _ = self.conn.execute(
-                "DELETE FROM message_attachments WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment'",
-                [id],
-            );
-            for (idx_i, att) in arr.iter().enumerate() {
-                let _ = self.conn.execute(
-                    "INSERT OR REPLACE INTO message_attachments (
-                        messageId, editHistoryIndex, attachmentType, orderInMessage,
-                        conversationId, sentAt, size, contentType, path, plaintextHash,
-                        localKey, caption, fileName, blurHash, height, width,
-                        digest, key, version, transitCdnKey, transitCdnNumber
-                    ) VALUES (?1, -1, 'attachment', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-                    params![
-                        id,
-                        idx_i as i64,
-                        cid,
-                        sent_at.unwrap_or(0),
-                        att.get("size").and_then(Value::as_i64).unwrap_or(0),
-                        att.get("contentType").and_then(Value::as_str).unwrap_or("application/octet-stream"),
-                        att.get("path").and_then(Value::as_str),
-                        att.get("plaintextHash").and_then(Value::as_str),
-                        att.get("localKey").and_then(Value::as_str),
-                        att.get("caption").and_then(Value::as_str),
-                        att.get("fileName").and_then(Value::as_str),
-                        att.get("blurHash").and_then(Value::as_str),
-                        att.get("height").and_then(Value::as_i64),
-                        att.get("width").and_then(Value::as_i64),
-                        att.get("digest").and_then(Value::as_str),
-                        att.get("key").and_then(Value::as_str),
-                        att.get("version").and_then(Value::as_i64),
-                        att.get("cdnKey").and_then(Value::as_str),
-                        att.get("cdnNumber").and_then(Value::as_i64),
-                    ],
-                );
-            }
-        }
+        // Sync message_attachments rows (including Desktop gallery columns `messageType`,
+        // `receivedAt`, `receivedAtMs`, `isViewOnce`) if the table exists.
+        self.sync_message_attachments(id, cid, msg);
 
         // Update parent conversation summary.
         if let Some(mut convo) = self.get_conversation_raw(cid)
@@ -2091,6 +2460,111 @@ impl SignalDb {
 
         self.get_message_by_id(id)?
             .ok_or_else(|| core_err(format!("saved message missing: {id}")))
+    }
+
+    /// Upsert normalized `message_attachments` rows for `msg`, dynamically populating
+    /// Signal-Desktop's gallery columns (`messageType`, `receivedAt`, `receivedAtMs`, `isViewOnce`)
+    /// as well as CDN pointers (`transitCdnKey`, `transitCdnNumber`, `key`, `digest`).
+    pub fn sync_message_attachments(&self, id: &str, cid: &str, msg: &Value) {
+        if self.read_only || !self.has_message_attachments {
+            return;
+        }
+        let Some(arr) = msg.get("attachments").and_then(Value::as_array) else {
+            return;
+        };
+        let sent_at = msg
+            .get("sent_at")
+            .or_else(|| msg.get("timestamp"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let received_at = msg
+            .get("received_at")
+            .and_then(Value::as_i64)
+            .unwrap_or(sent_at);
+        let received_at_ms = msg
+            .get("received_at_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(received_at);
+        let msg_type = msg.get("type").and_then(Value::as_str);
+        let is_view_once: i64 = if is_view_once_message_json(msg) { 1 } else { 0 };
+
+        let _ = self.conn.execute(
+            "DELETE FROM message_attachments WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'attachment'",
+            [id],
+        );
+        for (idx_i, att) in arr.iter().enumerate() {
+            let candidates: Vec<(&str, rusqlite::types::Value)> = vec![
+                ("messageId", id.to_owned().into()),
+                ("editHistoryIndex", (-1i64).into()),
+                ("attachmentType", "attachment".to_owned().into()),
+                ("orderInMessage", (idx_i as i64).into()),
+                ("conversationId", cid.to_owned().into()),
+                ("sentAt", sent_at.into()),
+                ("size", att.get("size").and_then(Value::as_i64).unwrap_or(0).into()),
+                (
+                    "contentType",
+                    att.get("contentType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream")
+                        .to_owned()
+                        .into(),
+                ),
+                ("path", opt_str_val(att.get("path").and_then(Value::as_str))),
+                (
+                    "plaintextHash",
+                    opt_str_val(att.get("plaintextHash").and_then(Value::as_str)),
+                ),
+                ("localKey", opt_str_val(att.get("localKey").and_then(Value::as_str))),
+                ("caption", opt_str_val(att.get("caption").and_then(Value::as_str))),
+                ("fileName", opt_str_val(att.get("fileName").and_then(Value::as_str))),
+                ("blurHash", opt_str_val(att.get("blurHash").and_then(Value::as_str))),
+                ("height", opt_i64_val(att.get("height").and_then(Value::as_i64))),
+                ("width", opt_i64_val(att.get("width").and_then(Value::as_i64))),
+                ("digest", opt_str_val(att.get("digest").and_then(Value::as_str))),
+                ("key", opt_str_val(att.get("key").and_then(Value::as_str))),
+                ("version", opt_i64_val(att.get("version").and_then(Value::as_i64))),
+                (
+                    "transitCdnKey",
+                    opt_str_val(
+                        att.get("cdnKey")
+                            .or_else(|| att.get("transitCdnKey"))
+                            .and_then(Value::as_str),
+                    ),
+                ),
+                (
+                    "transitCdnNumber",
+                    opt_i64_val(
+                        att.get("cdnNumber")
+                            .or_else(|| att.get("transitCdnNumber"))
+                            .and_then(Value::as_i64),
+                    ),
+                ),
+                ("messageType", opt_str_val(msg_type)),
+                ("receivedAt", received_at.into()),
+                ("receivedAtMs", received_at_ms.into()),
+                ("isViewOnce", is_view_once.into()),
+            ];
+            let mut cols = Vec::with_capacity(candidates.len());
+            let mut vals = Vec::with_capacity(candidates.len());
+            for (name, val) in candidates {
+                if self.attachment_cols.contains(name) {
+                    cols.push(name);
+                    vals.push(val);
+                }
+            }
+            if cols.is_empty() {
+                continue;
+            }
+            let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "INSERT OR REPLACE INTO message_attachments ({}) VALUES ({})",
+                cols.join(", "),
+                placeholders.join(", ")
+            );
+            let _ = self
+                .conn
+                .execute(&sql, rusqlite::params_from_iter(vals.iter()));
+        }
     }
 
     pub fn delete_message_local(&self, message_id: &str) -> Result<Option<String>, CoreError> {
@@ -2520,13 +2994,23 @@ impl SignalDb {
         let sid = normalize_service_id(service_id);
         let existing = self.load_identity_key(&sid);
         let replaced = existing.as_ref().is_some_and(|e| e.public_key != public_key);
+        let prev_verified = existing.as_ref().map(|e| e.verified).unwrap_or(0);
+        // Match Signal-Desktop `SignalProtocolStore.preload.ts:2150-2159`:
+        // Only transition to UNVERIFIED (2) if the previous key was VERIFIED (1) or UNVERIFIED (2);
+        // a never-verified contact (DEFAULT = 0) replacing their key stays DEFAULT (0) so reinstalls
+        // don't permanently brick every shared group!
+        let next_verified = if replaced {
+            if matches!(prev_verified, 1 | 2) { 2 } else { 0 }
+        } else {
+            prev_verified
+        };
         let now = now_ms() as i64;
         let row = json!({
             "id": sid,
             "publicKey": B64.encode(public_key),
             "firstUse": existing.is_none(),
             "timestamp": now,
-            "verified": if replaced { 2 } else { existing.as_ref().map(|e| e.verified).unwrap_or(0) },
+            "verified": next_verified,
             "nonblockingApproval": false,
         });
         let raw = serde_json::to_string(&row).map_err(|e| core_err(e.to_string()))?;
@@ -3003,6 +3487,29 @@ impl SignalDb {
         result
     }
 
+    pub fn clear_group_send_endorsements(&self, group_id_b64: &str) -> Result<(), CoreError> {
+        if self.read_only {
+            return Ok(());
+        }
+        if table_exists(&self.conn, "groupSendCombinedEndorsement") {
+            self.conn
+                .execute(
+                    "DELETE FROM groupSendCombinedEndorsement WHERE groupId = ?1",
+                    [group_id_b64],
+                )
+                .map_err(|e| core_err(format!("clear combined endorsement: {e}")))?;
+        }
+        if table_exists(&self.conn, "groupSendMemberEndorsement") {
+            self.conn
+                .execute(
+                    "DELETE FROM groupSendMemberEndorsement WHERE groupId = ?1",
+                    [group_id_b64],
+                )
+                .map_err(|e| core_err(format!("clear member endorsements: {e}")))?;
+        }
+        Ok(())
+    }
+
     pub fn replace_group_send_endorsements(
         &self,
         group_id_b64: &str,
@@ -3425,6 +3932,10 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
             thumbnailLocalKey TEXT,
             thumbnailVersion INTEGER,
             thumbnailSize INTEGER,
+            messageType TEXT,
+            receivedAt INTEGER,
+            receivedAtMs INTEGER,
+            isViewOnce INTEGER,
             PRIMARY KEY (messageId, editHistoryIndex, attachmentType, orderInMessage)
         );
         CREATE TABLE IF NOT EXISTS sessions (
@@ -4078,7 +4589,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         body_ranges,
         is_edited: msg.get("editHistory").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
         is_deleted,
-        is_view_once: msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false),
+        is_view_once: is_view_once_message_json(msg),
         expire_timer: to_u64(msg.get("expireTimer")).unwrap_or(0),
         expiration_start_timestamp: to_u64(msg.get("expirationStartTimestamp")),
         status: compute_message_status(msg),
@@ -4149,6 +4660,29 @@ fn compute_message_status(msg: &Value) -> Option<MessageStatus> {
         return Some(MessageStatus::Sent);
     }
     Some(MessageStatus::Sending)
+}
+
+/// Signal-Desktop canonical view-once predicate: recognizes both modern `isViewOnce: true`
+/// and legacy `messageTimer > 0` rows (`ts/state/selectors/message.preload.ts:2115`).
+pub fn is_view_once_message_json(msg: &Value) -> bool {
+    msg.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false)
+        || to_u64(msg.get("messageTimer")).is_some_and(|t| t > 0)
+}
+
+/// Derive base64 `(secretParams, publicParams)` from a Group v2 `masterKey` JSON value
+/// (matching Signal-Desktop `ts/util/groupSendEndorsements.preload.ts:380-382`).
+pub(crate) fn derive_group_v2_params_b64(mk_val: &Value) -> (Option<String>, Option<String>) {
+    let Some(mk) = decode_fixed_bytes::<32>(mk_val) else {
+        return (None, None);
+    };
+    let sp = zkgroup::groups::GroupSecretParams::derive_from_master_key(
+        zkgroup::groups::GroupMasterKey::new(mk),
+    );
+    let pp = sp.get_public_params();
+    (
+        Some(B64.encode(zkgroup::serialize(&sp))),
+        Some(B64.encode(zkgroup::serialize(&pp))),
+    )
 }
 
 fn status_to_str(s: MessageStatus) -> &'static str {
@@ -4755,5 +5289,184 @@ mod tests {
 
         let m_sent = db.get_message_by_id("desktop-sent-1").unwrap().unwrap();
         assert_eq!(m_sent.status, Some(MessageStatus::Sent));
+    }
+
+    #[test]
+    fn round2_refcounted_attachments_singleton_lock_and_read_sync_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("9a".repeat(32)).expect("hex key");
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
+
+        // 1. Bidirectional Electron SingletonLock symlink created while SignalDb is open!
+        #[cfg(unix)]
+        {
+            let singleton = dir.path().join("SingletonLock");
+            let target = fs::read_link(&singleton).expect("SingletonLock symlink must exist");
+            assert!(target.to_string_lossy().ends_with(&format!("-{}", std::process::id())));
+            assert!(is_profile_locked_by_another_process(dir.path()));
+        }
+
+        // 2. Shared attachment file between two messages: deleting/expiring msg1 MUST NOT unlink shared blob!
+        let att_root = dir.path().join("attachments.noindex");
+        let (rel_path, local_key, pt_hash) =
+            crate::crypto::write_local_attachment(&att_root, b"shared-media-bytes")
+                .expect("stage attachment");
+        let full_path = crate::crypto::safe_join_inside(&att_root, &rel_path).expect("safe join");
+        assert!(full_path.is_file());
+
+        let alice = "11111111-1111-4111-8111-111111111111";
+        let dm_cid = db.ensure_direct_conversation(alice, None).expect("dm convo");
+        let grp_cid = db
+            .ensure_group_conversation("dGVzdGdyb3Vw", None)
+            .expect("grp convo");
+        let now = now_ms();
+
+        let att_json = json!([{
+            "contentType": "image/png",
+            "fileName": "pic.png",
+            "size": 18,
+            "path": rel_path,
+            "localKey": local_key,
+            "plaintextHash": pt_hash,
+            "version": 2,
+        }]);
+        db.save_message(
+            &json!({
+                "id": "m-shared-1",
+                "conversationId": dm_cid,
+                "type": "incoming",
+                "sourceServiceId": alice,
+                "sent_at": now - 10_000,
+                "received_at": now - 10_000,
+                "expireTimer": 5,
+                "expirationStartTimestamp": now - 9_000,
+                "attachments": att_json,
+            }),
+            false,
+        )
+        .expect("save m1");
+        db.save_message(
+            &json!({
+                "id": "m-shared-2",
+                "conversationId": grp_cid,
+                "type": "incoming",
+                "sourceServiceId": alice,
+                "sent_at": now - 5_000,
+                "received_at": now - 5_000,
+                "attachments": att_json,
+            }),
+            true,
+        )
+        .expect("save m2");
+
+        // Verify normalized message_attachments populated `messageType` for Desktop gallery compatibility!
+        let mtype: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT messageType FROM message_attachments WHERE messageId = 'm-shared-2'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query messageType");
+        assert_eq!(mtype.as_deref(), Some("incoming"));
+
+        // Expiring m-shared-1 MUST preserve the shared file because m-shared-2 still references it!
+        let purged = db.purge_expired_messages(now).expect("purge");
+        assert_eq!(purged.len(), 1);
+        assert!(full_path.is_file(), "shared attachment must survive expiry of m1");
+
+        // Deleting m-shared-2 now has zero remaining references -> file is unlinked!
+        let m2_raw = db.get_message_raw("m-shared-2").unwrap();
+        db.delete_message_attachment_files(&m2_raw);
+        assert!(!full_path.is_file(), "unreferenced attachment must be deleted");
+
+        // 3. `mark_conversation_read` MUST NOT start disappearing timer on an unsent outgoing message!
+        db.save_message(
+            &json!({
+                "id": "m-unsent-out",
+                "conversationId": dm_cid,
+                "type": "outgoing",
+                "body": "pending secret",
+                "sent_at": now,
+                "received_at": now,
+                "expireTimer": 30,
+                "sent": false,
+            }),
+            false,
+        )
+        .expect("save unsent outgoing");
+        db.mark_read(&dm_cid).expect("mark read");
+        let out_raw = db.get_message_raw("m-unsent-out").unwrap();
+        assert!(
+            out_raw.get("expirationStartTimestamp").and_then(Value::as_u64).unwrap_or(0) == 0,
+            "mark_read must never start timer on unsent outgoing message"
+        );
+
+        // 4. Linked-device Read Sync for Alice's GROUP message must NOT touch Alice's unread DM!
+        let dm_ts = now - 3_000;
+        let grp_ts = now - 2_000;
+        db.save_message(
+            &json!({
+                "id": "m-dm-unread",
+                "conversationId": dm_cid,
+                "type": "incoming",
+                "sourceServiceId": alice,
+                "sent_at": dm_ts,
+                "received_at": dm_ts,
+                "expireTimer": 60,
+            }),
+            true,
+        )
+        .expect("save dm unread");
+        db.save_message(
+            &json!({
+                "id": "m-grp-unread",
+                "conversationId": grp_cid,
+                "type": "incoming",
+                "sourceServiceId": alice,
+                "sent_at": grp_ts,
+                "received_at": grp_ts,
+                "expireTimer": 60,
+            }),
+            true,
+        )
+        .expect("save grp unread");
+        let affected = db.mark_read_by_sync_entry(alice, grp_ts, now);
+        assert_eq!(affected.as_deref(), Some(grp_cid.as_str()));
+        let dm_after = db.get_message_raw("m-dm-unread").unwrap();
+        let grp_after = db.get_message_raw("m-grp-unread").unwrap();
+        assert_eq!(
+            dm_after.get("expirationStartTimestamp").and_then(Value::as_u64).unwrap_or(0),
+            0,
+            "reading Alice's group message must NOT start disappearing timer in Alice's 1:1 DM"
+        );
+        assert_eq!(
+            grp_after.get("expirationStartTimestamp").and_then(Value::as_u64),
+            Some(now),
+            "reading Alice's group message MUST start its own disappearing timer"
+        );
+
+        // 5. Never-verified contact identity key change stays DEFAULT (0), not UNVERIFIED (2)!
+        let bob = "22222222-2222-4222-8222-222222222222";
+        db.save_identity_key(bob, &[1u8; 33]).expect("k1");
+        assert_eq!(db.load_identity_key(bob).unwrap().verified, 0);
+        assert!(db.save_identity_key(bob, &[2u8; 33]).expect("k2"));
+        assert_eq!(
+            db.load_identity_key(bob).unwrap().verified,
+            0,
+            "never-verified key replacement must stay DEFAULT (0)"
+        );
+
+        // 6. Legacy `messageTimer` recognized as view-once!
+        assert!(is_view_once_message_json(&json!({ "messageTimer": 1 })));
+        assert!(is_view_once_message_json(&json!({ "isViewOnce": true })));
+        assert!(!is_view_once_message_json(&json!({ "isViewOnce": false })));
+
+        // 7. Dropping SignalDb cleans up our SingletonLock symlink!
+        drop(db);
+        #[cfg(unix)]
+        {
+            assert!(dir.path().join("SingletonLock").symlink_metadata().is_err());
+        }
     }
 }

@@ -307,8 +307,10 @@ pub fn persist_linked_account(
     aci_keys: &GeneratedIdentityPreKeys,
     pni_keys: Option<&GeneratedIdentityPreKeys>,
 ) -> Result<(), CoreError> {
+    // Clear stale protocol sessions, sender keys, prekeys, endorsements, and account-bound
+    // caches from any previous device link before saving the new linked account credentials.
+    db.clear_protocol_state_for_relink()?;
     db.save_account_credentials(creds)?;
-    // Clear account-bound cached certificates/credentials when linking or re-linking.
     let _ = db.remove_item("senderCertificateNoE164");
     let _ = db.remove_item("senderCertificate");
     let _ = db.remove_item("groupCredentials");

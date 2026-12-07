@@ -413,8 +413,9 @@ impl NativeCore {
         if !newly_read.is_empty()
             && let Ok(net) = self.net()
         {
+            let cid = conversation_id.to_owned();
             self.rt.spawn(async move {
-                net.send_read_receipts(newly_read).await;
+                net.send_read_receipts(&cid, newly_read).await;
             });
         }
         Ok(())
@@ -464,7 +465,7 @@ impl NativeCore {
             let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
             let db = sess.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if let Some(raw) = db.get_message_raw(message_id) {
-                if raw.get("isViewOnce").and_then(Value::as_bool).unwrap_or(false) {
+                if crate::db::is_view_once_message_json(&raw) {
                     return Err(core_err(
                         "View-once media can only be viewed on your phone".into(),
                     ));
