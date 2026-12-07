@@ -168,6 +168,15 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         }
     };
     let mut socket_label = init.socket_status.display_label();
+    // Hold the exclusive profile lock strictly across any authenticated verify-core socket
+    // probe so there is ZERO TOCTOU window where another client could start and receive HTTP 4409.
+    // If another client already holds the profile, stay strictly passive (zero auth WS, zero writes!).
+    let verify_auth_lock = if !opts.offline_only && init.status == "linked" {
+        aizu_core::db::try_acquire_profile_writer_lock(&profile.path).ok()
+    } else {
+        None
+    };
+    let live_client_active = verify_auth_lock.is_none();
     if !opts.offline_only && init.status == "linked" {
         if live_client_active {
             // Never open a duplicate authenticated linked-device WebSocket while Desktop or
@@ -179,6 +188,7 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
                 Err(e) => {
                     eprintln!("verify-core: read-only socket connect failed: {e}");
                     core.shutdown();
+                    drop(verify_auth_lock);
                     return 10;
                 }
             }
@@ -234,6 +244,7 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
     let boot_ms = t0.elapsed().as_millis();
     let t_shut = Instant::now();
     core.shutdown();
+    drop(verify_auth_lock);
     let shutdown_ms = t_shut.elapsed().as_millis();
     println!(
         "Core OK: signal=v{} status={} socket={} conversations={} sample_msgs={} search_hits={} sample_img={} calling=[{}] sealed=[{}] rss={:.1} MiB anon={:.1} MiB boot={}ms shutdown={}ms",

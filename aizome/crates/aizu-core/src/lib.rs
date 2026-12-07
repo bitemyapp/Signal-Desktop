@@ -128,7 +128,9 @@ impl NativeCore {
         let db_arc = Arc::new(Mutex::new(db));
         let net = SignalNet::new(Arc::clone(&db_arc), creds.clone(), Arc::clone(&self.on_event));
 
-        if linked && !offline_only && !read_only {
+        // Always start the receive loop on writable online init (even before first link):
+        // when unlinked it sleeps zero-cost on `creds_notify` and connects immediately on QR link!
+        if !offline_only && !read_only {
             net.start_receive_loop(self.rt.handle());
         }
 

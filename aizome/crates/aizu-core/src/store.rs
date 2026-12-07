@@ -101,9 +101,20 @@ impl IdentityKeyStore for SignalDbStore {
         identity: &IdentityKey,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
+        let serialized = identity.serialize();
+        if address.name().eq_ignore_ascii_case(&self.our_service_id)
+            && let Some(existing) = db.load_identity_key(address.name())
+            && existing.public_key.as_slice() != serialized.as_ref()
+        {
+            log::warn!("save_identity: ignoring conflicting identity key for local account");
+            return Ok(IdentityChange::NewOrUnchanged);
+        }
         let replaced = db
-            .save_identity_key(address.name(), &identity.serialize())
+            .save_identity_key(address.name(), &serialized)
             .map_err(|e| SignalProtocolError::InvalidState("save_identity", e.to_string()))?;
+        if replaced {
+            db.record_identity_key_change(&self.our_service_id, address.name(), u32::from(address.device_id()));
+        }
         Ok(IdentityChange::from_changed(replaced))
     }
 
@@ -113,6 +124,8 @@ impl IdentityKeyStore for SignalDbStore {
         identity: &IdentityKey,
         direction: Direction,
     ) -> Result<bool, SignalProtocolError> {
+        const NONBLOCKING_APPROVAL_WINDOW_MS: u64 = 5_000;
+
         if direction == Direction::Receiving {
             // Signal clients always accept incoming identity keys (TOFU / key change notice).
             return Ok(true);
@@ -121,13 +134,28 @@ impl IdentityKeyStore for SignalDbStore {
         match db.load_identity_key(address.name()) {
             None => Ok(true),
             Some(existing) => {
-                // Reject unverified identity key changes (verified == 2) until the user approves,
-                // and enforce exact match when explicitly verified (verified == 1).
-                match existing.verified {
-                    2 => Ok(false),
-                    1 => Ok(existing.public_key.as_slice() == identity.serialize().as_ref()),
-                    _ => Ok(true),
+                // Match Signal-Desktop `SignalProtocolStore.isTrustedIdentity` (:2009-2022):
+                // 1. Always reject candidate key mismatches regardless of `verified` state.
+                if existing.public_key.as_slice() != identity.serialize().as_ref() {
+                    return Ok(false);
                 }
+                // 2. Reject explicitly UNVERIFIED (verified == 2) until the user approves.
+                if existing.verified == 2 {
+                    return Ok(false);
+                }
+                // 3. Enforce 5-second non-blocking approval window after a key replacement.
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if !existing.first_use
+                    && !existing.nonblocking_approval
+                    && existing.timestamp > 0
+                    && now_ms.saturating_sub(existing.timestamp as u64) < NONBLOCKING_APPROVAL_WINDOW_MS
+                {
+                    return Ok(false);
+                }
+                Ok(true)
             }
         }
     }
@@ -366,5 +394,34 @@ mod tests {
         // Once user resets/approves (verified == 0), sending succeeds again.
         db.lock().unwrap().set_verified_state(peer_sid, None, 0).unwrap();
         assert!(store.is_trusted_identity(&addr, peer_k2.identity_key(), Direction::Sending).await.unwrap());
+
+        // Never-verified (DEFAULT = 0) peer: candidate key mismatch on outbound send MUST still be rejected!
+        let default_sid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let default_addr = ProtocolAddress::new(default_sid.to_owned(), DeviceId::new(1).unwrap());
+        let dk1 = IdentityKeyPair::generate(&mut rand::rng());
+        let dk2 = IdentityKeyPair::generate(&mut rand::rng());
+        store.save_identity(&default_addr, dk1.identity_key()).await.unwrap();
+        assert_eq!(db.lock().unwrap().load_identity_key(default_sid).unwrap().verified, 0);
+        assert!(store.is_trusted_identity(&default_addr, dk1.identity_key(), Direction::Sending).await.unwrap());
+        assert!(
+            !store.is_trusted_identity(&default_addr, dk2.identity_key(), Direction::Sending).await.unwrap(),
+            "outbound candidate key mismatch must be rejected even when verified == DEFAULT (0)"
+        );
+        // Incoming replacement on DEFAULT keeps verified == 0, triggers 5s nonblocking window, and writes keychange!
+        let cid = db.lock().unwrap().ensure_direct_conversation(default_sid, None).unwrap();
+        store.save_identity(&default_addr, dk2.identity_key()).await.unwrap();
+        let row = db.lock().unwrap().load_identity_key(default_sid).unwrap();
+        assert_eq!(row.verified, 0);
+        assert!(!row.first_use);
+        assert!(!row.nonblocking_approval);
+        assert!(
+            !store.is_trusted_identity(&default_addr, dk2.identity_key(), Direction::Sending).await.unwrap(),
+            "5-second nonblocking approval window must reject immediate send after replacement"
+        );
+        let (msgs, _) = db.lock().unwrap().get_messages(&cid, None, 10).unwrap();
+        assert!(
+            msgs.iter().any(|m| m.body.contains("Safety number changed")),
+            "identity key replacement must persist a keychange timeline row"
+        );
     }
 }

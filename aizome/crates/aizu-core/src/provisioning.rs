@@ -301,15 +301,28 @@ pub fn build_link_device_request_json(
 
 /// Persist the newly linked account credentials and all generated EC & Kyber-1024 prekeys
 /// into SQLCipher (`SignalDb`).
+///
+/// Matches Signal-Desktop `AccountManager.createAccount`:
+/// - Same-account relink (or fresh profile): clears protocol sessions/prekeys/sender keys/endorsements
+///   while preserving conversation & message history.
+/// - Different-account link: wipes ALL prior account history, conversations, attachments, identities,
+///   and protocol state before saving the new account!
 pub fn persist_linked_account(
     db: &SignalDb,
     creds: &AccountCredentials,
     aci_keys: &GeneratedIdentityPreKeys,
     pni_keys: Option<&GeneratedIdentityPreKeys>,
 ) -> Result<(), CoreError> {
-    // Clear stale protocol sessions, sender keys, prekeys, endorsements, and account-bound
-    // caches from any previous device link before saving the new linked account credentials.
-    db.clear_protocol_state_for_relink()?;
+    let previous_aci = db.account_credentials().map(|c| c.aci.clone());
+    let is_account_change = previous_aci
+        .as_deref()
+        .is_some_and(|prev| !prev.is_empty() && !prev.eq_ignore_ascii_case(&creds.aci));
+    if is_account_change {
+        log::warn!("Linking to a different Signal account — wiping previous account data");
+        db.clear_all_account_data_for_account_change()?;
+    } else {
+        db.clear_protocol_state_for_relink()?;
+    }
     db.save_account_credentials(creds)?;
     let _ = db.remove_item("senderCertificateNoE164");
     let _ = db.remove_item("senderCertificate");

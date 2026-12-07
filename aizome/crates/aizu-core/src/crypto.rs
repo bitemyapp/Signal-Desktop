@@ -120,16 +120,26 @@ pub fn decrypt_attachment_v2(
     Ok(buf)
 }
 
-/// Encrypted attachment output with fresh 64-byte key material, ciphertext, and SHA-256 digest.
+/// Encrypted attachment output with fresh 64-byte key material, ciphertext, SHA-256 digest,
+/// and Signal-Desktop-compatible lowercase hex SHA-256 of the unpadded plaintext.
 pub struct EncryptedAttachment {
     pub keys: [u8; KEY_SET_LEN],
     pub ciphertext: Vec<u8>,
     pub digest: [u8; 32],
-    pub plaintext_hash_b64: String,
+    pub plaintext_hash_hex: String,
 }
 
-/// Encrypt plaintext bytes into Signal V2 attachment format (`[IV][CBC-PKCS7][HMAC-SHA256]`).
-pub fn encrypt_attachment_v2(plaintext: &[u8]) -> EncryptedAttachment {
+/// Signal's logarithmic attachment padding bucket size (matches Desktop `ts/util/logPadSize.std.ts`).
+pub fn log_pad_size(size: usize) -> usize {
+    if size == 0 {
+        return 541;
+    }
+    let exp = ((size as f64).ln() / 1.05_f64.ln()).ceil();
+    let padded = 1.05_f64.powf(exp).floor() as usize;
+    padded.max(541).max(size)
+}
+
+fn encrypt_attachment_v2_inner(plaintext: &[u8], apply_log_padding: bool) -> EncryptedAttachment {
     let mut keys = [0u8; KEY_SET_LEN];
     let mut iv = [0u8; IV_LEN];
     rand::rng().fill_bytes(&mut keys);
@@ -139,14 +149,19 @@ pub fn encrypt_attachment_v2(plaintext: &[u8]) -> EncryptedAttachment {
     let mac_key = &keys[AES_KEY_LEN..KEY_SET_LEN];
 
     let pt_hash = Sha256::digest(plaintext);
-    let plaintext_hash_b64 = B64.encode(pt_hash);
+    let plaintext_hash_hex = hex::encode(pt_hash);
 
-    let padded_cap = plaintext.len() + 16;
+    let logical_len = if apply_log_padding {
+        log_pad_size(plaintext.len())
+    } else {
+        plaintext.len()
+    };
+    let padded_cap = logical_len + 16;
     let mut buf = vec![0u8; padded_cap];
     buf[..plaintext.len()].copy_from_slice(plaintext);
     let ct_len = Aes256CbcEnc::new_from_slices(aes_key, &iv)
         .expect("valid AES-256 key and IV")
-        .encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len())
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, logical_len)
         .expect("padded buffer fits")
         .len();
     buf.truncate(ct_len);
@@ -162,7 +177,18 @@ pub fn encrypt_attachment_v2(plaintext: &[u8]) -> EncryptedAttachment {
 
     let digest: [u8; 32] = Sha256::digest(&ciphertext).into();
 
-    EncryptedAttachment { keys, ciphertext, digest, plaintext_hash_b64 }
+    EncryptedAttachment {
+        keys,
+        ciphertext,
+        digest,
+        plaintext_hash_hex,
+    }
+}
+
+/// Encrypt plaintext bytes for Signal CDN upload (`[IV][CBC-PKCS7][HMAC-SHA256]`) using
+/// Signal's logarithmic bucket padding (`log_pad_size`) before encryption.
+pub fn encrypt_attachment_v2(plaintext: &[u8]) -> EncryptedAttachment {
+    encrypt_attachment_v2_inner(plaintext, true)
 }
 
 /// Read and decrypt a Signal-Desktop local attachment or avatar file from disk.
@@ -189,7 +215,7 @@ pub fn read_local_attachment(
 }
 
 /// Write plaintext bytes as a Signal-Desktop `version: 2` encrypted local attachment
-/// under `<attachments_root>/<xx>/<hexname>` and return `(relative_path, local_key_b64, plaintext_hash_b64)`.
+/// under `<attachments_root>/<xx>/<hexname>` and return `(relative_path, local_key_b64, plaintext_hash_hex)`.
 /// Rejects symlinked shard directories or destinations that escape `attachments_root`.
 pub fn write_local_attachment(
     attachments_root: &Path,
@@ -202,7 +228,7 @@ pub fn write_local_attachment(
     fs::create_dir_all(attachments_root)?;
     let canon_root = fs::canonicalize(attachments_root)?;
 
-    let enc = encrypt_attachment_v2(plaintext);
+    let enc = encrypt_attachment_v2_inner(plaintext, false);
     let mut name_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut name_bytes);
     let name_hex = hex::encode(name_bytes);
@@ -233,7 +259,7 @@ pub fn write_local_attachment(
     f.write_all(&enc.ciphertext)?;
     f.flush()?;
     let rel = format!("{prefix}/{name_hex}");
-    Ok((rel, B64.encode(enc.keys), enc.plaintext_hash_b64))
+    Ok((rel, B64.encode(enc.keys), enc.plaintext_hash_hex))
 }
 
 /// Resolve a relative attachment path safely inside `root`, rejecting path traversal
@@ -450,6 +476,13 @@ mod tests {
     fn attachment_v2_round_trip_and_tamper_detection() {
         let payload = b"hello native rust signal attachment!";
         let enc = encrypt_attachment_v2(payload);
+        // CDN uploads must apply Signal's logarithmic bucket padding (>= 541 bytes + IV + MAC).
+        assert_eq!(log_pad_size(payload.len()), 541);
+        assert!(enc.ciphertext.len() >= IV_LEN + 541 + MAC_LEN);
+        // Desktop-compatible lowercase hex SHA-256 (64 hex chars).
+        assert_eq!(enc.plaintext_hash_hex.len(), 64);
+        assert!(enc.plaintext_hash_hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
         let dec = decrypt_attachment_v2(&enc.ciphertext, &enc.keys, Some(&enc.digest), Some(payload.len()))
             .expect("decrypt valid attachment");
         assert_eq!(dec, payload);
