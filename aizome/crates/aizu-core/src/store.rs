@@ -17,27 +17,28 @@ use uuid::Uuid;
 
 use crate::db::{AccountCredentials, SignalDb, normalize_service_id};
 
-/// Signal Protocol store bound to one local service ID (ACI or PNI) backed by `SignalDb`.
 #[derive(Clone)]
-pub struct SignalDbStore {
-    db: Arc<Mutex<SignalDb>>,
+enum DbHandle<'a> {
+    Locked(Arc<Mutex<SignalDb>>),
+    Borrowed(&'a SignalDb),
+}
+
+/// Signal Protocol store bound to one local service ID (ACI or PNI) backed by either a shared
+/// `Arc<Mutex<SignalDb>>` or a borrowed `&'a SignalDb` (for atomic SQLite savepoint transactions).
+#[derive(Clone)]
+pub struct SignalDbStoreRef<'a> {
+    db: DbHandle<'a>,
     our_service_id: String,
     identity_pair: IdentityKeyPair,
     registration_id: u32,
 }
 
-impl SignalDbStore {
+/// Owned `'static` Signal Protocol store backed by `Arc<Mutex<SignalDb>>`.
+pub type SignalDbStore = SignalDbStoreRef<'static>;
+
+impl SignalDbStoreRef<'static> {
     pub fn for_aci(db: Arc<Mutex<SignalDb>>, creds: &AccountCredentials) -> Result<Self, String> {
-        let pub_key = PublicKey::deserialize(&creds.aci_identity_pub)
-            .map_err(|e| format!("deserialize ACI identity public key: {e}"))?;
-        let priv_key = PrivateKey::deserialize(&creds.aci_identity_priv)
-            .map_err(|e| format!("deserialize ACI identity private key: {e}"))?;
-        Ok(Self {
-            db,
-            our_service_id: normalize_service_id(&creds.aci),
-            identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
-            registration_id: creds.aci_registration_id,
-        })
+        Self::build(DbHandle::Locked(db), &creds.aci, &creds.aci_identity_pub, &creds.aci_identity_priv, creds.aci_registration_id)
     }
 
     pub fn for_pni(db: Arc<Mutex<SignalDb>>, creds: &AccountCredentials) -> Option<Result<Self, String>> {
@@ -45,19 +46,55 @@ impl SignalDbStore {
         let pub_bytes = creds.pni_identity_pub.as_ref()?;
         let priv_bytes = creds.pni_identity_priv.as_ref()?;
         let reg_id = creds.pni_registration_id?;
-        let res = (|| -> Result<Self, String> {
-            let pub_key = PublicKey::deserialize(pub_bytes)
-                .map_err(|e| format!("deserialize PNI identity public key: {e}"))?;
-            let priv_key = PrivateKey::deserialize(priv_bytes)
-                .map_err(|e| format!("deserialize PNI identity private key: {e}"))?;
-            Ok(Self {
-                db,
-                our_service_id: normalize_service_id(pni),
-                identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
-                registration_id: reg_id,
-            })
-        })();
-        Some(res)
+        Some(Self::build(DbHandle::Locked(db), pni, pub_bytes, priv_bytes, reg_id))
+    }
+}
+
+impl<'a> SignalDbStoreRef<'a> {
+    pub fn for_aci_borrowed(db: &'a SignalDb, creds: &AccountCredentials) -> Result<Self, String> {
+        Self::build(DbHandle::Borrowed(db), &creds.aci, &creds.aci_identity_pub, &creds.aci_identity_priv, creds.aci_registration_id)
+    }
+
+    pub fn for_pni_borrowed(db: &'a SignalDb, creds: &AccountCredentials) -> Option<Result<Self, String>> {
+        let pni = creds.pni.as_ref()?;
+        let pub_bytes = creds.pni_identity_pub.as_ref()?;
+        let priv_bytes = creds.pni_identity_priv.as_ref()?;
+        let reg_id = creds.pni_registration_id?;
+        Some(Self::build(DbHandle::Borrowed(db), pni, pub_bytes, priv_bytes, reg_id))
+    }
+
+    fn build(
+        db: DbHandle<'a>,
+        service_id: &str,
+        pub_bytes: &[u8],
+        priv_bytes: &[u8],
+        registration_id: u32,
+    ) -> Result<Self, String> {
+        let pub_key = PublicKey::deserialize(pub_bytes)
+            .map_err(|e| format!("deserialize identity public key: {e}"))?;
+        let priv_key = PrivateKey::deserialize(priv_bytes)
+            .map_err(|e| format!("deserialize identity private key: {e}"))?;
+        Ok(Self {
+            db,
+            our_service_id: normalize_service_id(service_id),
+            identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
+            registration_id,
+        })
+    }
+
+    fn with_db<T>(
+        &self,
+        f: impl FnOnce(&SignalDb) -> Result<T, SignalProtocolError>,
+    ) -> Result<T, SignalProtocolError> {
+        match &self.db {
+            DbHandle::Locked(arc) => {
+                let guard = arc
+                    .lock()
+                    .map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
+                f(&guard)
+            }
+            DbHandle::Borrowed(db) => f(db),
+        }
     }
 
     /// Compute Signal's official 60-digit safety number (`Fingerprint`, v2 ACI-based).
@@ -86,7 +123,7 @@ impl SignalDbStore {
 }
 
 #[async_trait(?Send)]
-impl IdentityKeyStore for SignalDbStore {
+impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
     async fn get_identity_key_pair(&self) -> Result<IdentityKeyPair, SignalProtocolError> {
         Ok(self.identity_pair)
     }
@@ -100,22 +137,22 @@ impl IdentityKeyStore for SignalDbStore {
         address: &ProtocolAddress,
         identity: &IdentityKey,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
         let serialized = identity.serialize();
         if address.name().eq_ignore_ascii_case(&self.our_service_id)
-            && let Some(existing) = db.load_identity_key(address.name())
-            && existing.public_key.as_slice() != serialized.as_ref()
+            && self.identity_pair.identity_key().serialize().as_ref() != serialized.as_ref()
         {
             log::warn!("save_identity: ignoring conflicting identity key for local account");
             return Ok(IdentityChange::NewOrUnchanged);
         }
-        let replaced = db
-            .save_identity_key(address.name(), &serialized)
-            .map_err(|e| SignalProtocolError::InvalidState("save_identity", e.to_string()))?;
-        if replaced {
-            db.record_identity_key_change(&self.our_service_id, address.name(), u32::from(address.device_id()));
-        }
-        Ok(IdentityChange::from_changed(replaced))
+        self.with_db(|db| {
+            let replaced = db
+                .save_identity_key(address.name(), &serialized)
+                .map_err(|e| SignalProtocolError::InvalidState("save_identity", e.to_string()))?;
+            if replaced {
+                db.record_identity_key_change(&self.our_service_id, address.name(), u32::from(address.device_id()));
+            }
+            Ok(IdentityChange::from_changed(replaced))
+        })
     }
 
     async fn is_trusted_identity(
@@ -126,15 +163,22 @@ impl IdentityKeyStore for SignalDbStore {
     ) -> Result<bool, SignalProtocolError> {
         const NONBLOCKING_APPROVAL_WINDOW_MS: u64 = 5_000;
 
+        // Match Signal-Desktop `SignalProtocolStore.isTrustedIdentity` (:1949-1957):
+        // ALWAYS verify our own identity key in BOTH Receiving and Sending directions so a spoofed
+        // self-originated session can never gain SyncMessage privileges!
+        if address.name().eq_ignore_ascii_case(&self.our_service_id) {
+            return Ok(self.identity_pair.identity_key().serialize().as_ref() == identity.serialize().as_ref());
+        }
+
         if direction == Direction::Receiving {
-            // Signal clients always accept incoming identity keys (TOFU / key change notice).
+            // Signal clients always accept incoming peer identity keys (TOFU / key change notice).
             return Ok(true);
         }
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        match db.load_identity_key(address.name()) {
+
+        self.with_db(|db| match db.load_identity_key(address.name()) {
             None => Ok(true),
             Some(existing) => {
-                // Match Signal-Desktop `SignalProtocolStore.isTrustedIdentity` (:2009-2022):
+                // Match Signal-Desktop `SignalProtocolStore.isTrustedForSending` (:2009-2022):
                 // 1. Always reject candidate key mismatches regardless of `verified` state.
                 if existing.public_key.as_slice() != identity.serialize().as_ref() {
                     return Ok(false);
@@ -143,7 +187,7 @@ impl IdentityKeyStore for SignalDbStore {
                 if existing.verified == 2 {
                     return Ok(false);
                 }
-                // 3. Enforce 5-second non-blocking approval window after a key replacement.
+                // 3. Enforce 5-second non-blocking approval window after a genuine key replacement.
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
@@ -157,33 +201,35 @@ impl IdentityKeyStore for SignalDbStore {
                 }
                 Ok(true)
             }
-        }
+        })
     }
 
     async fn get_identity(
         &self,
         address: &ProtocolAddress,
     ) -> Result<Option<IdentityKey>, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let Some(row) = db.load_identity_key(address.name()) else {
-            return Ok(None);
-        };
-        let pub_key = PublicKey::deserialize(&row.public_key)?;
-        Ok(Some(IdentityKey::new(pub_key)))
+        self.with_db(|db| {
+            let Some(row) = db.load_identity_key(address.name()) else {
+                return Ok(None);
+            };
+            let pub_key = PublicKey::deserialize(&row.public_key)?;
+            Ok(Some(IdentityKey::new(pub_key)))
+        })
     }
 }
 
 #[async_trait(?Send)]
-impl SessionStore for SignalDbStore {
+impl<'a> SessionStore for SignalDbStoreRef<'a> {
     async fn load_session(
         &self,
         address: &ProtocolAddress,
     ) -> Result<Option<SessionRecord>, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let Some(blob) = db.load_session(&self.our_service_id, address.name(), u32::from(address.device_id())) else {
-            return Ok(None);
-        };
-        Ok(Some(SessionRecord::deserialize(&blob)?))
+        self.with_db(|db| {
+            let Some(blob) = db.load_session(&self.our_service_id, address.name(), u32::from(address.device_id())) else {
+                return Ok(None);
+            };
+            Ok(Some(SessionRecord::deserialize(&blob)?))
+        })
     }
 
     async fn store_session(
@@ -192,22 +238,24 @@ impl SessionStore for SignalDbStore {
         record: &SessionRecord,
     ) -> Result<(), SignalProtocolError> {
         let blob = record.serialize()?;
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.store_session(&self.our_service_id, address.name(), u32::from(address.device_id()), &blob)
-            .map_err(|e| SignalProtocolError::InvalidState("store_session", e.to_string()))?;
-        Ok(())
+        self.with_db(|db| {
+            db.store_session(&self.our_service_id, address.name(), u32::from(address.device_id()), &blob)
+                .map_err(|e| SignalProtocolError::InvalidState("store_session", e.to_string()))?;
+            Ok(())
+        })
     }
 }
 
 #[async_trait(?Send)]
-impl PreKeyStore for SignalDbStore {
+impl<'a> PreKeyStore for SignalDbStoreRef<'a> {
     async fn get_pre_key(&self, prekey_id: PreKeyId) -> Result<PreKeyRecord, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let (pub_b, priv_b) = db
-            .load_pre_key(&self.our_service_id, u32::from(prekey_id))
-            .ok_or(SignalProtocolError::InvalidPreKeyId)?;
-        let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
-        Ok(PreKeyRecord::new(prekey_id, &kp))
+        self.with_db(|db| {
+            let (pub_b, priv_b) = db
+                .load_pre_key(&self.our_service_id, u32::from(prekey_id))
+                .ok_or(SignalProtocolError::InvalidPreKeyId)?;
+            let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
+            Ok(PreKeyRecord::new(prekey_id, &kp))
+        })
     }
 
     async fn save_pre_key(
@@ -217,36 +265,39 @@ impl PreKeyStore for SignalDbStore {
     ) -> Result<(), SignalProtocolError> {
         let pub_b = record.public_key()?.serialize();
         let priv_b = record.private_key()?.serialize();
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.save_pre_key(&self.our_service_id, u32::from(prekey_id), &pub_b, &priv_b)
-            .map_err(|e| SignalProtocolError::InvalidState("save_pre_key", e.to_string()))?;
-        Ok(())
+        self.with_db(|db| {
+            db.save_pre_key(&self.our_service_id, u32::from(prekey_id), &pub_b, &priv_b)
+                .map_err(|e| SignalProtocolError::InvalidState("save_pre_key", e.to_string()))?;
+            Ok(())
+        })
     }
 
     async fn remove_pre_key(&mut self, prekey_id: PreKeyId) -> Result<(), SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let _ = db.remove_pre_key(&self.our_service_id, u32::from(prekey_id));
-        Ok(())
+        self.with_db(|db| {
+            let _ = db.remove_pre_key(&self.our_service_id, u32::from(prekey_id));
+            Ok(())
+        })
     }
 }
 
 #[async_trait(?Send)]
-impl SignedPreKeyStore for SignalDbStore {
+impl<'a> SignedPreKeyStore for SignalDbStoreRef<'a> {
     async fn get_signed_pre_key(
         &self,
         signed_prekey_id: SignedPreKeyId,
     ) -> Result<SignedPreKeyRecord, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let (created_at, pub_b, priv_b, sig) = db
-            .load_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id))
-            .ok_or(SignalProtocolError::InvalidSignedPreKeyId)?;
-        let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
-        Ok(SignedPreKeyRecord::new(
-            signed_prekey_id,
-            Timestamp::from_epoch_millis(created_at),
-            &kp,
-            &sig,
-        ))
+        self.with_db(|db| {
+            let (created_at, pub_b, priv_b, sig) = db
+                .load_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id))
+                .ok_or(SignalProtocolError::InvalidSignedPreKeyId)?;
+            let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
+            Ok(SignedPreKeyRecord::new(
+                signed_prekey_id,
+                Timestamp::from_epoch_millis(created_at),
+                &kp,
+                &sig,
+            ))
+        })
     }
 
     async fn save_signed_pre_key(
@@ -258,24 +309,26 @@ impl SignedPreKeyStore for SignalDbStore {
         let priv_b = record.private_key()?.serialize();
         let sig = record.signature()?;
         let ts = record.timestamp()?.epoch_millis();
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.save_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id), ts, &pub_b, &priv_b, &sig)
-            .map_err(|e| SignalProtocolError::InvalidState("save_signed_pre_key", e.to_string()))?;
-        Ok(())
+        self.with_db(|db| {
+            db.save_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id), ts, &pub_b, &priv_b, &sig)
+                .map_err(|e| SignalProtocolError::InvalidState("save_signed_pre_key", e.to_string()))?;
+            Ok(())
+        })
     }
 }
 
 #[async_trait(?Send)]
-impl KyberPreKeyStore for SignalDbStore {
+impl<'a> KyberPreKeyStore for SignalDbStoreRef<'a> {
     async fn get_kyber_pre_key(
         &self,
         kyber_prekey_id: KyberPreKeyId,
     ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let (serialized, _) = db
-            .load_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id))
-            .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
-        KyberPreKeyRecord::deserialize(&serialized)
+        self.with_db(|db| {
+            let (serialized, _) = db
+                .load_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id))
+                .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+            KyberPreKeyRecord::deserialize(&serialized)
+        })
     }
 
     async fn save_kyber_pre_key(
@@ -284,10 +337,11 @@ impl KyberPreKeyStore for SignalDbStore {
         record: &KyberPreKeyRecord,
     ) -> Result<(), SignalProtocolError> {
         let serialized = record.serialize()?;
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.save_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id), &serialized, false)
-            .map_err(|e| SignalProtocolError::InvalidState("save_kyber_pre_key", e.to_string()))?;
-        Ok(())
+        self.with_db(|db| {
+            db.save_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id), &serialized, false)
+                .map_err(|e| SignalProtocolError::InvalidState("save_kyber_pre_key", e.to_string()))?;
+            Ok(())
+        })
     }
 
     async fn mark_kyber_pre_key_used(
@@ -296,20 +350,21 @@ impl KyberPreKeyStore for SignalDbStore {
         ec_prekey_id: SignedPreKeyId,
         base_key: &PublicKey,
     ) -> Result<(), SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.mark_kyber_pre_key_used(
-            &self.our_service_id,
-            u32::from(kyber_prekey_id),
-            u32::from(ec_prekey_id),
-            &base_key.serialize(),
-        )
-        .map_err(|e| SignalProtocolError::InvalidState("mark_kyber_pre_key_used", e.to_string()))?;
-        Ok(())
+        self.with_db(|db| {
+            db.mark_kyber_pre_key_used(
+                &self.our_service_id,
+                u32::from(kyber_prekey_id),
+                u32::from(ec_prekey_id),
+                &base_key.serialize(),
+            )
+            .map_err(|e| SignalProtocolError::InvalidState("mark_kyber_pre_key_used", e.to_string()))?;
+            Ok(())
+        })
     }
 }
 
 #[async_trait(?Send)]
-impl SenderKeyStore for SignalDbStore {
+impl<'a> SenderKeyStore for SignalDbStoreRef<'a> {
     async fn store_sender_key(
         &mut self,
         sender: &ProtocolAddress,
@@ -317,16 +372,17 @@ impl SenderKeyStore for SignalDbStore {
         record: &SenderKeyRecord,
     ) -> Result<(), SignalProtocolError> {
         let data = record.serialize()?;
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.store_sender_key(
-            &self.our_service_id,
-            sender.name(),
-            u32::from(sender.device_id()),
-            &distribution_id.to_string(),
-            &data,
-        )
-        .map_err(|e| SignalProtocolError::InvalidState("store_sender_key", e.to_string()))?;
-        Ok(())
+        self.with_db(|db| {
+            db.store_sender_key(
+                &self.our_service_id,
+                sender.name(),
+                u32::from(sender.device_id()),
+                &distribution_id.to_string(),
+                &data,
+            )
+            .map_err(|e| SignalProtocolError::InvalidState("store_sender_key", e.to_string()))?;
+            Ok(())
+        })
     }
 
     async fn load_sender_key(
@@ -334,20 +390,21 @@ impl SenderKeyStore for SignalDbStore {
         sender: &ProtocolAddress,
         distribution_id: Uuid,
     ) -> Result<Option<SenderKeyRecord>, SignalProtocolError> {
-        let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let Some(data) = db.load_sender_key(
-            &self.our_service_id,
-            sender.name(),
-            u32::from(sender.device_id()),
-            &distribution_id.to_string(),
-        ) else {
-            return Ok(None);
-        };
-        Ok(Some(SenderKeyRecord::deserialize(&data)?))
+        self.with_db(|db| {
+            let Some(data) = db.load_sender_key(
+                &self.our_service_id,
+                sender.name(),
+                u32::from(sender.device_id()),
+                &distribution_id.to_string(),
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(SenderKeyRecord::deserialize(&data)?))
+        })
     }
 }
 
-impl ProtocolStore for SignalDbStore {}
+impl<'a> ProtocolStore for SignalDbStoreRef<'a> {}
 
 #[cfg(test)]
 mod tests {
@@ -365,20 +422,41 @@ mod tests {
         let peer_k1 = IdentityKeyPair::generate(&mut rand::rng());
         let peer_k2 = IdentityKeyPair::generate(&mut rand::rng());
         let peer_sid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let our_sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let addr = ProtocolAddress::new(peer_sid.to_owned(), DeviceId::new(1).unwrap());
+        let our_addr = ProtocolAddress::new(our_sid.to_owned(), DeviceId::new(1).unwrap());
 
         let mut store = SignalDbStore {
-            db: Arc::clone(&db),
-            our_service_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            db: DbHandle::Locked(Arc::clone(&db)),
+            our_service_id: our_sid.into(),
             identity_pair: local_pair,
             registration_id: 1,
         };
 
+        // Self identity check in BOTH directions rejects a spoofed self key!
+        assert!(store.is_trusted_identity(&our_addr, local_pair.identity_key(), Direction::Receiving).await.unwrap());
+        assert!(
+            !store.is_trusted_identity(&our_addr, peer_k1.identity_key(), Direction::Receiving).await.unwrap(),
+            "spoofed self identity key MUST be rejected even on Receiving"
+        );
+        assert!(
+            !store.is_trusted_identity(&our_addr, peer_k1.identity_key(), Direction::Sending).await.unwrap(),
+            "spoofed self identity key MUST be rejected on Sending"
+        );
+
         // TOFU: unknown peer is trusted on send and receive.
         assert!(store.is_trusted_identity(&addr, peer_k1.identity_key(), Direction::Sending).await.unwrap());
 
-        // Save K1 and mark verified == 1.
+        // Regression test (R4 C1 / H5): saving the SAME unchanged key repeatedly (e.g. multi-device
+        // encrypt or rapid back-to-back sends) MUST remain a no-op and MUST NOT trigger 5s rejection!
         store.save_identity(&addr, peer_k1.identity_key()).await.unwrap();
+        store.save_identity(&addr, peer_k1.identity_key()).await.unwrap();
+        assert!(
+            store.is_trusted_identity(&addr, peer_k1.identity_key(), Direction::Sending).await.unwrap(),
+            "saving an unchanged identity key must NEVER trigger 5-second nonblocking rejection"
+        );
+
+        // Mark verified == 1.
         db.lock().unwrap().set_verified_state(peer_sid, None, 1).unwrap();
         assert!(store.is_trusted_identity(&addr, peer_k1.identity_key(), Direction::Sending).await.unwrap());
         assert!(!store.is_trusted_identity(&addr, peer_k2.identity_key(), Direction::Sending).await.unwrap());

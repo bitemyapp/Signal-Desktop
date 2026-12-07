@@ -313,12 +313,19 @@ pub fn persist_linked_account(
     aci_keys: &GeneratedIdentityPreKeys,
     pni_keys: Option<&GeneratedIdentityPreKeys>,
 ) -> Result<(), CoreError> {
-    let previous_aci = db.account_credentials().map(|c| c.aci.clone());
-    let is_account_change = previous_aci
-        .as_deref()
-        .is_some_and(|prev| !prev.is_empty() && !prev.eq_ignore_ascii_case(&creds.aci));
-    if is_account_change {
-        log::warn!("Linking to a different Signal account — wiping previous account data");
+    // Match Signal-Desktop `ts/util/isRelinkingToSameAccount.std.ts` (`AccountManager.createAccount`):
+    // Read previous ACI / E164 independently of `account_credentials()` (which returns None on
+    // Desktop-unlinked profiles that kept `uuid_id`/`number_id` after removing password/keys!).
+    let (prev_aci, prev_e164, has_existing_history) = db.previous_account_identifiers();
+    let is_same_account = if let Some(ref paci) = prev_aci {
+        paci.eq_ignore_ascii_case(&creds.aci)
+    } else if let Some(ref pe164) = prev_e164 {
+        creds.e164.as_deref() == Some(pe164.as_str())
+    } else {
+        !has_existing_history
+    };
+    if !is_same_account {
+        log::warn!("Linking to a different Signal account — atomically wiping previous account data");
         db.clear_all_account_data_for_account_change()?;
     } else {
         db.clear_protocol_state_for_relink()?;

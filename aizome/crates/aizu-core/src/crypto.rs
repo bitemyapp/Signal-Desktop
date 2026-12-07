@@ -112,8 +112,7 @@ pub fn decrypt_attachment_v2(
     buf.truncate(plain_len);
 
     if let Some(sz) = expected_size
-        && sz > 0
-        && sz < buf.len()
+        && sz <= buf.len()
     {
         buf.truncate(sz);
     }
@@ -486,6 +485,13 @@ mod tests {
         let dec = decrypt_attachment_v2(&enc.ciphertext, &enc.keys, Some(&enc.digest), Some(payload.len()))
             .expect("decrypt valid attachment");
         assert_eq!(dec, payload);
+
+        // Empty (0-byte) attachment padded to 541 bytes must trim cleanly back to 0 bytes!
+        let enc_empty = encrypt_attachment_v2(&[]);
+        assert_eq!(log_pad_size(0), 541);
+        let dec_empty = decrypt_attachment_v2(&enc_empty.ciphertext, &enc_empty.keys, Some(&enc_empty.digest), Some(0))
+            .expect("decrypt empty attachment");
+        assert!(dec_empty.is_empty(), "empty CDN attachment must decrypt to 0 bytes, not 541 zero bytes");
 
         let mut bad = enc.ciphertext.clone();
         bad[IV_LEN] ^= 0x01;

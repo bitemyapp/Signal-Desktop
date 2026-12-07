@@ -172,7 +172,7 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
     // probe so there is ZERO TOCTOU window where another client could start and receive HTTP 4409.
     // If another client already holds the profile, stay strictly passive (zero auth WS, zero writes!).
     let verify_auth_lock = if !opts.offline_only && init.status == "linked" {
-        aizu_core::db::try_acquire_profile_writer_lock(&profile.path).ok()
+        aizu_core::db::try_acquire_profile_writer_lock_no_reclaim(&profile.path).ok()
     } else {
         None
     };
