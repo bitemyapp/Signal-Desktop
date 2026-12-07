@@ -1446,6 +1446,47 @@ impl SignalDb {
             .ok_or_else(|| core_err(format!("update_message_json: message {id} disappeared")))
     }
 
+    /// Convert stale outgoing messages left in `MessageStatus::Sending` by a previous interrupted
+    /// session (e.g., crash or kill mid-send) into retryable `Error` messages so they never remain
+    /// permanently stuck with a clock icon. Only touches rows older than `min_age_ms`.
+    pub fn mark_interrupted_sending_messages_as_failed(&self, min_age_ms: u64) -> Result<usize, CoreError> {
+        let cutoff = now_ms().saturating_sub(min_age_ms);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, json FROM messages \
+                 WHERE received_at IS NOT NULL AND received_at <= ?1 \
+                 ORDER BY received_at DESC LIMIT 500",
+            )
+            .map_err(|e| core_err(format!("scan interrupted sending: {e}")))?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([cutoff as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| core_err(format!("query interrupted sending: {e}")))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut recovered = 0usize;
+        for (id, raw_str) in rows {
+            let Ok(mut msg) = serde_json::from_str::<Value>(&raw_str) else {
+                continue;
+            };
+            if compute_message_status(&msg) != Some(MessageStatus::Sending) {
+                continue;
+            }
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert(
+                    "errors".into(),
+                    json!([{ "message": "Send was interrupted before completion — click Retry to resend" }]),
+                );
+            }
+            if self.update_message_json(&id, &msg, false).is_ok() {
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Insert a new message in Signal-Desktop's `messages` (and `message_attachments`)
     /// and update the parent conversation's preview & `active_at`.
     pub fn save_message(&self, msg: &Value, bump_unread: bool) -> Result<WireMessage, CoreError> {
@@ -4027,5 +4068,78 @@ mod tests {
         raw["sealedSender"] = json!(0);
         db.upsert_conversation_raw(&cid, &raw).expect("disable sealed sender");
         assert_eq!(db.contact_access_key(peer), None);
+    }
+
+    #[test]
+    fn interrupted_sending_messages_recover_to_retryable_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = SecretHexKey::parse("ee".repeat(32)).expect("key");
+        let db = SignalDb::open(dir.path(), &key).expect("open fresh db");
+        let cid = db.ensure_direct_conversation("11111111-1111-1111-1111-111111111111", None).expect("convo");
+
+        let old_ts = now_ms().saturating_sub(120_000);
+        let fresh_ts = now_ms();
+        // 1. Stale stuck Sending row -> should become Error with retryable text.
+        db.save_message(
+            &json!({
+                "id": "stuck-1",
+                "conversationId": cid,
+                "type": "outgoing",
+                "body": "test",
+                "sent_at": old_ts,
+                "timestamp": old_ts,
+                "received_at": old_ts,
+                "sent": false,
+            }),
+            false,
+        )
+        .expect("save stuck");
+        // 2. Fresh in-flight Sending row (<60s old) -> must NOT be touched.
+        db.save_message(
+            &json!({
+                "id": "inflight-1",
+                "conversationId": cid,
+                "type": "outgoing",
+                "body": "sending now",
+                "sent_at": fresh_ts,
+                "timestamp": fresh_ts,
+                "received_at": fresh_ts,
+                "sent": false,
+            }),
+            false,
+        )
+        .expect("save inflight");
+        // 3. Signal-Desktop sent message (sendStateByConversationId = Sent, sent omitted) -> must NOT be touched.
+        db.save_message(
+            &json!({
+                "id": "desktop-sent-1",
+                "conversationId": cid,
+                "type": "outgoing",
+                "body": "already sent",
+                "sent_at": old_ts,
+                "timestamp": old_ts,
+                "received_at": old_ts,
+                "sendStateByConversationId": {
+                    "c1": { "status": "Sent", "updatedTimestamp": old_ts }
+                }
+            }),
+            false,
+        )
+        .expect("save desktop sent");
+
+        let recovered = db
+            .mark_interrupted_sending_messages_as_failed(60_000)
+            .expect("recover");
+        assert_eq!(recovered, 1);
+
+        let m_stuck = db.get_message_by_id("stuck-1").unwrap().unwrap();
+        assert_eq!(m_stuck.status, Some(MessageStatus::Error));
+        assert!(m_stuck.error_text.as_deref().unwrap_or("").contains("interrupted"));
+
+        let m_inflight = db.get_message_by_id("inflight-1").unwrap().unwrap();
+        assert_eq!(m_inflight.status, Some(MessageStatus::Sending));
+
+        let m_sent = db.get_message_by_id("desktop-sent-1").unwrap().unwrap();
+        assert_eq!(m_sent.status, Some(MessageStatus::Sent));
     }
 }

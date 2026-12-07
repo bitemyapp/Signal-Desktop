@@ -86,6 +86,11 @@ impl NativeCore {
         offline_only: bool,
     ) -> Result<InitResult, CoreError> {
         let db = SignalDb::open(profile_dir, key)?;
+        if let Ok(n) = db.mark_interrupted_sending_messages_as_failed(60_000)
+            && n > 0
+        {
+            log::warn!("Recovered {n} interrupted outgoing message(s) stuck in Sending -> Retry");
+        }
         let creds = db.account_credentials();
         let linked = creds.is_some();
         let convos = db.list_conversations()?;
@@ -729,6 +734,15 @@ impl NativeCore {
     pub fn probe_calling_relays(&self) -> Result<String, CoreError> {
         let net = self.net()?;
         Ok(self.rt.block_on(async move { call::probe_calling_relays(&net).await }))
+    }
+
+    /// Read-only live probe for `--verify-core`: tests `UnauthenticatedChatConnection` (including
+    /// listener init from `rt.block_on`), Sealed Sender `SenderCertificate`, daily zkgroup group
+    /// auth credentials, and Group v2 Send Endorsements without sending any messages.
+    pub fn probe_sealed_sender_and_groups(&self) -> Result<String, CoreError> {
+        let net = self.net()?;
+        self.rt
+            .block_on(async move { net.probe_sealed_sender_and_groups().await })
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {

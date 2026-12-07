@@ -113,6 +113,45 @@ impl ChatListener for BridgeChatListener {
     }
 }
 
+struct UnauthChatListener {
+    slot: Arc<RwLock<Option<Arc<UnauthenticatedChatConnection>>>>,
+    conn_weak: std::sync::Weak<UnauthenticatedChatConnection>,
+    rt: tokio::runtime::Handle,
+}
+
+impl ChatListener for UnauthChatListener {
+    fn received_incoming_message(
+        &mut self,
+        _envelope: Bytes,
+        _timestamp: Timestamp,
+        ack: ServerMessageAck,
+    ) {
+        if let Some(send_ack) = ack.take() {
+            let _ = send_ack(http::StatusCode::OK);
+        }
+    }
+
+    fn received_queue_empty(&mut self) {}
+    fn received_alerts(&mut self, _alerts: Box<[String]>) {}
+    fn received_server_timestamp(&mut self, _timestamp: Timestamp) {}
+
+    fn connection_interrupted(&mut self, disconnect_cause: Option<BridgedError<SendError>>) {
+        log::debug!("unauthenticated chat connection interrupted: {disconnect_cause:?}");
+        let slot = Arc::clone(&self.slot);
+        let weak = self.conn_weak.clone();
+        self.rt.spawn(async move {
+            let mut guard = slot.write().await;
+            let matches = match (guard.as_ref(), weak.upgrade()) {
+                (Some(cur), Some(this)) => Arc::ptr_eq(cur, &this),
+                _ => false,
+            };
+            if matches {
+                guard.take();
+            }
+        });
+    }
+}
+
 /// Attachment descriptor passed to `SignalNet::send_text_message` (preserves original filenames on forward).
 #[derive(Clone, Debug)]
 pub struct OutboundAttachment {
@@ -251,6 +290,23 @@ impl SignalNet {
         .await
         .map_err(|e| core_err(format!("Unauthenticated Signal WebSocket connect failed: {e:?}")))?;
         let arc = Arc::new(unauth);
+        // `UnauthenticatedChatConnection::connect` returns `WaitingForListener` and panics on
+        // `as_typed()` unless `init_listener` is called first. Use `spawn_blocking` because
+        // `init_listener` calls `blocking_write()` and `get_unauth_conn` can be polled inside
+        // `rt.block_on(...)` from external `aizome-kit` worker threads where `block_in_place` panics.
+        let conn_for_init = Arc::clone(&arc);
+        let slot = Arc::clone(&self.unauth_conn);
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let conn_weak = Arc::downgrade(&conn_for_init);
+            conn_for_init.init_listener(Box::new(UnauthChatListener {
+                slot,
+                conn_weak,
+                rt,
+            }));
+        })
+        .await
+        .map_err(|e| core_err(format!("Unauthenticated chat listener init failed: {e}")))?;
         *self.unauth_conn.write().await = Some(Arc::clone(&arc));
         Ok(arc)
     }
@@ -3046,17 +3102,31 @@ impl SignalNet {
             let parsed_user = usernames::Username::new(trimmed)
                 .map_err(|e| core_err(format!("Invalid Signal username '{trimmed}': {e}")))?;
             let hash = parsed_user.hash();
-            let unauth = UnauthenticatedChatConnection::connect(
-                &self.cm,
-                LanguageList::parse(&["en"]).expect("valid language list"),
-            )
-            .await
-            .map_err(|e| core_err(format!("Connect for username lookup failed: {e:?}")))?;
-            let aci_opt = unauth
-                .as_typed(|c| Box::pin(async move { c.look_up_username_hash(&hash).await }))
-                .await
-                .map_err(|e| core_err(format!("Username lookup failed: {e:?}")))?;
-            let _ = unauth.disconnect().await;
+            let mut aci_opt = None;
+            let mut last_err = None;
+            for attempt in 0..2 {
+                let uconn = self.get_unauth_conn().await?;
+                match uconn
+                    .as_typed(|c| Box::pin(async move { c.look_up_username_hash(&hash).await }))
+                    .await
+                {
+                    Ok(found) => {
+                        aci_opt = found;
+                        last_err = None;
+                        break;
+                    }
+                    Err(RequestError::Disconnected(_) | RequestError::Timeout) if attempt == 0 => {
+                        self.reset_unauth_conn(&uconn).await;
+                    }
+                    Err(e) => {
+                        last_err = Some(core_err(format!("Username lookup failed: {e:?}")));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
             let aci = aci_opt
                 .ok_or_else(|| core_err(format!("No Signal account found for @{trimmed}")))?;
             let aci_str = aci.service_id_string();
@@ -4602,10 +4672,11 @@ impl SignalNet {
                     },
                 };
                 // If any previously distributed member left the group, rotate our Sender Key!
-                let member_removed = info
-                    .member_devices
-                    .iter()
-                    .any(|d| !recipient_set.contains(&normalize_service_id(&d.service_id)));
+                // Ignore entries for our own ACI (Signal-Desktop may track linked self devices).
+                let member_removed = info.member_devices.iter().any(|d| {
+                    let norm = normalize_service_id(&d.service_id);
+                    norm != our_norm && !recipient_set.contains(&norm)
+                });
                 // Also if our own SenderKeyRecord is missing from `senderKeys`, re-distribute.
                 let missing_own_key = db
                     .load_sender_key(&our_norm, &our_norm, creds.device_id, &info.distribution_id)
@@ -5067,6 +5138,97 @@ impl SignalNet {
 
         Err(core_err(
             "Group message exceeded multi-recipient reconciliation retries".into(),
+        ))
+    }
+
+    /// Live read-only readiness probe for `--verify-core` (sends ZERO messages to any peer/group):
+    /// exercises `UnauthenticatedChatConnection` (including listener init via `spawn_blocking`
+    /// from `rt.block_on`), Sealed Sender `SenderCertificate`, daily zkgroup `AuthCredentialWithPni`,
+    /// and Group v2 Send Endorsements + `GroupSendFullToken` construction.
+    pub async fn probe_sealed_sender_and_groups(&self) -> Result<String, CoreError> {
+        let creds = self
+            .creds
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("not linked".into()))?;
+
+        // 1. Live unauthenticated chat connection + harmless read-only RPC (`look_up_username_hash`).
+        let dummy_hash = [0u8; 32];
+        let uconn = self.get_unauth_conn().await?;
+        uconn
+            .as_typed(|c| Box::pin(async move { c.look_up_username_hash(&dummy_hash).await }))
+            .await
+            .map_err(|e| core_err(format!("unauth RPC probe failed: {e:?}")))?;
+
+        // 2. Live/cached Sealed Sender delivery certificate.
+        let _cert = self.get_sender_certificate(&creds).await?;
+
+        // 3. Live/cached daily zkgroup auth credential.
+        let server_pub_bytes = B64
+            .decode(crate::call::group::PROD_SERVER_PUBLIC_PARAMS_B64)
+            .map_err(|e| core_err(format!("Decode serverPublicParams: {e}")))?;
+        let server_pub: zkgroup::ServerPublicParams = zkgroup::deserialize(&server_pub_bytes)
+            .map_err(|_| core_err("Invalid Signal zkgroup serverPublicParams".into()))?;
+        let _auth_cred = self.fetch_today_group_auth_credential(&creds, &server_pub).await?;
+
+        // 4. Read-only Group v2 Send Endorsements + GroupSendFullToken probe on an active group.
+        let candidate_groups: Vec<(String, Value)> = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let mut out = Vec::new();
+            if let Ok(convos) = db.list_conversations() {
+                for c in convos {
+                    if c.kind != aizu_protocol::ConversationKind::Group || c.is_archived {
+                        continue;
+                    }
+                    if let Some(raw) = db.get_conversation_raw(&c.id)
+                        && !raw.get("left").and_then(Value::as_bool).unwrap_or(false)
+                        && decode_group_v2_master_key(&raw).is_some()
+                        && !extract_recipients(&raw, &creds.aci).is_empty()
+                    {
+                        out.push((c.id, raw));
+                        if out.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let mut endorsement_status = "none".to_owned();
+        if !candidate_groups.is_empty() {
+            let mut last_err = None;
+            for (cid, raw) in candidate_groups {
+                match self
+                    .get_or_fetch_group_send_endorsements(&creds, &cid, &raw, false)
+                    .await
+                {
+                    Ok(state) => {
+                        let endorsed_others: Vec<String> = extract_recipients(&raw, &creds.aci)
+                            .into_iter()
+                            .map(|s| normalize_service_id(&s))
+                            .filter(|s| state.has_member(s))
+                            .collect();
+                        if !endorsed_others.is_empty() {
+                            let _tok = state.build_token(&endorsed_others)?;
+                        }
+                        endorsement_status = format!("ok({}m)", state.members.len());
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(core_err(format!("group send endorsements probe failed: {err}")));
+            }
+        }
+
+        Ok(format!(
+            "unauth=ok cert=ok group_auth=ok endorsements={endorsement_status}"
         ))
     }
 

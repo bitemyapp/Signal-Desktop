@@ -233,13 +233,25 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
     } else {
         "offline".to_owned()
     };
+    let sealed_probe = if !opts.offline_only && init.status == "linked" {
+        match core.probe_sealed_sender_and_groups() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("verify-core: sealed/group send readiness probe failed: {e}");
+                core.shutdown();
+                return 10;
+            }
+        }
+    } else {
+        "offline".to_owned()
+    };
     let metrics = core.get_metrics().ok();
     let boot_ms = t0.elapsed().as_millis();
     let t_shut = Instant::now();
     core.shutdown();
     let shutdown_ms = t_shut.elapsed().as_millis();
     println!(
-        "Core OK: signal=v{} status={} socket={} conversations={} sample_msgs={} search_hits={} sample_img={} calling=[{}] rss={:.1} MiB anon={:.1} MiB boot={}ms shutdown={}ms",
+        "Core OK: signal=v{} status={} socket={} conversations={} sample_msgs={} search_hits={} sample_img={} calling=[{}] sealed=[{}] rss={:.1} MiB anon={:.1} MiB boot={}ms shutdown={}ms",
         init.signal_version,
         init.status,
         socket_label,
@@ -248,6 +260,7 @@ fn run_verify_core(opts: &LaunchOptions) -> i32 {
         search_hits,
         sample_image_status,
         calling_probe,
+        sealed_probe,
         metrics.as_ref().map_or(0.0, |m| m.rss_bytes as f64 / (1024.0 * 1024.0)),
         metrics.as_ref().map_or(0.0, |m| m.heap_used_bytes as f64 / (1024.0 * 1024.0)),
         boot_ms,
