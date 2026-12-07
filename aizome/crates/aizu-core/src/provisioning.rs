@@ -307,7 +307,7 @@ pub fn persist_linked_account(
     db.save_account_credentials(creds)?;
     persist_identity_prekeys(db, &creds.aci.to_lowercase(), aci_keys)?;
     if let (Some(pni), Some(pk)) = (&creds.pni, pni_keys) {
-        persist_identity_prekeys(db, &pni.to_lowercase(), pk)?;
+        persist_identity_prekeys(db, pni, pk)?;
     }
     Ok(())
 }

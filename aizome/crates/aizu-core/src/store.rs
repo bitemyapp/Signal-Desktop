@@ -15,7 +15,7 @@ use libsignal_protocol::{
 };
 use uuid::Uuid;
 
-use crate::db::{AccountCredentials, SignalDb};
+use crate::db::{AccountCredentials, SignalDb, normalize_service_id};
 
 /// Signal Protocol store bound to one local service ID (ACI or PNI) backed by `SignalDb`.
 #[derive(Clone)]
@@ -34,7 +34,7 @@ impl SignalDbStore {
             .map_err(|e| format!("deserialize ACI identity private key: {e}"))?;
         Ok(Self {
             db,
-            our_service_id: creds.aci.to_lowercase(),
+            our_service_id: normalize_service_id(&creds.aci),
             identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
             registration_id: creds.aci_registration_id,
         })
@@ -52,7 +52,7 @@ impl SignalDbStore {
                 .map_err(|e| format!("deserialize PNI identity private key: {e}"))?;
             Ok(Self {
                 db,
-                our_service_id: pni.to_lowercase(),
+                our_service_id: normalize_service_id(pni),
                 identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
                 registration_id: reg_id,
             })

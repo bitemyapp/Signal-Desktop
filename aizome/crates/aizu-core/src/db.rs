@@ -26,6 +26,26 @@ pub(crate) fn core_err(message: String) -> CoreError {
     }
 }
 
+/// Normalize a Signal ServiceId string matching official Signal-Desktop (`normalizeServiceId`):
+/// UUIDs are lowercased while a leading `PNI:` prefix is preserved in uppercase
+/// (required by Signal-Desktop `isPniString`/`QualifiedAddress` and `libsignal_core::ServiceId`).
+pub fn normalize_service_id(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("pni:") {
+        format!("PNI:{}", trimmed[4..].to_ascii_lowercase())
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Policy verdict for an incoming 1:1 call Offer before answering or revealing IP/ICE candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomingCallPolicy {
+    Allow,
+    Blocked,
+    NeedsPermission,
+}
+
 /// Account credentials & cryptographic identity loaded from Signal-Desktop's `items` table.
 #[derive(Clone)]
 pub struct AccountCredentials {
@@ -323,10 +343,10 @@ impl SignalDb {
         if aci_raw.is_empty() {
             return None;
         }
-        let aci = aci_raw.to_lowercase();
+        let aci = normalize_service_id(aci_raw);
         let device_id = dev_opt.unwrap_or(1);
         let password = self.get_item("password")?.as_str()?.to_owned();
-        let pni = self.get_item("pni").and_then(|v| v.as_str().map(|s| s.to_owned()));
+        let pni = self.get_item("pni").and_then(|v| v.as_str().map(normalize_service_id));
         let e164 = self
             .get_item("number_id")
             .and_then(|v| v.as_str().map(|s| split_encoded_id(s).0.to_owned()));
@@ -768,6 +788,38 @@ impl SignalDb {
         }
     }
 
+    pub fn incoming_call_policy(&self, source_sid: &str) -> IncomingCallPolicy {
+        let norm = normalize_service_id(source_sid);
+        // Check global blockedUuids list (Signal-Desktop `items` table) in addition to per-conversation flag.
+        if let Some(arr) = self.get_item("blockedUuids").and_then(|v| v.as_array().cloned())
+            && arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.eq_ignore_ascii_case(&norm))
+        {
+            return IncomingCallPolicy::Blocked;
+        }
+        let Some(cid) = self.find_conversation_id_by_service_id(&norm) else {
+            return IncomingCallPolicy::NeedsPermission;
+        };
+        let Some(convo) = self.get_conversation_raw(&cid) else {
+            return IncomingCallPolicy::NeedsPermission;
+        };
+        if convo.get("isBlocked").and_then(Value::as_bool) == Some(true) {
+            return IncomingCallPolicy::Blocked;
+        }
+        if convo.get("messageRequest").and_then(Value::as_bool) == Some(true) {
+            return IncomingCallPolicy::NeedsPermission;
+        }
+        if convo.get("profileSharing").and_then(Value::as_bool) == Some(false)
+            && convo.get("messageRequest").and_then(Value::as_bool) != Some(false)
+            && convo.get("active_at").is_none()
+        {
+            return IncomingCallPolicy::NeedsPermission;
+        }
+        IncomingCallPolicy::Allow
+    }
+
     pub fn ensure_direct_conversation(&self, service_id: &str, e164: Option<&str>) -> Result<String, CoreError> {
         if let Some(id) = self.find_conversation_id_by_service_id(service_id) {
             return Ok(id);
@@ -777,7 +829,7 @@ impl SignalDb {
         let obj = json!({
             "id": cid,
             "type": "private",
-            "serviceId": service_id.to_lowercase(),
+            "serviceId": normalize_service_id(service_id),
             "e164": e164,
             "active_at": now,
             "timestamp": now,
@@ -1619,21 +1671,22 @@ impl SignalDb {
     // -------------------------------------------------------------------------
 
     pub fn load_session(&self, our_sid: &str, remote_sid: &str, device_id: u32) -> Option<Vec<u8>> {
-        let our_lower = our_sid.to_lowercase();
-        let rem_lower = remote_sid.to_lowercase();
-        // Signal-Desktop's canonical schema (migration 88) uses `${ourServiceId}:${theirServiceId}.${deviceId}`.
+        let our_norm = normalize_service_id(our_sid);
+        let rem_norm = normalize_service_id(remote_sid);
+        // Signal-Desktop's canonical schema (migration 88) uses `${ourServiceId}:${theirServiceId}.${deviceId}`
+        // with uppercase `PNI:` prefix when applicable.
         // Order by rowid DESC so any newer session written before deduplication wins over a stale row.
-        let canonical = format!("{our_lower}:{rem_lower}.{device_id}");
-        let legacy_dot = format!("{our_lower}.{rem_lower}.{device_id}");
-        let legacy_short = format!("{rem_lower}.{device_id}");
+        let canonical = format!("{our_norm}:{rem_norm}.{device_id}");
+        let legacy_dot = format!("{our_norm}.{rem_norm}.{device_id}");
+        let legacy_short = format!("{rem_norm}.{device_id}");
         if let Ok(Some(blob)) = self
             .conn
             .query_row(
                 "SELECT record FROM sessions \
-                 WHERE id = ?1 OR id = ?2 OR id = ?3 \
+                 WHERE lower(id) = lower(?1) OR lower(id) = lower(?2) OR lower(id) = lower(?3) \
                     OR (lower(ourServiceId) = lower(?4) AND lower(serviceId) = lower(?5) AND deviceId = ?6) \
                  ORDER BY rowid DESC LIMIT 1",
-                params![canonical, legacy_dot, legacy_short, our_lower, rem_lower, device_id as i64],
+                params![canonical, legacy_dot, legacy_short, our_norm, rem_norm, device_id as i64],
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()
@@ -1650,31 +1703,49 @@ impl SignalDb {
         device_id: u32,
         record: &[u8],
     ) -> Result<(), CoreError> {
-        let our_lower = our_sid.to_lowercase();
-        let rem_lower = remote_sid.to_lowercase();
-        // Match Signal-Desktop's canonical primary key (`${ourServiceId}:${theirServiceId}.${deviceId}`)
-        // and purge any legacy dot-separated duplicate rows for the same address so ratchets never fork.
-        let qid = format!("{our_lower}:{rem_lower}.{device_id}");
-        let legacy_dot = format!("{our_lower}.{rem_lower}.{device_id}");
-        let legacy_short = format!("{rem_lower}.{device_id}");
+        let our_norm = normalize_service_id(our_sid);
+        let rem_norm = normalize_service_id(remote_sid);
+        // Match Signal-Desktop's canonical primary key (`${ourServiceId}:${theirServiceId}.${deviceId}`,
+        // preserving uppercase `PNI:`) and atomically purge any legacy/wrong-case duplicates in a SAVEPOINT.
+        let qid = format!("{our_norm}:{rem_norm}.{device_id}");
+        let legacy_dot = format!("{our_norm}.{rem_norm}.{device_id}");
+        let legacy_short = format!("{rem_norm}.{device_id}");
         let cid = self
-            .find_conversation_id_by_service_id(&rem_lower)
-            .unwrap_or_else(|| rem_lower.clone());
-        let _ = self.conn.execute(
-            "DELETE FROM sessions \
-             WHERE ((lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3) \
-                    OR id = ?5 OR id = ?6) \
-               AND id != ?4",
-            params![our_lower, rem_lower, device_id as i64, qid, legacy_dot, legacy_short],
-        );
+            .find_conversation_id_by_service_id(&rem_norm)
+            .unwrap_or_else(|| rem_norm.clone());
+
         self.conn
-            .execute(
+            .execute_batch("SAVEPOINT store_session_sp")
+            .map_err(|e| core_err(format!("store_session savepoint: {e}")))?;
+        let res: Result<(), rusqlite::Error> = (|| {
+            self.conn.execute(
+                "DELETE FROM sessions \
+                 WHERE ((lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3) \
+                        OR lower(id) = lower(?4) OR lower(id) = lower(?5) OR lower(id) = lower(?6)) \
+                   AND id != ?4",
+                params![our_norm, rem_norm, device_id as i64, qid, legacy_dot, legacy_short],
+            )?;
+            self.conn.execute(
                 "INSERT OR REPLACE INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![qid, our_lower, rem_lower, cid, device_id as i64, record],
-            )
-            .map_err(|e| core_err(format!("store_session: {e}")))?;
-        Ok(())
+                params![qid, our_norm, rem_norm, cid, device_id as i64, record],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT store_session_sp")
+                    .map_err(|e| core_err(format!("store_session release: {e}")))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT store_session_sp; RELEASE SAVEPOINT store_session_sp",
+                );
+                Err(core_err(format!("store_session: {e}")))
+            }
+        }
     }
 
     pub fn delete_session(&self, our_sid: &str, remote_sid: &str, device_id: u32) -> Result<(), CoreError> {
@@ -1720,7 +1791,7 @@ impl SignalDb {
     }
 
     pub fn save_identity_key(&self, service_id: &str, public_key: &[u8]) -> Result<bool, CoreError> {
-        let sid = service_id.to_lowercase();
+        let sid = normalize_service_id(service_id);
         let existing = self.load_identity_key(&sid);
         let replaced = existing.as_ref().is_some_and(|e| e.public_key != public_key);
         let now = now_ms() as i64;
@@ -1740,7 +1811,7 @@ impl SignalDb {
     }
 
     pub fn toggle_verified(&self, service_id: &str) -> Result<bool, CoreError> {
-        let sid = service_id.to_lowercase();
+        let sid = normalize_service_id(service_id);
         let mut row = self
             .load_identity_key(&sid)
             .ok_or_else(|| core_err(format!("No identity key stored for {sid}")))?;
@@ -1775,7 +1846,7 @@ impl SignalDb {
         identity_key: Option<&[u8]>,
         state: i32,
     ) -> Result<Option<String>, CoreError> {
-        let sid = service_id.to_lowercase();
+        let sid = normalize_service_id(service_id);
         let existing = self.load_identity_key(&sid);
         let pub_bytes = identity_key
             .filter(|b| !b.is_empty())
@@ -1856,7 +1927,7 @@ impl SignalDb {
     }
 
     pub fn load_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, Vec<u8>)> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
         let raw: String = self
             .conn
             .query_row(
@@ -1873,11 +1944,12 @@ impl SignalDb {
     }
 
     pub fn save_pre_key(&self, our_sid: &str, key_id: u32, pubk: &[u8], privk: &[u8]) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let our_norm = normalize_service_id(our_sid);
+        let id = format!("{our_norm}:{key_id}");
         let val = json!({
             "id": id,
             "keyId": key_id,
-            "ourUuid": our_sid.to_lowercase(),
+            "ourUuid": our_norm,
             "publicKey": B64.encode(pubk),
             "privateKey": B64.encode(privk),
             "createdAt": now_ms(),
@@ -1890,7 +1962,7 @@ impl SignalDb {
     }
 
     pub fn remove_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
         let _ = self
             .conn
             .execute("DELETE FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2", params![id, key_id.to_string()]);
@@ -1898,7 +1970,7 @@ impl SignalDb {
     }
 
     pub fn load_signed_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(u64, Vec<u8>, Vec<u8>, Vec<u8>)> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
         let raw: String = self
             .conn
             .query_row(
@@ -1925,11 +1997,12 @@ impl SignalDb {
         privk: &[u8],
         sig: &[u8],
     ) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let our_norm = normalize_service_id(our_sid);
+        let id = format!("{our_norm}:{key_id}");
         let val = json!({
             "id": id,
             "keyId": key_id,
-            "ourUuid": our_sid.to_lowercase(),
+            "ourUuid": our_norm,
             "created_at": created_at,
             "publicKey": B64.encode(pubk),
             "privateKey": B64.encode(privk),
@@ -1943,7 +2016,7 @@ impl SignalDb {
     }
 
     pub fn load_kyber_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, bool)> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
         let raw: String = self
             .conn
             .query_row(
@@ -1966,11 +2039,12 @@ impl SignalDb {
         serialized: &[u8],
         is_last_resort: bool,
     ) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let our_norm = normalize_service_id(our_sid);
+        let id = format!("{our_norm}:{key_id}");
         let val = json!({
             "id": id,
             "keyId": key_id,
-            "ourUuid": our_sid.to_lowercase(),
+            "ourUuid": our_norm,
             "serialized": B64.encode(serialized),
             "isLastResort": is_last_resort,
             "isConfirmed": true,
@@ -1990,7 +2064,7 @@ impl SignalDb {
         ec_prekey_id: u32,
         base_key: &[u8],
     ) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", our_sid.to_lowercase());
+        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
         if let Some((_, is_last_resort)) = self.load_kyber_pre_key(our_sid, key_id) {
             if is_last_resort {
                 if table_exists(&self.conn, "kyberPreKey_triples") {
@@ -3070,5 +3144,67 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(ids, vec![canonical]);
+    }
+
+    #[test]
+    fn pni_prefix_preserved_across_sessions_and_incoming_call_policy() {
+        assert_eq!(
+            normalize_service_id("pni:AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"),
+            "PNI:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        );
+        assert_eq!(
+            normalize_service_id("PNI:BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB"),
+            "PNI:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        );
+        assert_eq!(
+            normalize_service_id("CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC"),
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("ef".repeat(32)).expect("hex key");
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
+
+        let pni_upper = "PNI:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let pni_lower = "pni:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let peer = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        // Seed an old wrong-case lowercase pni session row.
+        db.conn
+            .execute(
+                "INSERT INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![format!("{pni_lower}:{peer}.1"), pni_lower, peer, peer, b"stale-pni".as_slice()],
+            )
+            .expect("insert lowercase pni");
+
+        // Storing normalizes to canonical uppercase PNI: and removes the wrong-case duplicate.
+        db.store_session(pni_lower, peer, 1, b"fresh-pni").expect("store pni session");
+        assert_eq!(db.load_session(pni_upper, peer, 1).as_deref(), Some(b"fresh-pni".as_slice()));
+
+        let stored_rows: Vec<(String, String)> = db
+            .conn
+            .prepare("SELECT id, ourServiceId FROM sessions WHERE lower(serviceId) = lower(?1)")
+            .expect("prepare")
+            .query_map([peer], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .flatten()
+            .collect();
+        assert_eq!(stored_rows, vec![(format!("{pni_upper}:{peer}.1"), pni_upper.to_owned())]);
+
+        // Incoming call policy: unknown -> NeedsPermission, accepted -> Allow, messageRequest -> NeedsPermission, blocked -> Blocked.
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::NeedsPermission);
+        let cid = db.ensure_direct_conversation(peer, None).expect("ensure convo");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Allow);
+
+        let mut raw = db.get_conversation_raw(&cid).expect("raw");
+        raw["messageRequest"] = json!(true);
+        db.upsert_conversation_raw(&cid, &raw).expect("mark request");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::NeedsPermission);
+
+        raw["messageRequest"] = json!(false);
+        raw["isBlocked"] = json!(true);
+        db.upsert_conversation_raw(&cid, &raw).expect("mark blocked");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Blocked);
     }
 }

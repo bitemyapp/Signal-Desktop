@@ -580,6 +580,27 @@ pub fn rtp_header_len(pkt: &[u8]) -> Result<usize, SrtpError> {
     Ok(len)
 }
 
+/// Extract the unpadded RTP payload slice from a decrypted RFC 3550 RTP packet.
+/// Strips trailing RFC 3550 padding when the P bit (`0x20`) is set, and returns
+/// `None` if the header or padding length is malformed.
+pub fn rtp_payload_slice(plain_rtp: &[u8]) -> Option<&[u8]> {
+    let hdr_len = rtp_header_len(plain_rtp).ok()?;
+    let has_padding = (plain_rtp[0] & 0x20) != 0;
+    let payload_end = if has_padding {
+        if plain_rtp.len() <= hdr_len {
+            return None;
+        }
+        let pad_len = *plain_rtp.last()? as usize;
+        if pad_len == 0 || hdr_len + pad_len > plain_rtp.len() {
+            return None;
+        }
+        plain_rtp.len() - pad_len
+    } else {
+        plain_rtp.len()
+    };
+    Some(&plain_rtp[hdr_len..payload_end])
+}
+
 /// RFC 7714 §8.1 12-byte GCM IV:
 /// `salt XOR (0x0000 || SSRC (4B) || ROC (4B) || SEQ (2B))`.
 fn build_srtp_gcm_iv(salt: &[u8; SRTP_SALT_LEN], ssrc: u32, roc: u32, seq: u16) -> [u8; 12] {
@@ -889,5 +910,31 @@ mod tests {
         assert_eq!(callee_srtp.recv.unprotect_rtp(&e1).expect("recv 1 across wrap"), p1);
         assert_eq!(callee_srtp.recv.unprotect_rtp(&e0).expect("recv 0 out-of-order"), p0);
         assert_eq!(callee_srtp.recv.unprotect_rtp(&e65534).expect("recv 65534 across ROC 1->0"), p65534);
+    }
+
+    #[test]
+    fn rtp_payload_slice_strips_rfc3550_padding_and_rejects_malformed() {
+        // 1. Unpadded packet returns full payload.
+        let unpadded = build_rtp_packet(102, false, 1, 960, 1002, b"opus-frame");
+        assert_eq!(rtp_payload_slice(&unpadded), Some(b"opus-frame".as_slice()));
+
+        // 2. Padded packet (P = 0x20) trims trailing padding bytes.
+        let mut padded = build_rtp_packet(102, false, 2, 1920, 1002, b"opus-frame\x00\x00\x00\x04");
+        padded[0] |= 0x20;
+        assert_eq!(rtp_payload_slice(&padded), Some(b"opus-frame".as_slice()));
+
+        // 3. Padding-only bandwidth probing packet returns empty payload slice.
+        let mut probe = build_rtp_packet(102, false, 3, 2880, 1002, &[0, 0, 0, 0, 5]);
+        probe[0] |= 0x20;
+        assert_eq!(rtp_payload_slice(&probe), Some([].as_slice()));
+
+        // 4. Zero pad_len or pad_len exceeding payload length is rejected.
+        let mut bad_zero = build_rtp_packet(102, false, 4, 3840, 1002, &[1, 2, 0]);
+        bad_zero[0] |= 0x20;
+        assert_eq!(rtp_payload_slice(&bad_zero), None);
+
+        let mut bad_over = build_rtp_packet(102, false, 5, 4800, 1002, &[1, 2, 10]);
+        bad_over[0] |= 0x20;
+        assert_eq!(rtp_payload_slice(&bad_over), None);
     }
 }

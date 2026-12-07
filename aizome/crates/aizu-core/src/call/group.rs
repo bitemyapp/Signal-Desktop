@@ -44,7 +44,7 @@ use crate::call::ice::{
 };
 use crate::call::srtp::{
     CallKeyPair, SrtpSession, build_rtcp_pli, build_rtp_packet, hkdf_sha256, is_rtcp_packet,
-    rtcp_contains_keyframe_request, rtp_header_len,
+    rtcp_contains_keyframe_request, rtp_payload_slice,
 };
 use crate::call::video::{
     CameraCapture, DEFAULT_VIDEO_BITRATE_KBPS, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_HEIGHT,
@@ -326,6 +326,7 @@ pub struct GroupCallContext {
     pub group_name: String,
     pub group_id_bytes: Vec<u8>,
     pub master_key: [u8; 32],
+    pub revision: u32,
     /// `(service_id, display_name)` for each member in the group.
     pub members: Vec<(String, String)>,
 }
@@ -437,6 +438,7 @@ pub enum GroupCallCmd {
         secret: [u8; 32],
     },
     RemoteLeaving {
+        sender_sid: String,
         demux_id: u32,
     },
     SetScreenSharing(bool),
@@ -909,20 +911,56 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     }
                 }
                 Some(GroupCallCmd::RemoteMediaKey { sender_sid, demux_id, ratchet_counter, secret }) => {
-                    frame_crypto.add_receive_secret(demux_id, ratchet_counter, secret);
-                    let display = args
+                    // Security: only accept E2EE MediaKeys from verified group members (or our own linked devices),
+                    // and never let one member overwrite a demux_id bound by the SFU to another member.
+                    let member_name = args
                         .group
                         .members
                         .iter()
                         .find(|(s, _)| s.eq_ignore_ascii_case(&sender_sid))
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| format!("Member #{demux_id}"));
+                        .map(|(_, n)| n.clone());
+                    let is_authorized = member_name.is_some()
+                        || sender_sid.eq_ignore_ascii_case(&args.creds.aci);
+                    if !is_authorized {
+                        log::warn!("ignoring group call MediaKey from non-member sender");
+                        continue;
+                    }
+                    if let Some(existing) = remotes.get(&demux_id)
+                        && let Some(owner) = existing.service_id.as_deref()
+                        && !owner.eq_ignore_ascii_case(&sender_sid)
+                    {
+                        log::warn!(
+                            "ignoring group call MediaKey for demux_id {demux_id} owned by another member"
+                        );
+                        continue;
+                    }
+                    frame_crypto.add_receive_secret(demux_id, ratchet_counter, secret);
+                    let display = member_name.unwrap_or_else(|| format!("Member #{demux_id}"));
                     remotes.entry(demux_id).or_insert_with(|| {
                         RemoteParticipantState::new(demux_id, Some(sender_sid), display)
                     });
                     emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                 }
-                Some(GroupCallCmd::RemoteLeaving { demux_id }) => {
+                Some(GroupCallCmd::RemoteLeaving { sender_sid, demux_id }) => {
+                    let is_member = args
+                        .group
+                        .members
+                        .iter()
+                        .any(|(s, _)| s.eq_ignore_ascii_case(&sender_sid))
+                        || sender_sid.eq_ignore_ascii_case(&args.creds.aci);
+                    if !is_member {
+                        log::warn!("ignoring group call Leaving from non-member sender");
+                        continue;
+                    }
+                    if let Some(existing) = remotes.get(&demux_id)
+                        && let Some(owner) = existing.service_id.as_deref()
+                        && !owner.eq_ignore_ascii_case(&sender_sid)
+                    {
+                        log::warn!(
+                            "ignoring group call Leaving for demux_id {demux_id} owned by another member"
+                        );
+                        continue;
+                    }
                     if remotes.remove(&demux_id).is_some() {
                         // Rotate our media send key forward for forward secrecy when a participant leaves!
                         let (next_r, next_s) = frame_crypto.advance_send_ratchet();
@@ -1179,13 +1217,16 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     continue;
                 }
                 let Ok(plain_rtp) = srtp.recv.unprotect_rtp(pkt) else { continue };
-                let Ok(hdr_len) = rtp_header_len(&plain_rtp) else { continue };
+                let Some(payload) = rtp_payload_slice(&plain_rtp) else { continue };
+                if payload.is_empty() {
+                    // RFC 3550 padding-only bandwidth probing packet.
+                    continue;
+                }
                 let pt = plain_rtp[1] & 0x7F;
                 let marker = (plain_rtp[1] & 0x80) != 0;
                 let seq = u16::from_be_bytes([plain_rtp[2], plain_rtp[3]]);
                 let ts = u32::from_be_bytes([plain_rtp[4], plain_rtp[5], plain_rtp[6], plain_rtp[7]]);
                 let ssrc = u32::from_be_bytes([plain_rtp[8], plain_rtp[9], plain_rtp[10], plain_rtp[11]]);
-                let payload = &plain_rtp[hdr_len..];
 
                 if pt == RTP_DATA_PT && ssrc == SFU_CONTROL_SSRC {
                     // SFU -> Device control message
@@ -1568,7 +1609,7 @@ async fn broadcast_group_call_update(
         content: Some(signalservice::content::Content::DataMessage(DataMessage {
             group_v2: Some(GroupContextV2 {
                 master_key: Some(group.master_key.to_vec()),
-                revision: Some(0),
+                revision: Some(group.revision),
                 ..Default::default()
             }),
             group_call_update: Some(GroupCallUpdate {
@@ -1584,7 +1625,7 @@ async fn broadcast_group_call_update(
         if sid.eq_ignore_ascii_case(&creds.aci) {
             continue;
         }
-        let _ = net.send_content_to_service_id(creds, sid, &content, ts, true, false).await;
+        let _ = net.send_content_to_service_id(creds, sid, &content, ts, false, false).await;
     }
 }
 

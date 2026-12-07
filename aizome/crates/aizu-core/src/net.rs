@@ -34,8 +34,8 @@ use libsignal_net_chat::api::RequestError;
 use libsignal_protocol::{
     CiphertextMessage, CiphertextMessageType, IdentityKey, PlaintextContent, PreKeyBundle,
     PreKeyId, PreKeySignalMessage, ProtocolAddress, PublicKey, SessionRecord, SignalMessage,
-    SignedPreKeyId, Timestamp, group_decrypt, kem, message_decrypt_prekey, message_decrypt_signal,
-    message_encrypt, process_prekey_bundle, sealed_sender_decrypt_to_usmc,
+    SignalProtocolError, SignedPreKeyId, Timestamp, group_decrypt, kem, message_decrypt_prekey,
+    message_decrypt_signal, message_encrypt, process_prekey_bundle, sealed_sender_decrypt_to_usmc,
 };
 use prost::Message as _;
 use serde::Deserialize;
@@ -46,7 +46,10 @@ use crate::call::{CallManager, IceRelay};
 use crate::crypto::{
     decrypt_attachment_v2, encrypt_attachment_v2, pad_message, unpad_message, write_local_attachment,
 };
-use crate::db::{AccountCredentials, AttachmentRecord, SignalDb, core_err, now_ms};
+use crate::db::{
+    AccountCredentials, AttachmentRecord, IncomingCallPolicy, SignalDb, core_err,
+    normalize_service_id, now_ms,
+};
 use crate::rich_text::{
     encode_outbound_rich_text, parse_contacts_sync_stream, proto_body_ranges_to_json,
 };
@@ -122,6 +125,7 @@ pub struct SignalNet {
     creds_notify: tokio::sync::Notify,
     link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     dem_rate_limit: Mutex<HashMap<(String, u32), Instant>>,
+    send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     prekey_upload_lock: tokio::sync::Mutex<()>,
     last_prekey_upload: Mutex<Option<Instant>>,
 }
@@ -167,9 +171,29 @@ impl SignalNet {
             creds_notify: tokio::sync::Notify::new(),
             link_cancel_tx: Mutex::new(None),
             dem_rate_limit: Mutex::new(HashMap::new()),
+            send_locks: Mutex::new(HashMap::new()),
             prekey_upload_lock: tokio::sync::Mutex::new(()),
             last_prekey_upload: Mutex::new(None),
         })
+    }
+
+    fn peer_send_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = normalize_service_id(sid);
+        if let Ok(mut map) = self.send_locks.lock() {
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        } else {
+            Arc::new(tokio::sync::Mutex::new(()))
+        }
+    }
+
+    pub fn incoming_call_policy(&self, source_sid: &str) -> IncomingCallPolicy {
+        let Ok(db) = self.db.lock() else {
+            return IncomingCallPolicy::NeedsPermission;
+        };
+        db.incoming_call_policy(source_sid)
     }
 
     pub fn calls(&self) -> &Arc<CallManager> {
@@ -214,6 +238,7 @@ impl SignalNet {
             .get_group_identifier()
             .to_vec();
 
+        let revision = convo.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32;
         let wire = db.get_conversation(conversation_id, true)?;
         let members: Vec<(String, String)> = wire
             .members
@@ -221,7 +246,7 @@ impl SignalNet {
             .into_iter()
             .filter_map(|m| {
                 let sid = m.aci.filter(|s| !s.is_empty())?;
-                Some((sid.to_lowercase(), m.name))
+                Some((normalize_service_id(&sid), m.name))
             })
             .collect();
 
@@ -230,6 +255,7 @@ impl SignalNet {
             group_name: wire.title,
             group_id_bytes,
             master_key,
+            revision,
             members,
         })
     }
@@ -404,8 +430,8 @@ impl SignalNet {
             .get("serviceId")
             .or_else(|| convo.get("aci"))
             .and_then(Value::as_str)
-            .ok_or_else(|| core_err("Contact missing Signal ACI".into()))?
-            .to_lowercase();
+            .map(normalize_service_id)
+            .ok_or_else(|| core_err("Contact missing Signal ACI".into()))?;
         let name = db
             .get_conversation(conversation_id, false)
             .map(|c| c.title)
@@ -436,7 +462,7 @@ impl SignalNet {
                 .get("serviceId")
                 .or_else(|| convo.get("aci"))
                 .and_then(Value::as_str)
-                .map(str::to_lowercase)
+                .map(normalize_service_id)
         };
         if let Some(sid) = sid_opt
             && let Some(conn) = self.auth_conn.read().await.clone()
@@ -811,6 +837,8 @@ impl SignalNet {
         let local_addr = ProtocolAddress::new(local_sid, local_dev);
 
         let mut failed_whisper_bytes: Option<Vec<u8>> = None;
+        let mut is_plaintext_content = env_type == 8;
+        let mut sealed_sender_cert_key: Option<(String, Vec<u8>)> = None;
         let plaintext_res: Result<Vec<u8>, String> = match env_type {
             // Envelope.Type.UNIDENTIFIED_SENDER = 6 (supports Whisper, PreKey, SenderKey/Group v2, Plaintext)
             6 => {
@@ -836,7 +864,9 @@ impl SignalNet {
                                 if !valid {
                                     Err("sealed sender certificate failed trust root validation".into())
                                 } else {
-                                    let sender_uuid = cert.sender_uuid().unwrap_or_default().to_lowercase();
+                                    let sender_uuid = normalize_service_id(
+                                        &cert.sender_uuid().unwrap_or_default(),
+                                    );
                                     let sender_dev = cert.sender_device_id().unwrap_or(DeviceId::new(1).unwrap());
                                     if sender_uuid.eq_ignore_ascii_case(&creds.aci)
                                         && u32::from(sender_dev) == creds.device_id
@@ -845,13 +875,11 @@ impl SignalNet {
                                     }
                                     source_sid = Some(sender_uuid.clone());
                                     source_device = u32::from(sender_dev);
-                                    // Ensure the sender's certified identity key is persisted in SQLite
-                                    // if we don't have it yet (needed for incoming call SRTP negotiation).
-                                    if let Ok(sender_key) = cert.key()
-                                        && let Ok(db) = self.db.lock()
-                                        && db.load_identity_key(&sender_uuid).is_none()
-                                    {
-                                        let _ = db.save_identity_key(&sender_uuid, &sender_key.serialize());
+                                    // Defer TOFU persistence of the certified identity key until AFTER
+                                    // inner cryptographic decryption succeeds (never for Plaintext).
+                                    if let Ok(sender_key) = cert.key() {
+                                        sealed_sender_cert_key =
+                                            Some((sender_uuid.clone(), sender_key.serialize().to_vec()));
                                     }
                                     let remote_addr = ProtocolAddress::new(sender_uuid, sender_dev);
                                     let mut sess_s = store.clone();
@@ -905,6 +933,7 @@ impl SignalNet {
                                                 .map_err(|e| format!("group_decrypt: {e}"))
                                         }
                                         Ok(CiphertextMessageType::Plaintext) => {
+                                            is_plaintext_content = true;
                                             PlaintextContent::try_from(contents)
                                                 .map(|p| p.body().to_vec())
                                                 .map_err(|e| format!("PlaintextContent parse: {e}"))
@@ -1044,21 +1073,35 @@ impl SignalNet {
             }
         };
 
-        let unpadded = unpad_message(&plaintext);
-        let Ok(content) = Content::decode(unpadded) else {
-            log::warn!("failed to decode Signal Content protobuf (len={})", unpadded.len());
+        // PlaintextContent (`env_type == 8` OR USMC `CiphertextMessageType::Plaintext`) is unpadded
+        // and unencrypted; never run `unpad_message` on it and strictly restrict it to DecryptionErrorMessage.
+        let payload_bytes: &[u8] = if is_plaintext_content {
+            &plaintext
+        } else {
+            unpad_message(&plaintext)
+        };
+        let Ok(content) = Content::decode(payload_bytes) else {
+            log::warn!("failed to decode Signal Content protobuf (len={})", payload_bytes.len());
             return;
         };
 
-        // Security: Envelope.Type.PLAINTEXT_CONTENT (8) is unencrypted and MUST ONLY carry
-        // DecryptionErrorMessage — never dispatch DataMessage, SyncMessage, or CallMessage from it.
-        if env_type == 8 {
+        if is_plaintext_content {
             if let Some(signalservice::content::Content::DecryptionErrorMessage(dem)) = content.content {
                 self.handle_decryption_error_message(creds, source_sid.as_deref(), source_device, dem);
             } else {
-                log::warn!("rejecting non-DecryptionErrorMessage payload inside PLAINTEXT_CONTENT envelope");
+                log::warn!(
+                    "rejecting non-DecryptionErrorMessage payload inside PlaintextContent envelope (env_type={env_type})"
+                );
             }
             return;
+        }
+
+        // Persist the Sealed Sender certificate's identity key only AFTER inner decryption succeeded.
+        if let Some((sender_uuid, key_bytes)) = sealed_sender_cert_key
+            && let Ok(db) = self.db.lock()
+            && db.load_identity_key(&sender_uuid).is_none()
+        {
+            let _ = db.save_identity_key(&sender_uuid, &key_bytes);
         }
 
         // Process SenderKeyDistributionMessage if present (for Group v2 sender keys).
@@ -1115,15 +1158,18 @@ impl SignalNet {
             }
             Some(signalservice::content::Content::CallMessage(call_msg)) => {
                 if let Some(sid) = source_sid {
-                    let this = Arc::clone(self);
-                    let calls = Arc::clone(&self.calls);
-                    let creds_c = creds.clone();
                     let age_ms = server_delivery_ts.saturating_sub(server_ts);
-                    tokio::spawn(async move {
-                        calls
-                            .handle_incoming_call_message(&this, &creds_c, &sid, source_device, call_msg, age_ms)
-                            .await;
-                    });
+                    // Synchronously enqueue/mutate call state in exact WebSocket arrival order
+                    // so burst IceUpdate / Hangup messages can never overtake Offer.
+                    self.calls.enqueue_incoming_call_message(
+                        Arc::clone(self),
+                        creds.clone(),
+                        sid,
+                        source_device,
+                        call_msg,
+                        age_ms,
+                        is_pni_dest,
+                    );
                 }
             }
             _ => {}
@@ -3413,25 +3459,31 @@ impl SignalNet {
         online_only: bool,
         urgent: bool,
     ) -> Result<(), CoreError> {
+        let target_norm = normalize_service_id(target_sid_str);
+        // Serialize encrypt -> send -> MismatchedDevices reconciliation per recipient so
+        // concurrent messages/ICE sends can never clobber each other's Double Ratchet or PreKey sessions.
+        let send_lock = self.peer_send_lock(&target_norm);
+        let _send_guard = send_lock.lock().await;
+
         let conn = self
             .auth_conn
             .read()
             .await
             .clone()
             .ok_or_else(|| core_err("Signal WebSocket is not connected".into()))?;
-        let target_sid = ServiceId::parse_from_service_id_string(target_sid_str)
-            .ok_or_else(|| core_err(format!("invalid target ServiceId: {target_sid_str}")))?;
+        let target_sid = ServiceId::parse_from_service_id_string(&target_norm)
+            .ok_or_else(|| core_err(format!("invalid target ServiceId: {target_norm}")))?;
 
         let padded = pad_message(&content.encode_to_vec());
 
-        let is_self = target_sid_str.eq_ignore_ascii_case(&creds.aci);
+        let is_self = target_norm.eq_ignore_ascii_case(&creds.aci);
 
         // Up to 3 attempts to reconcile MismatchedDeviceError (missing/stale/extra devices)
         // or refresh archived/unusable sessions that fail encryption.
         for _attempt in 0..3 {
             let mut device_ids = {
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                db.device_ids_for_service_id(&creds.aci, target_sid_str)
+                db.device_ids_for_service_id(&creds.aci, &target_norm)
             };
             if is_self {
                 device_ids.retain(|&d| d != creds.device_id);
@@ -3439,7 +3491,7 @@ impl SignalNet {
             if device_ids.is_empty() {
                 self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await?;
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                device_ids = db.device_ids_for_service_id(&creds.aci, target_sid_str);
+                device_ids = db.device_ids_for_service_id(&creds.aci, &target_norm);
                 if is_self {
                     device_ids.retain(|&d| d != creds.device_id);
                 }
@@ -3448,28 +3500,39 @@ impl SignalNet {
                 if is_self {
                     return Ok(());
                 }
-                return Err(core_err(format!("No active Signal devices found for {target_sid_str}")));
+                return Err(core_err(format!("No active Signal devices found for {target_norm}")));
             }
 
             let (mut messages, failed_devs) =
-                self.encrypt_for_devices_checked(creds, target_sid_str, &device_ids, &padded, timestamp)?;
+                self.encrypt_for_devices_checked(creds, &target_norm, &device_ids, &padded, timestamp)?;
             if !failed_devs.is_empty() {
                 // Re-fetch prekeys for any device whose session was archived/corrupted and re-encrypt.
+                // Propagate explicit safety-number (UntrustedIdentity) rejections immediately.
+                let mut retry_devs = Vec::new();
                 for dev_u32 in &failed_devs {
-                    let _ = self
+                    match self
                         .fetch_and_process_prekeys(&conn, creds, target_sid, &dev_u32.to_string())
-                        .await;
+                        .await
+                    {
+                        Ok(()) => retry_devs.push(*dev_u32),
+                        Err(e) if is_untrusted_identity_err(&e) => return Err(e),
+                        Err(e) => {
+                            log::warn!("prekey refresh for {target_norm}.{dev_u32} failed: {e}");
+                        }
+                    }
                 }
-                let (retry_msgs, _) =
-                    self.encrypt_for_devices_checked(creds, target_sid_str, &failed_devs, &padded, timestamp)?;
-                messages.extend(retry_msgs);
+                if !retry_devs.is_empty() {
+                    let (retry_msgs, _) =
+                        self.encrypt_for_devices_checked(creds, &target_norm, &retry_devs, &padded, timestamp)?;
+                    messages.extend(retry_msgs);
+                }
             }
             if messages.is_empty() {
                 if is_self {
                     return Ok(());
                 }
                 return Err(core_err(format!(
-                    "Failed to encrypt Signal message for any device of {target_sid_str}"
+                    "Failed to encrypt Signal message for any device of {target_norm}"
                 )));
             }
 
@@ -3500,10 +3563,14 @@ impl SignalNet {
         content: &Content,
         timestamp: u64,
     ) -> Result<(), CoreError> {
+        let self_norm = normalize_service_id(&creds.aci);
+        let send_lock = self.peer_send_lock(&self_norm);
+        let _send_guard = send_lock.lock().await;
+
         let Some(conn) = self.auth_conn.read().await.clone() else {
             return Ok(());
         };
-        let Some(self_sid) = ServiceId::parse_from_service_id_string(&creds.aci) else {
+        let Some(self_sid) = ServiceId::parse_from_service_id_string(&self_norm) else {
             return Ok(());
         };
         let padded = pad_message(&content.encode_to_vec());
@@ -3511,19 +3578,38 @@ impl SignalNet {
         for _attempt in 0..3 {
             let mut device_ids = {
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                db.device_ids_for_service_id(&creds.aci, &creds.aci)
+                db.device_ids_for_service_id(&creds.aci, &self_norm)
             };
             device_ids.retain(|&d| d != creds.device_id);
             if device_ids.is_empty() {
                 let _ = self.fetch_and_process_prekeys(&conn, creds, self_sid, "*").await;
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                device_ids = db.device_ids_for_service_id(&creds.aci, &creds.aci);
+                device_ids = db.device_ids_for_service_id(&creds.aci, &self_norm);
                 device_ids.retain(|&d| d != creds.device_id);
             }
             if device_ids.is_empty() {
                 return Ok(());
             }
-            let messages = self.encrypt_for_devices(creds, &creds.aci, &device_ids, &padded, timestamp)?;
+            let (mut messages, failed_devs) =
+                self.encrypt_for_devices_checked(creds, &self_norm, &device_ids, &padded, timestamp)?;
+            if !failed_devs.is_empty() {
+                let mut retry_devs = Vec::new();
+                for dev_u32 in &failed_devs {
+                    match self
+                        .fetch_and_process_prekeys(&conn, creds, self_sid, &dev_u32.to_string())
+                        .await
+                    {
+                        Ok(()) => retry_devs.push(*dev_u32),
+                        Err(e) if is_untrusted_identity_err(&e) => return Err(e),
+                        Err(e) => log::warn!("sync prekey refresh for self.{dev_u32} failed: {e}"),
+                    }
+                }
+                if !retry_devs.is_empty() {
+                    let (retry_msgs, _) =
+                        self.encrypt_for_devices_checked(creds, &self_norm, &retry_devs, &padded, timestamp)?;
+                    messages.extend(retry_msgs);
+                }
+            }
             if messages.is_empty() {
                 return Ok(());
             }
@@ -3542,18 +3628,6 @@ impl SignalNet {
         Ok(())
     }
 
-    fn encrypt_for_devices(
-        &self,
-        creds: &AccountCredentials,
-        target_sid: &str,
-        device_ids: &[u32],
-        padded: &[u8],
-        timestamp: u64,
-    ) -> Result<Vec<SingleOutboundUnsealedMessage<CiphertextMessage>>, CoreError> {
-        let (out, _) = self.encrypt_for_devices_checked(creds, target_sid, device_ids, padded, timestamp)?;
-        Ok(out)
-    }
-
     fn encrypt_for_devices_checked(
         &self,
         creds: &AccountCredentials,
@@ -3566,7 +3640,8 @@ impl SignalNet {
         let mut out = Vec::with_capacity(device_ids.len());
         let mut failed = Vec::new();
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
-        let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
+        let local_addr = ProtocolAddress::new(normalize_service_id(&creds.aci), local_dev);
+        let target_norm = normalize_service_id(target_sid);
         let now = SystemTime::now();
         let mut rng = rand::rng();
 
@@ -3574,7 +3649,7 @@ impl SignalNet {
             let Ok(dev) = DeviceId::try_from(dev_u32 as u8) else {
                 continue;
             };
-            let addr = ProtocolAddress::new(target_sid.to_lowercase(), dev);
+            let addr = ProtocolAddress::new(target_norm.clone(), dev);
             let mut sess_s = store.clone();
             let mut id_s = store.clone();
             let reg_id = match poll_ready_now(libsignal_protocol::SessionStore::load_session(&sess_s, &addr)) {
@@ -3604,8 +3679,14 @@ impl SignalNet {
                     registration_id: reg_id,
                     contents: ct,
                 }),
+                Err(SignalProtocolError::UntrustedIdentity(id_addr)) => {
+                    return Err(core_err(format!(
+                        "UntrustedIdentity: safety number changed for {} — verify identity before sending",
+                        id_addr.name()
+                    )));
+                }
                 Err(e) => {
-                    log::warn!("message_encrypt failed for {target_sid}.{dev_u32}: {e}");
+                    log::warn!("message_encrypt failed for {target_norm}.{dev_u32}: {e}");
                     failed.push(dev_u32);
                 }
             }
@@ -3629,7 +3710,11 @@ impl SignalNet {
         }
         for dev in mm.missing_devices.iter().chain(mm.stale_devices.iter()) {
             let dev_str = u32::from(*dev).to_string();
-            let _ = self.fetch_and_process_prekeys(conn, creds, target_sid, &dev_str).await;
+            match self.fetch_and_process_prekeys(conn, creds, target_sid, &dev_str).await {
+                Ok(()) => {}
+                Err(e) if is_untrusted_identity_err(&e) => return Err(e),
+                Err(e) => log::warn!("reconcile prekeys for {sid_str}.{dev_str} failed: {e}"),
+            }
         }
         Ok(())
     }
@@ -3679,7 +3764,8 @@ impl SignalNet {
             signature: String,
         }
 
-        let path = format!("/v2/keys/{}/{device_spec}", target_sid.service_id_string());
+        let sid_str = normalize_service_id(&target_sid.service_id_string());
+        let path = format!("/v2/keys/{sid_str}/{device_spec}");
         let req = chat::Request {
             method: Method::GET,
             path: path.parse().map_err(|e| core_err(format!("invalid keys path: {e}")))?,
@@ -3690,6 +3776,16 @@ impl SignalNet {
             .send(req, Duration::from_secs(15))
             .await
             .map_err(|e| core_err(format!("GET {path}: {e:?}")))?;
+        if resp.status == http::StatusCode::NOT_FOUND {
+            // Device was unlinked on the peer's account — prune our stale local session row
+            // so future sends don't repeatedly hit 404.
+            if let Ok(dev_id) = device_spec.parse::<u32>()
+                && let Ok(db) = self.db.lock()
+            {
+                let _ = db.delete_session(&creds.aci, &sid_str, dev_id);
+            }
+            return Err(core_err(format!("GET {path} returned HTTP 404")));
+        }
         if !resp.status.is_success() {
             return Err(core_err(format!("GET {path} returned HTTP {}", resp.status)));
         }
@@ -3704,9 +3800,8 @@ impl SignalNet {
             .map_err(|e| core_err(format!("invalid identity_key: {e}")))?;
 
         let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
-        let sid_str = target_sid.service_id_string();
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
-        let local_addr = ProtocolAddress::new(creds.aci.clone(), local_dev);
+        let local_addr = ProtocolAddress::new(normalize_service_id(&creds.aci), local_dev);
         let mut rng = rand::rng();
 
         for dev in parsed.devices {
@@ -3751,10 +3846,10 @@ impl SignalNet {
                 continue;
             };
 
-            let addr = ProtocolAddress::new(sid_str.to_lowercase(), device_id);
+            let addr = ProtocolAddress::new(sid_str.clone(), device_id);
             let mut sess_s = store.clone();
             let mut id_s = store.clone();
-            let _ = poll_ready_now(process_prekey_bundle(
+            match poll_ready_now(process_prekey_bundle(
                 &addr,
                 &local_addr,
                 &mut sess_s,
@@ -3762,7 +3857,18 @@ impl SignalNet {
                 &bundle,
                 SystemTime::now(),
                 &mut rng,
-            ));
+            )) {
+                Ok(()) => {}
+                Err(SignalProtocolError::UntrustedIdentity(id_addr)) => {
+                    return Err(core_err(format!(
+                        "UntrustedIdentity: safety number changed for {} — verify identity before sending",
+                        id_addr.name()
+                    )));
+                }
+                Err(e) => {
+                    log::warn!("process_prekey_bundle failed for {sid_str}.{}: {e}", dev.device_id);
+                }
+            }
         }
         Ok(())
     }
@@ -4318,15 +4424,22 @@ fn poll_ready_now<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+fn is_untrusted_identity_err(err: &CoreError) -> bool {
+    match err {
+        CoreError::Rpc { message, .. } => message.contains("UntrustedIdentity"),
+        _ => false,
+    }
+}
+
 fn extract_service_id(str_opt: Option<&str>, bin_opt: Option<&[u8]>) -> Option<String> {
     if let Some(s) = str_opt
         && !s.is_empty()
     {
-        return Some(s.to_lowercase());
+        return Some(normalize_service_id(s));
     }
     if let Some(b) = bin_opt {
         if let Some(sid) = ServiceId::parse_from_service_id_binary(b) {
-            return Some(sid.service_id_string().to_lowercase());
+            return Some(normalize_service_id(&sid.service_id_string()));
         }
         if b.len() == 16
             && let Ok(u) = uuid::Uuid::from_slice(b)
@@ -4381,7 +4494,7 @@ fn extract_recipients(convo_raw: &Value, our_aci: &str) -> Vec<String> {
                     .and_then(Value::as_str)
                     && !aci.eq_ignore_ascii_case(our_aci)
                 {
-                    out.push(aci.to_lowercase());
+                    out.push(normalize_service_id(aci));
                 }
             }
         }
@@ -4391,7 +4504,7 @@ fn extract_recipients(convo_raw: &Value, our_aci: &str) -> Vec<String> {
             .get("serviceId")
             .or_else(|| convo_raw.get("aci"))
             .and_then(Value::as_str)
-            .map(|s| vec![s.to_lowercase()])
+            .map(|s| vec![normalize_service_id(s)])
             .unwrap_or_default()
     }
 }
