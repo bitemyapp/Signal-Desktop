@@ -205,7 +205,19 @@ pub struct PendingEnvelopeRow {
     pub timestamp: u64,
     pub server_timestamp: u64,
     pub was_sealed: bool,
+    pub updated_pni: Option<String>,
     pub content_bytes: Vec<u8>,
+}
+
+/// Durably persisted outgoing payload entry in `aizu_send_log` for 24-hour DEM retry recovery across restarts.
+#[derive(Clone, Debug)]
+pub struct PersistedSendLogEntry {
+    pub message_id: String,
+    pub timestamp: u64,
+    pub conversation_id: String,
+    pub group_id_bytes: Option<Vec<u8>>,
+    pub content_bytes: Vec<u8>,
+    pub content_hint: i32,
 }
 
 /// Minimal conversation lookup index built on demand for resolving names & group members.
@@ -434,7 +446,42 @@ fn atomic_replace_symlink(target: &Path, dest: &Path) -> Result<(), CoreError> {
 }
 
 #[cfg(unix)]
-fn check_singleton_lock_conflict(profile_dir: &Path) -> Result<(), CoreError> {
+enum SingletonLockState {
+    Free,
+    /// Dead same-host PID with dead socket — eligible for safe rename-and-verify reclaim
+    /// when `allow_stale_reclaim` is true and no other Signal/Aizu process is active.
+    Stale { target: String },
+}
+
+#[cfg(unix)]
+fn any_other_signal_client_process_running() -> bool {
+    let our_pid = std::process::id();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return true; // Fail closed if /proc is unreadable.
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == our_pid {
+            continue;
+        }
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        if lower.contains("signal-desktop") || lower.contains("aizome-aizu") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn inspect_singleton_lock(profile_dir: &Path) -> Result<SingletonLockState, CoreError> {
     // 1. Live Chromium/Electron/Aizu socket listening on SingletonSocket is definitive proof of an active owner.
     if is_chromium_singleton_socket_alive(profile_dir) {
         return Err(core_err(format!(
@@ -444,7 +491,7 @@ fn check_singleton_lock_conflict(profile_dir: &Path) -> Result<(), CoreError> {
     }
     let singleton = profile_dir.join("SingletonLock");
     if fs::symlink_metadata(&singleton).is_err() {
-        return Ok(());
+        return Ok(SingletonLockState::Free);
     }
     let Ok(target) = fs::read_link(&singleton) else {
         return Err(core_err(format!(
@@ -507,19 +554,26 @@ fn check_singleton_lock_conflict(profile_dir: &Path) -> Result<(), CoreError> {
             )));
         }
     }
-    // Fail closed even on an apparent stale SingletonLock: POSIX has no atomic conditional unlink
-    // for symlinks, so automatically unlinking SingletonLock could race and displace a concurrently
-    // starting Signal-Desktop process. Require explicit cleanup after verifying no client is running.
-    Err(core_err(format!(
-        "Signal profile {} contains a leftover SingletonLock ({target_str}; process not active). Verify Signal-Desktop is not starting or running, then remove {} and retry.",
-        profile_dir.display(),
-        singleton.display()
-    )))
+    Ok(SingletonLockState::Stale {
+        target: target_str.to_owned(),
+    })
+}
+
+#[cfg(unix)]
+fn check_singleton_lock_conflict(profile_dir: &Path) -> Result<(), CoreError> {
+    match inspect_singleton_lock(profile_dir)? {
+        SingletonLockState::Free => Ok(()),
+        SingletonLockState::Stale { target, .. } => Err(core_err(format!(
+            "Signal profile {} contains a leftover SingletonLock ({target}; process not active).",
+            profile_dir.display()
+        ))),
+    }
 }
 
 pub struct SignalDb {
     conn: Connection,
     profile_dir: PathBuf,
+    temp_attachment_dir: Option<PathBuf>,
     has_message_attachments: bool,
     has_messages_fts: bool,
     message_cols: HashSet<String>,
@@ -532,17 +586,18 @@ pub struct SignalDb {
 }
 
 /// Acquire the exclusive bidirectional profile writer lock (`flock` + Chromium `ProcessSingleton`
-/// `SingletonLock`/`SingletonCookie`/`SingletonSocket` with `ACK` responder). Never blindly unlinks
-/// an existing `SingletonLock` pathname so a concurrently starting Signal-Desktop can never be displaced.
+/// `SingletonLock`/`SingletonCookie`/`SingletonSocket` with `ACK` responder), safely reclaiming
+/// verified-stale same-host locks left behind by crashed processes.
 pub fn try_acquire_profile_writer_lock(profile_dir: &Path) -> Result<ProfileWriterLock, CoreError> {
-    acquire_profile_writer_lock_inner(profile_dir)
+    acquire_profile_writer_lock_inner(profile_dir, true)
 }
 
-/// Non-reclaiming exclusive profile lock acquisition alias for `--verify-core`.
+/// Non-reclaiming exclusive profile lock acquisition for `--verify-core`: NEVER touches an
+/// existing `SingletonLock` pathname.
 pub fn try_acquire_profile_writer_lock_no_reclaim(
     profile_dir: &Path,
 ) -> Result<ProfileWriterLock, CoreError> {
-    acquire_profile_writer_lock_inner(profile_dir)
+    acquire_profile_writer_lock_inner(profile_dir, false)
 }
 
 /// Refuse concurrent writable access when Signal-Desktop or another writable Aizu process
@@ -550,10 +605,13 @@ pub fn try_acquire_profile_writer_lock_no_reclaim(
 /// (`SingletonLock` + `SingletonCookie` + `SingletonSocket` replying `b"ACK"`) so launching
 /// Signal-Desktop afterward cleanly exits as a second instance without touching SQLite!
 fn acquire_profile_writer_lock(profile_dir: &Path) -> Result<ProfileWriterLock, CoreError> {
-    acquire_profile_writer_lock_inner(profile_dir)
+    acquire_profile_writer_lock_inner(profile_dir, true)
 }
 
-fn acquire_profile_writer_lock_inner(profile_dir: &Path) -> Result<ProfileWriterLock, CoreError> {
+fn acquire_profile_writer_lock_inner(
+    profile_dir: &Path,
+    allow_stale_reclaim: bool,
+) -> Result<ProfileWriterLock, CoreError> {
     #[cfg(unix)]
     {
         use std::io::{Read as _, Write as _};
@@ -580,8 +638,15 @@ fn acquire_profile_writer_lock_inner(profile_dir: &Path) -> Result<ProfileWriter
             )));
         }
 
-        // 2. Check existing Electron/Chromium `SingletonSocket` and `SingletonLock`.
-        check_singleton_lock_conflict(profile_dir)?;
+        // 2. Inspect existing Electron/Chromium `SingletonSocket` and `SingletonLock`.
+        if let SingletonLockState::Stale { target, .. } = inspect_singleton_lock(profile_dir)?
+            && !allow_stale_reclaim
+        {
+            return Err(core_err(format!(
+                "Signal profile {} already has a leftover SingletonLock ({target}).",
+                profile_dir.display()
+            )));
+        }
 
         // 3. Prepare our private 0700 socket dir, bind `SingletonSocket`, and start the `ACK`
         //    responder BEFORE publishing `SingletonLock` so there is ZERO window where
@@ -651,8 +716,10 @@ fn acquire_profile_writer_lock_inner(profile_dir: &Path) -> Result<ProfileWriter
             }
         };
 
-        // 4. Atomically claim `SingletonLock` via `symlink` — NEVER blindly unlink an existing
-        //    `SingletonLock` pathname (eliminating stale-reclaim TOCTOU against a starting Desktop).
+        // 4. Atomically claim `SingletonLock` via `symlink`. If a verified-stale same-host lock
+        //    exists AND `allow_stale_reclaim` is enabled, reclaim it safely ONLY when no other
+        //    Signal-Desktop / Aizu process is active, using rename-then-verify-or-restore so a
+        //    concurrently starting Signal-Desktop lock is never silently discarded!
         let singleton_lock_path = profile_dir.join("SingletonLock");
         let our_host = local_hostname();
         let singleton_target = if our_host.is_empty() {
@@ -664,12 +731,81 @@ fn acquire_profile_writer_lock_inner(profile_dir: &Path) -> Result<ProfileWriter
         match symlink(&singleton_target, &singleton_lock_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
-                check_singleton_lock_conflict(profile_dir)?;
-                return Err(core_err(format!(
-                    "Signal profile {} already has an existing SingletonLock ({e}).",
-                    profile_dir.display()
-                )));
+                if !allow_stale_reclaim {
+                    stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                    return Err(core_err(format!(
+                        "Signal profile {} already has an existing SingletonLock ({e}).",
+                        profile_dir.display()
+                    )));
+                }
+                let stale_target = match inspect_singleton_lock(profile_dir) {
+                    Ok(SingletonLockState::Stale { target, .. }) => target,
+                    Ok(SingletonLockState::Free) => {
+                        // Disappeared between symlink and inspect; retry atomic symlink once.
+                        if let Err(e2) = symlink(&singleton_target, &singleton_lock_path) {
+                            stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                            return Err(core_err(format!(
+                                "Signal profile {} was claimed concurrently ({e2}).",
+                                profile_dir.display()
+                            )));
+                        }
+                        String::new()
+                    }
+                    Err(err) => {
+                        stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                        return Err(err);
+                    }
+                };
+                if !stale_target.is_empty() {
+                    // Never reclaim a stale lock while another Signal-Desktop / Aizu process is active
+                    // or if the lock symlink was modified within the last 2 seconds (startup window).
+                    let too_fresh = fs::symlink_metadata(&singleton_lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mt| std::time::SystemTime::now().duration_since(mt).ok())
+                        .is_some_and(|age| age < std::time::Duration::from_secs(2));
+                    if too_fresh || any_other_signal_client_process_running() {
+                        stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                        return Err(core_err(format!(
+                            "Signal profile {} has a recently modified or contested SingletonLock ({stale_target}); close any starting Signal client and retry.",
+                            profile_dir.display()
+                        )));
+                    }
+                    // Rename to a private temp name, verify its target STILL equals `stale_target`,
+                    // and restore immediately if another client replaced it right before `rename`!
+                    let quarantine = profile_dir.join(format!(
+                        ".aizu-reclaim-lock-{}-{}",
+                        std::process::id(),
+                        rand::random::<u64>()
+                    ));
+                    if let Err(re) = fs::rename(&singleton_lock_path, &quarantine) {
+                        stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                        return Err(core_err(format!(
+                            "Signal profile {} stale SingletonLock could not be reclaimed ({re}).",
+                            profile_dir.display()
+                        )));
+                    }
+                    let moved_target = fs::read_link(&quarantine)
+                        .ok()
+                        .and_then(|p| p.to_str().map(ToOwned::to_owned));
+                    if moved_target.as_deref() != Some(stale_target.as_str()) {
+                        // A concurrent process replaced SingletonLock just before rename — restore it!
+                        let _ = fs::rename(&quarantine, &singleton_lock_path);
+                        stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                        return Err(core_err(format!(
+                            "Signal profile {} was claimed concurrently by another Signal client.",
+                            profile_dir.display()
+                        )));
+                    }
+                    let _ = fs::remove_file(&quarantine);
+                    if let Err(e2) = symlink(&singleton_target, &singleton_lock_path) {
+                        stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
+                        return Err(core_err(format!(
+                            "Signal profile {} was claimed concurrently ({e2}).",
+                            profile_dir.display()
+                        )));
+                    }
+                }
             }
             Err(e) => {
                 stop_listener(&shutdown, &socket_target_path, &mut listener_thread);
@@ -721,6 +857,7 @@ fn acquire_profile_writer_lock_inner(profile_dir: &Path) -> Result<ProfileWriter
     }
     #[cfg(not(unix))]
     {
+        let _ = allow_stale_reclaim;
         let lock_path = profile_dir.join(".aizu-writer.lock");
         let file = fs::OpenOptions::new()
             .create(true)
@@ -829,6 +966,7 @@ impl SignalDb {
         let db = Self {
             conn,
             profile_dir: profile_dir.to_path_buf(),
+            temp_attachment_dir: None,
             has_message_attachments,
             has_messages_fts,
             message_cols,
@@ -885,6 +1023,7 @@ impl SignalDb {
         Ok(Self {
             conn,
             profile_dir: profile_dir.to_path_buf(),
+            temp_attachment_dir: None,
             has_message_attachments,
             has_messages_fts,
             message_cols,
@@ -903,10 +1042,40 @@ impl SignalDb {
         &self.profile_dir
     }
 
-    pub fn close_clean(&self) {
+    /// Register the session temporary directory holding decrypted plaintext media copies so
+    /// expiry, remote delete, local delete, and view-once erasure immediately unlink them!
+    pub fn set_temp_attachment_dir(&mut self, dir: PathBuf) {
+        self.temp_attachment_dir = Some(dir);
+    }
+
+    /// Unlink any decrypted plaintext temp media files (`att-<sanitized_id>-*`) written for `message_id`.
+    pub fn unlink_temp_media_for_message(&self, message_id: &str) {
+        let Some(ref dir) = self.temp_attachment_dir else {
+            return;
+        };
+        let sanitized: String = message_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let prefix = format!("att-{sanitized}-");
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with(&prefix)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Deterministically checkpoint SQLCipher WAL and release the exclusive profile writer lock
+    /// (`SingletonLock`/`SingletonCookie`/`SingletonSocket`/`.aizu-writer.lock`) on clean shutdown.
+    pub fn close_clean(&mut self) {
         if !self.read_only {
             let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
         }
+        self._writer_lock = None;
     }
 
     // -------------------------------------------------------------------------
@@ -1149,7 +1318,8 @@ impl SignalDb {
     }
 
     /// Clear stale protocol state (sessions, sender keys, prekeys, endorsements) before saving a
-    /// freshly re-linked device for the SAME account.
+    /// freshly re-linked device for the SAME account. Preserves `aizu_pending_envelopes` and early
+    /// marker tables because already-ACKed decrypted messages for the SAME account cannot be redelivered!
     pub fn clear_protocol_state_for_relink(&self) -> Result<(), CoreError> {
         if self.read_only {
             return Err(core_err("Cannot clear protocol state on read-only DB".into()));
@@ -1160,9 +1330,9 @@ impl SignalDb {
             "preKeys",
             "signedPreKeys",
             "kyberPreKeys",
+            "kyberPreKey_triples",
             "groupSendCombinedEndorsement",
             "groupSendMemberEndorsement",
-            "aizu_pending_envelopes",
         ] {
             if table_exists(&self.conn, table) {
                 let sql = format!("DELETE FROM {table}");
@@ -1171,6 +1341,26 @@ impl SignalDb {
                     .map_err(|e| core_err(format!("clear {table} on relink: {e}")))?;
             }
         }
+        Ok(())
+    }
+
+    /// Remove stale prekey material owned by a previous PNI (`PNI:<uuid>`) when processing
+    /// `SyncMessage::PniChangeNumber`, matching Signal-Desktop `removeOurOldPni` + `setPni`.
+    pub fn remove_our_old_pni(&self, old_pni: &str) -> Result<(), CoreError> {
+        if self.read_only {
+            return Err(core_err("Cannot remove old PNI keys on read-only DB".into()));
+        }
+        let norm = normalize_service_id(old_pni);
+        let pattern = format!("{norm}:%");
+        for table in ["preKeys", "signedPreKeys", "kyberPreKeys", "kyberPreKey_triples"] {
+            if table_exists(&self.conn, table) {
+                let sql = format!("DELETE FROM {table} WHERE lower(id) LIKE lower(?1)");
+                self.conn
+                    .execute(&sql, [&pattern])
+                    .map_err(|e| core_err(format!("remove old PNI from {table}: {e}")))?;
+            }
+        }
+        let _ = self.remove_item("groupCredentials");
         Ok(())
     }
 
@@ -1230,9 +1420,9 @@ impl SignalDb {
         }
     }
 
-    /// Full atomic wipe when linking a DIFFERENT Signal account onto an existing profile directory
-    /// (matching Signal-Desktop `ts/sql/Server.node.ts:8842-8901` `removeAll()`).
-    pub fn clear_all_account_data_for_account_change(&self) -> Result<(), CoreError> {
+    /// SQL-only account wipe (called inside an outer crash-atomic savepoint so on-disk media
+    /// directories are only deleted AFTER SQLite commits!).
+    pub fn clear_all_account_data_sql_only(&self) -> Result<(), CoreError> {
         if self.read_only {
             return Err(core_err("Cannot wipe account data on read-only DB".into()));
         }
@@ -1252,6 +1442,7 @@ impl SignalDb {
                 "customChatColors",
                 "defunctCallLinks",
                 "donationReceipts",
+                "edited_messages",
                 "favorite_stickers",
                 "groupCallRingCancellations",
                 "groupSendCombinedEndorsement",
@@ -1292,6 +1483,8 @@ impl SignalDb {
                 "aizu_pending_envelopes",
                 "aizu_early_view_once_opens",
                 "aizu_early_deletes",
+                "aizu_early_read_syncs",
+                "aizu_send_log",
             ] {
                 if table_exists(&self.conn, table) {
                     let sql = format!("DELETE FROM {table}");
@@ -1306,13 +1499,34 @@ impl SignalDb {
                     .execute("INSERT OR IGNORE INTO account (id) VALUES (1)", []);
             }
             Ok(())
-        })?;
+        })
+    }
+
+    /// Remove on-disk attachment/sticker directories after a different-account wipe has committed.
+    pub fn remove_account_media_dirs(&self) {
+        if self.read_only {
+            return;
+        }
         for subdir in ["attachments.noindex", "stickers.noindex"] {
             let dir = self.profile_dir.join(subdir);
             if dir.is_dir() {
                 let _ = fs::remove_dir_all(&dir);
             }
         }
+        if let Some(ref td) = self.temp_attachment_dir
+            && let Ok(entries) = fs::read_dir(td)
+        {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Full atomic wipe when linking a DIFFERENT Signal account onto an existing profile directory
+    /// (matching Signal-Desktop `ts/sql/Server.node.ts:8842-8901` `removeAll()`).
+    pub fn clear_all_account_data_for_account_change(&self) -> Result<(), CoreError> {
+        self.clear_all_account_data_sql_only()?;
+        self.remove_account_media_dirs();
         Ok(())
     }
 
@@ -1328,30 +1542,57 @@ impl SignalDb {
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS aizu_pending_envelopes (
                     id TEXT PRIMARY KEY NOT NULL,
+                    owner_aci TEXT NOT NULL DEFAULT '',
                     source_sid TEXT,
                     source_device INTEGER NOT NULL,
                     timestamp INTEGER NOT NULL,
                     server_timestamp INTEGER NOT NULL,
                     was_sealed INTEGER NOT NULL,
+                    updated_pni TEXT,
                     content_bytes BLOB NOT NULL,
                     created_at INTEGER NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_retry_at INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS aizu_early_view_once_opens (
+                    owner_aci TEXT NOT NULL DEFAULT '',
                     sender_sid TEXT NOT NULL,
                     sent_at INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY (sender_sid, sent_at)
                 );
                 CREATE TABLE IF NOT EXISTS aizu_early_deletes (
+                    owner_aci TEXT NOT NULL DEFAULT '',
                     conversation_id TEXT NOT NULL,
                     sender_sid TEXT NOT NULL,
                     target_sent_at INTEGER NOT NULL,
                     deleted_at INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY (conversation_id, sender_sid, target_sent_at)
-                );",
+                );
+                CREATE TABLE IF NOT EXISTS aizu_early_read_syncs (
+                    owner_aci TEXT NOT NULL,
+                    sender_sid TEXT NOT NULL,
+                    sent_at INTEGER NOT NULL,
+                    read_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (owner_aci, sender_sid, sent_at)
+                );
+                CREATE TABLE IF NOT EXISTS aizu_send_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_aci TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    group_id_b64 TEXT,
+                    content_bytes BLOB NOT NULL,
+                    content_hint INTEGER NOT NULL,
+                    recipients_json TEXT NOT NULL,
+                    resend_counts_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS aizu_send_log_ts ON aizu_send_log (owner_aci, timestamp);
+                CREATE INDEX IF NOT EXISTS aizu_send_log_mid ON aizu_send_log (message_id);",
             )
             .map_err(|e| core_err(format!("ensure aizu aux tables: {e}")))?;
         let cols = table_columns(&self.conn, "aizu_pending_envelopes");
@@ -1365,40 +1606,86 @@ impl SignalDb {
                 .conn
                 .execute("ALTER TABLE aizu_pending_envelopes ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0", []);
         }
+        if !cols.contains("owner_aci") {
+            let _ = self
+                .conn
+                .execute("ALTER TABLE aizu_pending_envelopes ADD COLUMN owner_aci TEXT NOT NULL DEFAULT ''", []);
+        }
+        if !cols.contains("updated_pni") {
+            let _ = self
+                .conn
+                .execute("ALTER TABLE aizu_pending_envelopes ADD COLUMN updated_pni TEXT", []);
+        }
+        if !table_columns(&self.conn, "aizu_early_view_once_opens").contains("owner_aci") {
+            let _ = self.conn.execute(
+                "ALTER TABLE aizu_early_view_once_opens ADD COLUMN owner_aci TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
+        if !table_columns(&self.conn, "aizu_early_deletes").contains("owner_aci") {
+            let _ = self.conn.execute(
+                "ALTER TABLE aizu_early_deletes ADD COLUMN owner_aci TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
         Ok(())
     }
 
-    /// Durably persist a decrypted Signal `Content` protobuf inside the caller's atomic decrypt
-    /// savepoint so a crash or transient group-refresh/storage failure NEVER loses the message!
+    /// Durably persist a decrypted Signal `Content` protobuf tagged with `owner_aci` inside the
+    /// caller's atomic decrypt savepoint so a crash or transient error NEVER loses the message,
+    /// AND a Desktop account-change wipe can NEVER replay account A's rows into account B!
+    #[allow(clippy::too_many_arguments)]
     pub fn store_pending_envelope(
         &self,
+        owner_aci: &str,
         source_sid: Option<&str>,
         source_device: u32,
         timestamp: u64,
         server_timestamp: u64,
         was_sealed: bool,
+        updated_pni: Option<&str>,
         content_bytes: &[u8],
     ) -> Result<String, CoreError> {
         let id = uuid::Uuid::new_v4().to_string();
+        let owner_norm = normalize_service_id(owner_aci);
         let now = now_ms() as i64;
         self.conn
             .execute(
                 "INSERT INTO aizu_pending_envelopes
-                 (id, source_sid, source_device, timestamp, server_timestamp, was_sealed, content_bytes, created_at, attempts, next_retry_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0)",
+                 (id, owner_aci, source_sid, source_device, timestamp, server_timestamp, was_sealed, updated_pni, content_bytes, created_at, attempts, next_retry_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)",
                 params![
                     &id,
+                    &owner_norm,
                     source_sid.map(normalize_service_id),
                     source_device as i64,
                     timestamp as i64,
                     server_timestamp as i64,
                     if was_sealed { 1i64 } else { 0i64 },
+                    updated_pni,
                     content_bytes,
                     now,
                 ],
             )
             .map_err(|e| core_err(format!("store_pending_envelope: {e}")))?;
         Ok(id)
+    }
+
+    pub fn pending_envelope_exists(&self, id: &str, owner_aci: &str) -> bool {
+        if !table_exists(&self.conn, "aizu_pending_envelopes") {
+            return false;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        self.conn
+            .query_row(
+                "SELECT 1 FROM aizu_pending_envelopes WHERE id = ?1 AND lower(owner_aci) = lower(?2)",
+                params![id, &owner_norm],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     pub fn delete_pending_envelope(&self, id: &str) {
@@ -1440,25 +1727,34 @@ impl SignalDb {
         );
     }
 
-    /// Load up to `limit` due pending decrypted envelopes (`next_retry_at <= now`), pruning rows >7 days old.
-    pub fn load_due_pending_envelopes(&self, now: u64, limit: usize) -> Vec<PendingEnvelopeRow> {
-        if !table_exists(&self.conn, "aizu_pending_envelopes") {
+    /// Load up to `limit` due pending decrypted envelopes belonging strictly to `owner_aci`,
+    /// pruning expired (>7d) rows AND immediately purging rows belonging to any OTHER account
+    /// (defending against Signal-Desktop relinking a different account without wiping `aizu_*` tables!).
+    pub fn load_due_pending_envelopes(
+        &self,
+        owner_aci: &str,
+        now: u64,
+        limit: usize,
+    ) -> Vec<PendingEnvelopeRow> {
+        if !table_exists(&self.conn, "aizu_pending_envelopes") || owner_aci.is_empty() {
             return Vec::new();
         }
+        let owner_norm = normalize_service_id(owner_aci);
         let cutoff = now.saturating_sub(7 * 24 * 3600 * 1000) as i64;
         if !self.read_only {
-            let _ = self
-                .conn
-                .execute("DELETE FROM aizu_pending_envelopes WHERE created_at < ?1", [cutoff]);
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_pending_envelopes WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
+                params![cutoff, &owner_norm],
+            );
         }
         let mut out = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, source_sid, source_device, timestamp, server_timestamp, was_sealed, content_bytes
+            "SELECT id, source_sid, source_device, timestamp, server_timestamp, was_sealed, updated_pni, content_bytes
              FROM aizu_pending_envelopes
-             WHERE next_retry_at <= ?1
+             WHERE lower(owner_aci) = lower(?1) AND next_retry_at <= ?2
              ORDER BY next_retry_at ASC, created_at ASC
-             LIMIT ?2",
-        ) && let Ok(rows) = stmt.query_map(params![now as i64, limit as i64], |r| {
+             LIMIT ?3",
+        ) && let Ok(rows) = stmt.query_map(params![&owner_norm, now as i64, limit as i64], |r| {
             Ok(PendingEnvelopeRow {
                 id: r.get(0)?,
                 source_sid: r.get(1)?,
@@ -1466,7 +1762,8 @@ impl SignalDb {
                 timestamp: r.get::<_, i64>(3)?.max(0) as u64,
                 server_timestamp: r.get::<_, i64>(4)?.max(0) as u64,
                 was_sealed: r.get::<_, i64>(5)? != 0,
-                content_bytes: r.get(6)?,
+                updated_pni: r.get(6)?,
+                content_bytes: r.get(7)?,
             })
         }) {
             for row in rows.flatten() {
@@ -1476,27 +1773,30 @@ impl SignalDb {
         out
     }
 
-    /// Record an early delete-for-everyone that arrived before its target message (e.g. while
-    /// the original message was queued in `aizu_pending_envelopes` awaiting group state).
+    /// Record an early delete-for-everyone scoped to `owner_aci`.
     pub fn record_early_delete(
         &self,
+        owner_aci: &str,
         conversation_id: &str,
         sender_sid: &str,
         target_sent_at: u64,
         deleted_at: u64,
     ) {
-        if self.read_only || target_sent_at == 0 || self.ensure_aizu_aux_tables().is_err() {
+        if self.read_only || target_sent_at == 0 || !table_exists(&self.conn, "aizu_early_deletes") {
             return;
         }
+        let owner_norm = normalize_service_id(owner_aci);
         let norm = normalize_service_id(sender_sid);
         let cutoff = now_ms().saturating_sub(30 * 24 * 3600 * 1000) as i64;
-        let _ = self
-            .conn
-            .execute("DELETE FROM aizu_early_deletes WHERE created_at < ?1", [cutoff]);
         let _ = self.conn.execute(
-            "INSERT OR REPLACE INTO aizu_early_deletes (conversation_id, sender_sid, target_sent_at, deleted_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "DELETE FROM aizu_early_deletes WHERE created_at < ?1 OR (owner_aci != '' AND lower(owner_aci) != lower(?2))",
+            params![cutoff, &owner_norm],
+        );
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO aizu_early_deletes (owner_aci, conversation_id, sender_sid, target_sent_at, deleted_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
+                &owner_norm,
                 conversation_id,
                 &norm,
                 target_sent_at as i64,
@@ -1506,9 +1806,10 @@ impl SignalDb {
         );
     }
 
-    /// Check and consume a buffered early delete-for-everyone for `(conversation_id, sender_sid, sent_at)`.
+    /// Check and consume a buffered early delete-for-everyone for `(owner_aci, conversation_id, sender_sid, sent_at)`.
     pub fn consume_early_delete(
         &self,
+        owner_aci: &str,
         conversation_id: &str,
         sender_sid: &str,
         sent_at: u64,
@@ -1516,13 +1817,14 @@ impl SignalDb {
         if self.read_only || sent_at == 0 || !table_exists(&self.conn, "aizu_early_deletes") {
             return None;
         }
+        let owner_norm = normalize_service_id(owner_aci);
         let norm = normalize_service_id(sender_sid);
         let deleted_at: Option<i64> = self
             .conn
             .query_row(
                 "SELECT deleted_at FROM aizu_early_deletes
-                 WHERE conversation_id = ?1 AND lower(sender_sid) = lower(?2) AND target_sent_at = ?3",
-                params![conversation_id, &norm, sent_at as i64],
+                 WHERE lower(owner_aci) = lower(?1) AND conversation_id = ?2 AND lower(sender_sid) = lower(?3) AND target_sent_at = ?4",
+                params![&owner_norm, conversation_id, &norm, sent_at as i64],
                 |r| r.get(0),
             )
             .optional()
@@ -1531,8 +1833,8 @@ impl SignalDb {
         if let Some(ts) = deleted_at {
             let _ = self.conn.execute(
                 "DELETE FROM aizu_early_deletes
-                 WHERE conversation_id = ?1 AND lower(sender_sid) = lower(?2) AND target_sent_at = ?3",
-                params![conversation_id, &norm, sent_at as i64],
+                 WHERE lower(owner_aci) = lower(?1) AND conversation_id = ?2 AND lower(sender_sid) = lower(?3) AND target_sent_at = ?4",
+                params![&owner_norm, conversation_id, &norm, sent_at as i64],
             );
             Some(ts.max(0) as u64)
         } else {
@@ -1540,36 +1842,213 @@ impl SignalDb {
         }
     }
 
-    /// Record an early `SyncMessage::ViewOnceOpen` that arrived before the corresponding message.
-    pub fn record_early_view_once_open(&self, sender_sid: &str, sent_at: u64) {
-        if self.read_only || sent_at == 0 || self.ensure_aizu_aux_tables().is_err() {
+    /// Record an early `SyncMessage::ViewOnceOpen` scoped to `owner_aci`.
+    pub fn record_early_view_once_open(&self, owner_aci: &str, sender_sid: &str, sent_at: u64) {
+        if self.read_only || sent_at == 0 || !table_exists(&self.conn, "aizu_early_view_once_opens") {
             return;
         }
+        let owner_norm = normalize_service_id(owner_aci);
         let norm = normalize_service_id(sender_sid);
         let cutoff = now_ms().saturating_sub(30 * 24 * 3600 * 1000) as i64;
-        let _ = self
-            .conn
-            .execute("DELETE FROM aizu_early_view_once_opens WHERE created_at < ?1", [cutoff]);
         let _ = self.conn.execute(
-            "INSERT OR REPLACE INTO aizu_early_view_once_opens (sender_sid, sent_at, created_at)
-             VALUES (?1, ?2, ?3)",
-            params![&norm, sent_at as i64, now_ms() as i64],
+            "DELETE FROM aizu_early_view_once_opens WHERE created_at < ?1 OR (owner_aci != '' AND lower(owner_aci) != lower(?2))",
+            params![cutoff, &owner_norm],
+        );
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO aizu_early_view_once_opens (owner_aci, sender_sid, sent_at, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![&owner_norm, &norm, sent_at as i64, now_ms() as i64],
         );
     }
 
-    /// Check and consume a buffered early `ViewOnceOpen` for `(sender_sid, sent_at)`.
-    pub fn consume_early_view_once_open(&self, sender_sid: &str, sent_at: u64) -> bool {
+    /// Check and consume a buffered early `ViewOnceOpen` for `(owner_aci, sender_sid, sent_at)`.
+    pub fn consume_early_view_once_open(&self, owner_aci: &str, sender_sid: &str, sent_at: u64) -> bool {
         if self.read_only || sent_at == 0 || !table_exists(&self.conn, "aizu_early_view_once_opens") {
             return false;
         }
+        let owner_norm = normalize_service_id(owner_aci);
         let norm = normalize_service_id(sender_sid);
         self.conn
             .execute(
-                "DELETE FROM aizu_early_view_once_opens WHERE lower(sender_sid) = lower(?1) AND sent_at = ?2",
-                params![&norm, sent_at as i64],
+                "DELETE FROM aizu_early_view_once_opens
+                 WHERE lower(owner_aci) = lower(?1) AND lower(sender_sid) = lower(?2) AND sent_at = ?3",
+                params![&owner_norm, &norm, sent_at as i64],
             )
             .map(|n| n > 0)
             .unwrap_or(false)
+    }
+
+    /// Record an early linked-device `SyncMessage::Read` whose target message hasn't been inserted yet
+    /// (e.g. still pending group state refresh), matching Desktop `ReadSyncs.preload.ts:146`.
+    pub fn record_early_read_sync(&self, owner_aci: &str, sender_sid: &str, sent_at: u64, read_at: u64) {
+        if self.read_only || sent_at == 0 || !table_exists(&self.conn, "aizu_early_read_syncs") {
+            return;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let norm = normalize_service_id(sender_sid);
+        let cutoff = now_ms().saturating_sub(30 * 24 * 3600 * 1000) as i64;
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_early_read_syncs WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
+            params![cutoff, &owner_norm],
+        );
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO aizu_early_read_syncs (owner_aci, sender_sid, sent_at, read_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&owner_norm, &norm, sent_at as i64, read_at as i64, now_ms() as i64],
+        );
+    }
+
+    /// Check and consume a buffered early `SyncMessage::Read` for `(owner_aci, sender_sid, sent_at)`.
+    pub fn consume_early_read_sync(&self, owner_aci: &str, sender_sid: &str, sent_at: u64) -> Option<u64> {
+        if self.read_only || sent_at == 0 || !table_exists(&self.conn, "aizu_early_read_syncs") {
+            return None;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let norm = normalize_service_id(sender_sid);
+        let read_at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT read_at FROM aizu_early_read_syncs
+                 WHERE lower(owner_aci) = lower(?1) AND lower(sender_sid) = lower(?2) AND sent_at = ?3",
+                params![&owner_norm, &norm, sent_at as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(ts) = read_at {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_early_read_syncs
+                 WHERE lower(owner_aci) = lower(?1) AND lower(sender_sid) = lower(?2) AND sent_at = ?3",
+                params![&owner_norm, &norm, sent_at as i64],
+            );
+            Some(ts.max(0) as u64)
+        } else {
+            None
+        }
+    }
+
+    /// Persist a 24-hour resendable outgoing payload in `aizu_send_log` so DEM recovery survives
+    /// restarts and high message volumes (>256 messages), matching Desktop `handleRetry.preload.ts:196`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_send_log_entry(
+        &self,
+        owner_aci: &str,
+        message_id: &str,
+        timestamp: u64,
+        conversation_id: &str,
+        group_id_bytes: Option<&[u8]>,
+        content_bytes: &[u8],
+        content_hint: i32,
+        recipients: &[String],
+    ) {
+        if self.read_only || !table_exists(&self.conn, "aizu_send_log") {
+            return;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let now = now_ms() as i64;
+        let cutoff = now.saturating_sub(24 * 3600 * 1000);
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_send_log WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
+            params![cutoff, &owner_norm],
+        );
+        let norm_recips: Vec<String> = recipients.iter().map(|s| normalize_service_id(s)).collect();
+        let recips_json = serde_json::to_string(&norm_recips).unwrap_or_else(|_| "[]".into());
+        let gid_b64 = group_id_bytes.map(|b| B64.encode(b));
+        let _ = self.conn.execute(
+            "INSERT INTO aizu_send_log
+             (owner_aci, message_id, timestamp, conversation_id, group_id_b64, content_bytes, content_hint, recipients_json, resend_counts_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9)",
+            params![
+                &owner_norm,
+                message_id,
+                timestamp as i64,
+                conversation_id,
+                gid_b64,
+                content_bytes,
+                content_hint as i64,
+                recips_json,
+                now,
+            ],
+        );
+    }
+
+    /// Look up a recipient-bound 24-hour resend entry in `aizu_send_log` and atomically increment
+    /// its per-recipient resend count (capped at 2).
+    pub fn lookup_and_increment_send_log_entry(
+        &self,
+        owner_aci: &str,
+        timestamp: u64,
+        recipient_sid: &str,
+    ) -> Option<PersistedSendLogEntry> {
+        if self.read_only || !table_exists(&self.conn, "aizu_send_log") {
+            return None;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let recip_norm = normalize_service_id(recipient_sid);
+        let cutoff = now_ms().saturating_sub(24 * 3600 * 1000) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, message_id, conversation_id, group_id_b64, content_bytes, content_hint, recipients_json, resend_counts_json
+                 FROM aizu_send_log
+                 WHERE lower(owner_aci) = lower(?1) AND timestamp = ?2 AND created_at >= ?3 AND content_hint != 2
+                 ORDER BY id DESC",
+            )
+            .ok()?;
+        let rows: Vec<(i64, String, String, Option<String>, Vec<u8>, i64, String, String)> = stmt
+            .query_map(params![&owner_norm, timestamp as i64, cutoff], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .ok()?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        for (row_id, message_id, conversation_id, gid_b64, content_bytes, content_hint, recips_s, counts_s) in rows {
+            let recips: Vec<String> = serde_json::from_str(&recips_s).unwrap_or_default();
+            if !recips.iter().any(|r| r.eq_ignore_ascii_case(&recip_norm)) {
+                continue;
+            }
+            let mut counts: HashMap<String, u32> = serde_json::from_str(&counts_s).unwrap_or_default();
+            let entry_cnt = counts.entry(recip_norm.clone()).or_insert(0);
+            if *entry_cnt >= 2 {
+                return None;
+            }
+            *entry_cnt += 1;
+            let new_counts_s = serde_json::to_string(&counts).unwrap_or_else(|_| "{}".into());
+            let _ = self.conn.execute(
+                "UPDATE aizu_send_log SET resend_counts_json = ?2 WHERE id = ?1",
+                params![row_id, new_counts_s],
+            );
+            return Some(PersistedSendLogEntry {
+                message_id,
+                timestamp,
+                conversation_id,
+                group_id_bytes: gid_b64.and_then(|s| B64.decode(s).ok()),
+                content_bytes,
+                content_hint: content_hint as i32,
+            });
+        }
+        None
+    }
+
+    pub fn delete_aizu_send_log_for_message(&self, message_id: &str) {
+        if self.read_only || message_id.is_empty() || !table_exists(&self.conn, "aizu_send_log") {
+            return;
+        }
+        let _ = self
+            .conn
+            .execute("DELETE FROM aizu_send_log WHERE message_id = ?1", [message_id]);
     }
 
     pub fn find_conversation_id_by_group_id(&self, group_id_b64: &str) -> Option<String> {
@@ -2823,6 +3302,7 @@ impl SignalDb {
             self.delete_send_log_for_message(mid);
             let _ = self.conn.execute("DELETE FROM messages WHERE id = ?1", [mid]);
             self.unlink_safe_attachment_paths(&paths, mid);
+            self.unlink_temp_media_for_message(mid);
             touched_convos.insert(cid.clone());
         }
 
@@ -2847,6 +3327,52 @@ impl SignalDb {
         }
 
         Ok(expired)
+    }
+
+    /// Erase unopened view-once messages older than Signal's 30-day message queue retention window
+    /// (`tapToViewMessagesDeletionService.preload.ts` / `getMessageQueueTime()`), returning all
+    /// newly erased `WireMessage` rows so UI and sidebar previews update cleanly.
+    pub fn purge_aged_view_once_messages(&self, now: u64) -> Result<Vec<WireMessage>, CoreError> {
+        if self.read_only || !self.message_cols.contains("isViewOnce") {
+            return Ok(Vec::new());
+        }
+        const VIEW_ONCE_RETENTION_MS: u64 = 30 * 24 * 3600 * 1000;
+        let cutoff = now.saturating_sub(VIEW_ONCE_RETENTION_MS) as i64;
+        let ts_expr = if self.message_cols.contains("received_at_ms") {
+            "COALESCE(received_at_ms, received_at, sent_at, 0)"
+        } else {
+            "COALESCE(received_at, sent_at, 0)"
+        };
+        let erased_pred = if self.message_cols.contains("isErased") {
+            "COALESCE(isErased, 0) = 0 AND COALESCE(json_extract(json, '$.isErased'), 0) = 0"
+        } else {
+            "COALESCE(json_extract(json, '$.isErased'), 0) = 0"
+        };
+        let sql = format!(
+            "SELECT id FROM messages
+             WHERE isViewOnce = 1 AND {erased_pred} AND {ts_expr} > 0 AND {ts_expr} <= ?1
+             LIMIT 100"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| core_err(format!("query aged view-once messages: {e}")))?;
+        let ids: Vec<String> = stmt
+            .query_map([cutoff], |r| r.get(0))
+            .map_err(|e| core_err(format!("iter aged view-once messages: {e}")))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        let mut erased = Vec::new();
+        for mid in ids {
+            if let Ok(Some(w)) =
+                self.erase_message_contents(&mid, true, &[("isViewOnce", json!(true))])
+            {
+                erased.push(w);
+            }
+        }
+        Ok(erased)
     }
 
     // -------------------------------------------------------------------------
@@ -2999,6 +3525,140 @@ impl SignalDb {
         }
     }
 
+    /// Resolve the target message for an incoming/synced `EditMessage` across ALL Signal-Desktop
+    /// edit targeting paths (`sent_at`, `editMessageTimestamp`, `edited_messages.sentAt`, and
+    /// `editHistory[].timestamp`) so 2nd, 3rd, and subsequent edits always resolve cleanly!
+    pub fn find_message_id_for_edit_target(
+        &self,
+        conversation_id: &str,
+        target_ts: u64,
+        source_sid: Option<&str>,
+        is_outgoing: bool,
+    ) -> Option<String> {
+        // 1. Direct match on original `sent_at` + author.
+        if let Some(mid) =
+            self.find_message_id_by_convo_sender_and_sent_at(conversation_id, target_ts, source_sid, is_outgoing)
+        {
+            return Some(mid);
+        }
+        let author_matches = |msg_type: Option<&str>, src_sid: Option<&str>| -> bool {
+            if is_outgoing {
+                msg_type == Some("outgoing")
+            } else if let Some(expected) = source_sid.filter(|s| !s.is_empty()) {
+                let norm = normalize_service_id(expected);
+                src_sid.is_some_and(|s| normalize_service_id(s) == norm)
+            } else {
+                true
+            }
+        };
+        // 2. Match latest revision timestamp (`json.editMessageTimestamp`) in this conversation.
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, COALESCE(type, json_extract(json, '$.type')),
+                    COALESCE(sourceServiceId, json_extract(json, '$.sourceServiceId'), json_extract(json, '$.sourceUuid'))
+             FROM messages
+             WHERE conversationId = ?1 AND json_extract(json, '$.editMessageTimestamp') = ?2",
+        ) && let Ok(rows) = stmt.query_map(params![conversation_id, target_ts as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            for (id, mtype, src) in rows.flatten() {
+                if author_matches(mtype.as_deref(), src.as_deref()) {
+                    return Some(id);
+                }
+            }
+        }
+        // 3. Match Signal-Desktop's `edited_messages` index table if present.
+        if table_exists(&self.conn, "edited_messages")
+            && let Ok(mut stmt) = self.conn.prepare(
+                "SELECT m.id, COALESCE(m.type, json_extract(m.json, '$.type')),
+                        COALESCE(m.sourceServiceId, json_extract(m.json, '$.sourceServiceId'), json_extract(m.json, '$.sourceUuid'))
+                 FROM edited_messages em
+                 INNER JOIN messages m ON m.id = em.messageId
+                 WHERE m.conversationId = ?1 AND em.sentAt = ?2",
+            )
+            && let Ok(rows) = stmt.query_map(params![conversation_id, target_ts as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+        {
+            for (id, mtype, src) in rows.flatten() {
+                if author_matches(mtype.as_deref(), src.as_deref()) {
+                    return Some(id);
+                }
+            }
+        }
+        // 4. Fallback scan of recent edited rows in this conversation (`editHistory[].timestamp`).
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, json FROM messages
+             WHERE conversationId = ?1 AND json_extract(json, '$.editHistory') IS NOT NULL
+             ORDER BY received_at DESC LIMIT 200",
+        ) && let Ok(rows) = stmt.query_map([conversation_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (id, raw) in rows.flatten() {
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let mtype = val.get("type").and_then(Value::as_str);
+                let src = val
+                    .get("sourceServiceId")
+                    .or_else(|| val.get("sourceUuid"))
+                    .and_then(Value::as_str);
+                if !author_matches(mtype, src) {
+                    continue;
+                }
+                if val
+                    .get("editHistory")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|e| e.get("timestamp").and_then(Value::as_u64) == Some(target_ts))
+                    })
+                {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Insert a revision pointer row into Signal-Desktop's `edited_messages` table (if present)
+    /// so Signal-Desktop can resolve subsequent edits and receipts referencing `sent_at`!
+    pub fn record_edited_message_row(
+        &self,
+        message_id: &str,
+        from_id: &str,
+        sent_at: u64,
+        read_status: i64,
+    ) {
+        if self.read_only || sent_at == 0 || !table_exists(&self.conn, "edited_messages") {
+            return;
+        }
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM edited_messages WHERE messageId = ?1 AND sentAt = ?2 LIMIT 1",
+                params![message_id, sent_at as i64],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if !exists {
+            let _ = self.conn.execute(
+                "INSERT INTO edited_messages (fromId, messageId, sentAt, readStatus) VALUES (?1, ?2, ?3, ?4)",
+                params![from_id, message_id, sent_at as i64, read_status],
+            );
+        }
+    }
+
     /// Erase a message's contents strictly using Signal-Desktop's allowlist (`ts/types/Message.std.ts`),
     /// stripping body, attachments, quotes, previews, editHistory, stickers, bodyRanges, and legacy
     /// `messageTimer`, clearing ALL `message_attachments` rows, and then safely unlinking any
@@ -3097,6 +3757,7 @@ impl SignalDb {
         }
         // Unlink ONLY after `messages` + `message_attachments` + `sendLogPayloads` have been cleared!
         self.unlink_safe_attachment_paths(&paths, message_id);
+        self.unlink_temp_media_for_message(message_id);
         Ok(Some(updated))
     }
 
@@ -3104,6 +3765,7 @@ impl SignalDb {
         if self.read_only {
             return;
         }
+        self.delete_aizu_send_log_for_message(message_id);
         if table_exists(&self.conn, "sendLogMessageIds") {
             if table_exists(&self.conn, "sendLogPayloads") {
                 let _ = self.conn.execute(
@@ -3700,6 +4362,7 @@ impl SignalDb {
         let msg_type = msg.get("type").and_then(Value::as_str);
         let sent_at = msg.get("sent_at").or_else(|| msg.get("timestamp")).and_then(Value::as_i64);
         let received_at = msg.get("received_at").and_then(Value::as_i64).or(sent_at);
+        let received_at_ms = msg.get("received_at_ms").and_then(Value::as_i64).or(received_at);
         let timestamp = msg.get("timestamp").and_then(Value::as_i64).or(sent_at);
         let source = msg.get("source").and_then(Value::as_str);
         let source_sid = msg.get("sourceServiceId").and_then(Value::as_str);
@@ -3755,6 +4418,7 @@ impl SignalDb {
             ("type", opt_str_val(msg_type)),
             ("sent_at", opt_i64_val(sent_at)),
             ("received_at", opt_i64_val(received_at)),
+            ("received_at_ms", opt_i64_val(received_at_ms)),
             ("timestamp", opt_i64_val(timestamp)),
             ("source", opt_str_val(source)),
             ("sourceServiceId", opt_str_val(source_sid)),
@@ -3797,8 +4461,11 @@ impl SignalDb {
         // `receivedAt`, `receivedAtMs`, `isViewOnce`) if the table exists.
         self.sync_message_attachments(id, cid, msg);
 
-        // Update parent conversation summary.
-        if let Some(mut convo) = self.get_conversation_raw(cid)
+        // Update parent conversation summary (skip bumping `active_at` or blanking `lastMessage`
+        // for quiet system notices like `keychange` / `verified-change`).
+        let is_quiet_notice = matches!(msg_type, Some("keychange" | "verified-change"));
+        if !is_quiet_notice
+            && let Some(mut convo) = self.get_conversation_raw(cid)
             && let Some(obj) = convo.as_object_mut()
         {
             let ts = received_at.or(sent_at).unwrap_or_else(|| now_ms() as i64);
@@ -3887,7 +4554,10 @@ impl SignalDb {
                 ("orderInMessage", (idx_i as i64).into()),
                 ("conversationId", cid.to_owned().into()),
                 ("sentAt", sent_at.into()),
-                ("size", att.get("size").and_then(Value::as_i64).unwrap_or(0).into()),
+                // Preserve missing declared size as `-1` (`size INTEGER NOT NULL` in Desktop's
+                // STRICT schema) so `Some(0)` trims 0-byte attachments while absent sizes remain
+                // `None` on read and NEVER truncate nonempty downloads to 0 bytes!
+                ("size", att.get("size").and_then(Value::as_i64).unwrap_or(-1).into()),
                 (
                     "contentType",
                     att.get("contentType")
@@ -3970,6 +4640,7 @@ impl SignalDb {
             .execute("DELETE FROM messages WHERE id = ?1", [message_id])
             .map_err(|e| core_err(format!("delete_message: {e}")))?;
         self.unlink_safe_attachment_paths(&paths, message_id);
+        self.unlink_temp_media_for_message(message_id);
         Ok(cid)
     }
 
@@ -4502,6 +5173,15 @@ impl SignalDb {
         None
     }
 
+    /// Return Signal-Desktop's `conversation.previousIdentityKey` (retained when a contact's PNI
+    /// changes without an `identityKeys` row, `ts/SignalProtocolStore.preload.ts:1979-1995`).
+    pub fn load_conversation_previous_identity_key(&self, service_id: &str) -> Option<Vec<u8>> {
+        let norm = normalize_service_id(service_id);
+        let cid = self.find_conversation_id_by_service_id(&norm)?;
+        let convo = self.get_conversation_raw(&cid)?;
+        convo.get("previousIdentityKey").and_then(decode_bytes_value)
+    }
+
     pub fn save_identity_key(&self, service_id: &str, public_key: &[u8]) -> Result<bool, CoreError> {
         let sid = normalize_service_id(service_id);
         let existing = self.load_identity_key(&sid);
@@ -4512,7 +5192,15 @@ impl SignalDb {
         if existing.as_ref().is_some_and(|e| e.public_key == public_key) {
             return Ok(false);
         }
-        let replaced = existing.is_some();
+        let prev_convo_key = if existing.is_none() {
+            self.load_conversation_previous_identity_key(&sid)
+        } else {
+            None
+        };
+        let replaced = existing.is_some()
+            || prev_convo_key
+                .as_deref()
+                .is_some_and(|pk| pk != public_key);
         let prev_verified = existing.as_ref().map(|e| e.verified).unwrap_or(0);
         // Match Signal-Desktop `SignalProtocolStore.preload.ts:2150-2159`:
         // Only transition to UNVERIFIED (2) if the previous key was VERIFIED (1) or UNVERIFIED (2);
@@ -4534,12 +5222,15 @@ impl SignalDb {
         });
         let raw = serde_json::to_string(&row).map_err(|e| core_err(e.to_string()))?;
         self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
-        if replaced
+        if (replaced || prev_convo_key.is_some())
             && let Some(cid) = self.find_conversation_id_by_service_id(&sid)
             && let Some(mut c) = self.get_conversation_raw(&cid)
             && let Some(obj) = c.as_object_mut()
         {
-            obj.insert("verified".into(), json!(next_verified));
+            if replaced {
+                obj.insert("verified".into(), json!(next_verified));
+            }
+            obj.remove("previousIdentityKey");
             let _ = self.upsert_conversation_raw(&cid, &c);
         }
         Ok(replaced)
@@ -4791,6 +5482,49 @@ impl SignalDb {
         max_id
     }
 
+    /// Next one-time EC prekey ID honoring Signal-Desktop's persisted counter (`maxPreKeyId` / `maxPreKeyIdPNI`)
+    /// so returning to Desktop NEVER hits `prekey ... already exists` collisions!
+    pub fn next_pre_key_id(&self, is_pni: bool, our_sid: &str) -> u32 {
+        let item_key = if is_pni { "maxPreKeyIdPNI" } else { "maxPreKeyId" };
+        let stored = self
+            .get_item(item_key)
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(1);
+        let table_next = self.max_pre_key_id(our_sid).saturating_add(1).max(1);
+        stored.max(table_next).min(0x00ff_ffff)
+    }
+
+    pub fn advance_pre_key_id(&self, is_pni: bool, next_id: u32) -> Result<(), CoreError> {
+        let item_key = if is_pni { "maxPreKeyIdPNI" } else { "maxPreKeyId" };
+        let wrapped = ((next_id.saturating_sub(1)) % 0x00ff_ffff) + 1;
+        self.put_item(item_key, &json!(wrapped))
+    }
+
+    /// Next one-time Kyber prekey ID honoring Signal-Desktop's persisted counter (`maxKyberPreKeyId` / `maxKyberPreKeyIdPNI`).
+    pub fn next_kyber_pre_key_id(&self, is_pni: bool, our_sid: &str) -> u32 {
+        let item_key = if is_pni { "maxKyberPreKeyIdPNI" } else { "maxKyberPreKeyId" };
+        let stored = self
+            .get_item(item_key)
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(2);
+        let table_next = self.max_kyber_pre_key_id(our_sid).saturating_add(1).max(2);
+        stored.max(table_next).min(0x00ff_ffff)
+    }
+
+    pub fn advance_kyber_pre_key_id(&self, is_pni: bool, next_id: u32) -> Result<(), CoreError> {
+        let item_key = if is_pni { "maxKyberPreKeyIdPNI" } else { "maxKyberPreKeyId" };
+        let wrapped = ((next_id.saturating_sub(1)) % 0x00ff_ffff) + 1;
+        self.put_item(item_key, &json!(wrapped))
+    }
+
+    pub fn advance_signed_pre_key_id(&self, is_pni: bool, next_id: u32) -> Result<(), CoreError> {
+        let item_key = if is_pni { "signedKeyIdPNI" } else { "signedKeyId" };
+        let wrapped = ((next_id.saturating_sub(1)) % 0x00ff_ffff) + 1;
+        self.put_item(item_key, &json!(wrapped))
+    }
+
     pub fn load_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, Vec<u8>)> {
         let id = format!("{}:{key_id}", normalize_service_id(our_sid));
         let raw: String = self
@@ -4811,9 +5545,12 @@ impl SignalDb {
     pub fn save_pre_key(&self, our_sid: &str, key_id: u32, pubk: &[u8], privk: &[u8]) -> Result<(), CoreError> {
         let our_norm = normalize_service_id(our_sid);
         let id = format!("{our_norm}:{key_id}");
+        // Include Signal-Desktop's canonical `ourServiceId` (`ts/sql/migrations/91-clean-keys.std.ts:26`)
+        // alongside `ourUuid` so Desktop's generated index and key cleanup see all Aizu-generated keys!
         let val = json!({
             "id": id,
             "keyId": key_id,
+            "ourServiceId": our_norm,
             "ourUuid": our_norm,
             "publicKey": B64.encode(pubk),
             "privateKey": B64.encode(privk),
@@ -4825,9 +5562,12 @@ impl SignalDb {
 
     pub fn remove_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
         let id = format!("{}:{key_id}", normalize_service_id(our_sid));
-        let _ = self
-            .conn
-            .execute("DELETE FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2", params![id, key_id.to_string()]);
+        self.conn
+            .execute(
+                "DELETE FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2",
+                params![id, key_id.to_string()],
+            )
+            .map_err(|e| core_err(format!("remove_pre_key: {e}")))?;
         Ok(())
     }
 
@@ -4861,14 +5601,18 @@ impl SignalDb {
     ) -> Result<(), CoreError> {
         let our_norm = normalize_service_id(our_sid);
         let id = format!("{our_norm}:{key_id}");
+        // Include `ourServiceId` (`ts/SignalProtocolStore.preload.ts:797` + `91-clean-keys.std.ts:49`)
+        // alongside `ourUuid` and `created_at` for full Desktop signed-prekey enumeration parity.
         let val = json!({
             "id": id,
             "keyId": key_id,
+            "ourServiceId": our_norm,
             "ourUuid": our_norm,
             "created_at": created_at,
             "publicKey": B64.encode(pubk),
             "privateKey": B64.encode(privk),
             "signature": B64.encode(sig),
+            "confirmed": true,
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
         self.upsert_key_json_dedup("signedPreKeys", &id, &raw)
@@ -5470,7 +6214,7 @@ impl SignalDb {
             let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 let mid: String = r.get(0)?;
                 let order_in_msg: i64 = r.get(1).unwrap_or(0);
-                let size: Option<i64> = r.get::<_, Option<i64>>(2).ok().flatten().map(|s| s.max(0));
+                let size: Option<i64> = r.get::<_, Option<i64>>(2).ok().flatten().filter(|&s| s >= 0);
                 let ct: String = r.get(3).unwrap_or_else(|_| "application/octet-stream".into());
                 let path: Option<String> = r.get(4).ok().flatten();
                 let local_key: Option<String> = r.get(5).ok().flatten();
@@ -5558,6 +6302,7 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
             type STRING,
             sent_at INTEGER,
             received_at INTEGER,
+            received_at_ms INTEGER,
             timestamp INTEGER,
             serverTimestamp INTEGER,
             serverGuid STRING,
@@ -5643,13 +6388,25 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
             baseKey BLOB NOT NULL,
             UNIQUE(id, signedPreKeyId, baseKey) ON CONFLICT FAIL
         );
+        CREATE TABLE IF NOT EXISTS edited_messages (
+            fromId STRING,
+            messageId STRING REFERENCES messages(id) ON DELETE CASCADE,
+            sentAt INTEGER,
+            readStatus INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS edited_messages_sent_at ON edited_messages (sentAt);
         CREATE TABLE IF NOT EXISTS senderKeys (
             id TEXT PRIMARY KEY NOT NULL,
             senderId TEXT NOT NULL,
             distributionId TEXT NOT NULL,
             data BLOB NOT NULL,
             lastUpdatedDate INTEGER NOT NULL
-        );",
+        );
+        -- Standalone Aizu profiles live under `~/.config/aizome/aizu-profile` (separate from
+        -- Signal-Desktop's `~/.config/Signal`). Mark user_version above Desktop's forward migrator
+        -- so mistakenly pointing Signal-Desktop at an Aizu-bootstrapped DB fails cleanly upfront
+        -- (`DBVersionFromFutureError`) instead of attempting partial v16->v17 schema migrations.
+        PRAGMA user_version = 999999;",
     )
     .map_err(|e| core_err(format!("bootstrap fresh schema: {e}")))?;
     ensure_group_send_endorsement_tables(conn)?;
@@ -7289,14 +8046,14 @@ mod tests {
         db.clear_service_id_unregistered(alice);
         assert!(!db.is_service_id_unregistered(alice));
 
-        let pid = db.store_pending_envelope(Some(alice), 1, now, now, true, b"proto").unwrap();
-        assert_eq!(db.load_due_pending_envelopes(now, 10).len(), 1);
+        let pid = db.store_pending_envelope(alice, Some(alice), 1, now, now, true, None, b"proto").unwrap();
+        assert_eq!(db.load_due_pending_envelopes(alice, now, 10).len(), 1);
         db.delete_pending_envelope(&pid);
-        assert!(db.load_due_pending_envelopes(now, 10).is_empty());
+        assert!(db.load_due_pending_envelopes(alice, now, 10).is_empty());
 
-        db.record_early_view_once_open(alice, 12345);
-        assert!(db.consume_early_view_once_open(alice, 12345));
-        assert!(!db.consume_early_view_once_open(alice, 12345));
+        db.record_early_view_once_open(alice, alice, 12345);
+        assert!(db.consume_early_view_once_open(alice, alice, 12345));
+        assert!(!db.consume_early_view_once_open(alice, alice, 12345));
 
         // 7. Account-change full wipe clears prior account history and conversations!
         db.clear_all_account_data_for_account_change().unwrap();
@@ -7386,17 +8143,92 @@ mod tests {
         assert_eq!(after_noop.timestamp, 12345);
         assert!(after_noop.nonblocking_approval);
 
-        // 4. Non-starving pending envelope exponential backoff + early delete buffer.
-        let p1 = db.store_pending_envelope(Some(alice), 1, now, now, true, b"p1").unwrap();
-        let p2 = db.store_pending_envelope(Some(alice), 1, now + 1, now + 1, true, b"p2").unwrap();
+        // 4. Non-starving pending envelope exponential backoff + early delete buffer + cross-account isolation!
+        let p1 = db.store_pending_envelope(our_aci, Some(alice), 1, now, now, true, None, b"p1").unwrap();
+        let p2 = db.store_pending_envelope(our_aci, Some(alice), 1, now + 1, now + 1, true, None, b"p2").unwrap();
         db.mark_pending_envelope_retry(&p1, now);
-        let due = db.load_due_pending_envelopes(now, 1);
+        let due = db.load_due_pending_envelopes(our_aci, now, 1);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, p2, "backed-off row must not starve newer due row");
+        // Another account (after Desktop relink wipe that skipped aizu_pending_envelopes) MUST NEVER see account A's rows!
+        let other_aci = "99999999-9999-4999-8999-999999999999";
+        assert!(
+            db.load_due_pending_envelopes(other_aci, now, 10).is_empty(),
+            "cross-account pending rows MUST be purged and never replayed under another account"
+        );
 
-        db.record_early_delete(&alice_cid, alice, 9999, now);
-        assert_eq!(db.consume_early_delete(&alice_cid, alice, 9999), Some(now));
-        assert!(db.consume_early_delete(&alice_cid, alice, 9999).is_none());
+        db.record_early_delete(our_aci, &alice_cid, alice, 9999, now);
+        assert_eq!(db.consume_early_delete(our_aci, &alice_cid, alice, 9999), Some(now));
+        assert!(db.consume_early_delete(our_aci, &alice_cid, alice, 9999).is_none());
+
+        // Early read sync buffer + persistent SQL send log + missing attachment size preservation!
+        db.record_early_read_sync(our_aci, alice, 7777, now);
+        assert_eq!(db.consume_early_read_sync(our_aci, alice, 7777), Some(now));
+        assert!(db.consume_early_read_sync(our_aci, alice, 7777).is_none());
+
+        db.store_send_log_entry(our_aci, "m-sl", 8888, &alice_cid, None, b"proto-bytes", 1, &[alice.to_owned()]);
+        assert!(db.lookup_and_increment_send_log_entry(our_aci, 8888, alice).is_some());
+        assert!(db.lookup_and_increment_send_log_entry(our_aci, 8888, alice).is_some());
+        assert!(db.lookup_and_increment_send_log_entry(our_aci, 8888, alice).is_none(), "send log capped at 2 resends");
+
+        // Multi-edit lookup across editMessageTimestamp & edited_messages + missing attachment size = None (not Some(0))!
+        db.save_message(
+            &json!({
+                "id": "m-multi-edit",
+                "conversationId": alice_cid,
+                "type": "incoming",
+                "sourceServiceId": alice,
+                "sent_at": 1000,
+                "received_at": 1000,
+                "received_at_ms": 1000,
+                "body": "v2",
+                "editMessageTimestamp": 2000,
+                "attachments": [{ "contentType": "image/png", "cdnKey": "k1", "cdnNumber": 2 }],
+            }),
+            false,
+        )
+        .unwrap();
+        db.record_edited_message_row("m-multi-edit", &alice_cid, 1500, 0);
+        assert_eq!(
+            db.find_message_id_for_edit_target(&alice_cid, 2000, Some(alice), false).as_deref(),
+            Some("m-multi-edit"),
+            "2nd edit targeting editMessageTimestamp MUST resolve"
+        );
+        assert_eq!(
+            db.find_message_id_for_edit_target(&alice_cid, 1500, Some(alice), false).as_deref(),
+            Some("m-multi-edit"),
+            "edit targeting edited_messages.sentAt MUST resolve"
+        );
+        let att_recs = db.get_all_attachment_records("m-multi-edit");
+        assert_eq!(att_recs.len(), 1);
+        assert_eq!(
+            att_recs[0].declared_size, None,
+            "absent attachment size must remain None (not Some(0)) so download never truncates to 0 bytes"
+        );
+
+        // Aged unopened view-once (31 days old) MUST be erased by purge_aged_view_once_messages!
+        let old_vo_ts = now.saturating_sub(31 * 24 * 3600 * 1000);
+        db.save_message(
+            &json!({
+                "id": "m-old-vo",
+                "conversationId": alice_cid,
+                "type": "incoming",
+                "sourceServiceId": alice,
+                "sent_at": old_vo_ts,
+                "received_at": old_vo_ts,
+                "received_at_ms": old_vo_ts,
+                "isViewOnce": true,
+                "body": "secret-vo",
+            }),
+            false,
+        )
+        .unwrap();
+        let aged = db.purge_aged_view_once_messages(now).unwrap();
+        assert!(aged.iter().any(|m| m.id == "m-old-vo"));
+        assert_eq!(
+            db.get_message_raw("m-old-vo").unwrap().get("isErased").and_then(Value::as_bool),
+            Some(true)
+        );
 
         // 5. `previous_account_identifiers` detects Desktop-unlinked profile (uuid_id only, no password).
         db.put_item("uuid_id", &json!(our_aci)).unwrap();

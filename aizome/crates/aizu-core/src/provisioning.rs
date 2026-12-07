@@ -312,31 +312,50 @@ pub fn persist_linked_account(
     creds: &AccountCredentials,
     aci_keys: &GeneratedIdentityPreKeys,
     pni_keys: Option<&GeneratedIdentityPreKeys>,
+    auth_credential_salt: Option<&[u8]>,
 ) -> Result<(), CoreError> {
-    // Match Signal-Desktop `ts/util/isRelinkingToSameAccount.std.ts` (`AccountManager.createAccount`):
-    // Read previous ACI / E164 independently of `account_credentials()` (which returns None on
-    // Desktop-unlinked profiles that kept `uuid_id`/`number_id` after removing password/keys!).
-    let (prev_aci, prev_e164, has_existing_history) = db.previous_account_identifiers();
-    let is_same_account = if let Some(ref paci) = prev_aci {
-        paci.eq_ignore_ascii_case(&creds.aci)
-    } else if let Some(ref pe164) = prev_e164 {
-        creds.e164.as_deref() == Some(pe164.as_str())
-    } else {
-        !has_existing_history
-    };
-    if !is_same_account {
-        log::warn!("Linking to a different Signal account — atomically wiping previous account data");
-        db.clear_all_account_data_for_account_change()?;
-    } else {
-        db.clear_protocol_state_for_relink()?;
-    }
-    db.save_account_credentials(creds)?;
-    let _ = db.remove_item("senderCertificateNoE164");
-    let _ = db.remove_item("senderCertificate");
-    let _ = db.remove_item("groupCredentials");
-    persist_identity_prekeys(db, &creds.aci.to_lowercase(), aci_keys)?;
-    if let (Some(pni), Some(pk)) = (&creds.pni, pni_keys) {
-        persist_identity_prekeys(db, pni, pk)?;
+    // Wrap the ENTIRE account-switch/relink persistence (wipe or protocol clear + credentials +
+    // salt + initial-sync marker + ACI/PNI signed, last-resort, and one-time prekeys + Desktop
+    // next-ID counters) in ONE crash-atomic SQLite SAVEPOINT so a crash can NEVER leave a
+    // registered device with credentials committed but advertised private prekeys missing!
+    let wiped_different_account = db.in_savepoint("aizu_persist_link_atomic", || {
+        // Match Signal-Desktop `ts/util/isRelinkingToSameAccount.std.ts` (`AccountManager.createAccount`):
+        // Read previous ACI / E164 independently of `account_credentials()` (which returns None on
+        // Desktop-unlinked profiles that kept `uuid_id`/`number_id` after removing password/keys!).
+        let (prev_aci, prev_e164, has_existing_history) = db.previous_account_identifiers();
+        let is_same_account = if let Some(ref paci) = prev_aci {
+            paci.eq_ignore_ascii_case(&creds.aci)
+        } else if let Some(ref pe164) = prev_e164 {
+            creds.e164.as_deref() == Some(pe164.as_str())
+        } else {
+            !has_existing_history
+        };
+        if !is_same_account {
+            log::warn!("Linking to a different Signal account — atomically wiping previous account data");
+            db.clear_all_account_data_sql_only()?;
+        } else {
+            db.clear_protocol_state_for_relink()?;
+        }
+        db.save_account_credentials(creds)?;
+        if let Some(salt) = auth_credential_salt.filter(|s| !s.is_empty()) {
+            db.put_item("authCredentialSalt", &serde_json::json!(B64.encode(salt)))?;
+        } else {
+            let _ = db.remove_item("authCredentialSalt");
+        }
+        // Persist an explicit initial-sync marker so slow (>20s) connects or restarts after linking
+        // ALWAYS request Contacts, Blocked, and Configuration from the primary device!
+        db.put_item("aizuNeedsInitialSync", &serde_json::json!(true))?;
+        let _ = db.remove_item("senderCertificateNoE164");
+        let _ = db.remove_item("senderCertificate");
+        let _ = db.remove_item("groupCredentials");
+        persist_identity_prekeys(db, &creds.aci.to_lowercase(), false, aci_keys)?;
+        if let (Some(pni), Some(pk)) = (&creds.pni, pni_keys) {
+            persist_identity_prekeys(db, pni, true, pk)?;
+        }
+        Ok(!is_same_account)
+    })?;
+    if wiped_different_account {
+        db.remove_account_media_dirs();
     }
     Ok(())
 }
@@ -344,6 +363,7 @@ pub fn persist_linked_account(
 fn persist_identity_prekeys(
     db: &SignalDb,
     service_id: &str,
+    is_pni: bool,
     keys: &GeneratedIdentityPreKeys,
 ) -> Result<(), CoreError> {
     let spk_id: u32 = keys.signed_pre_key.id().map_err(|e| core_err(e.to_string()))?.into();
@@ -356,22 +376,32 @@ fn persist_identity_prekeys(
     let spk_priv = keys.signed_pre_key.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
     let spk_sig = keys.signed_pre_key.signature().map_err(|e| core_err(e.to_string()))?;
     db.save_signed_pre_key(service_id, spk_id, spk_ts, &spk_pub, &spk_priv, &spk_sig)?;
+    db.advance_signed_pre_key_id(is_pni, spk_id.saturating_add(1))?;
 
     let lr_id: u32 = keys.last_resort_kyber_key.id().map_err(|e| core_err(e.to_string()))?.into();
     let lr_ser = keys.last_resort_kyber_key.serialize().map_err(|e| core_err(e.to_string()))?;
     db.save_kyber_pre_key(service_id, lr_id, &lr_ser, true)?;
 
+    let mut max_ec = 0u32;
     for pk in &keys.one_time_ec_keys {
         let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
         let pub_b = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
         let priv_b = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
         db.save_pre_key(service_id, id, &pub_b, &priv_b)?;
+        max_ec = max_ec.max(id);
     }
+    if max_ec > 0 {
+        db.advance_pre_key_id(is_pni, max_ec.saturating_add(1))?;
+    }
+
+    let mut max_kpk = lr_id;
     for kpk in &keys.one_time_kyber_keys {
         let id: u32 = kpk.id().map_err(|e| core_err(e.to_string()))?.into();
         let ser = kpk.serialize().map_err(|e| core_err(e.to_string()))?;
         db.save_kyber_pre_key(service_id, id, &ser, false)?;
+        max_kpk = max_kpk.max(id);
     }
+    db.advance_kyber_pre_key_id(is_pni, max_kpk.saturating_add(1))?;
     Ok(())
 }
 
@@ -479,17 +509,23 @@ pub async fn replenish_prekeys_if_low(
     if counts.aci_ec_pre_key_count < PREKEY_LOW_WATERMARK {
         let start = db
             .lock()
-            .map(|d| d.max_pre_key_id(&creds.aci).saturating_add(1))
+            .map(|d| d.next_pre_key_id(false, &creds.aci))
             .unwrap_or(1);
         let batch = generate_one_time_ec_batch(start, ONE_TIME_PREKEY_COUNT);
         {
             let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            for pk in &batch {
-                let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
-                let pubk = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
-                let privk = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
-                d.save_pre_key(&creds.aci, id, &pubk, &privk)?;
-            }
+            d.in_savepoint("aizu_replenish_aci_ec", || {
+                let mut last_id = start;
+                for pk in &batch {
+                    let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
+                    let pubk = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                    let privk = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                    d.save_pre_key(&creds.aci, id, &pubk, &privk)?;
+                    last_id = id;
+                }
+                d.advance_pre_key_id(false, last_id.saturating_add(1))?;
+                Ok(())
+            })?;
         }
         let owned: Vec<(PreKeyId, PublicKey)> = batch
             .iter()
@@ -517,16 +553,22 @@ pub async fn replenish_prekeys_if_low(
     if counts.aci_kem_pre_key_count < PREKEY_LOW_WATERMARK && !creds.aci_identity_priv.is_empty() {
         let start = db
             .lock()
-            .map(|d| d.max_kyber_pre_key_id(&creds.aci).saturating_add(1))
-            .unwrap_or(1);
+            .map(|d| d.next_kyber_pre_key_id(false, &creds.aci))
+            .unwrap_or(2);
         let batch = generate_one_time_kyber_batch(&creds.aci_identity_priv, start, ONE_TIME_PREKEY_COUNT)?;
         {
             let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            for kp in &batch {
-                let id: u32 = kp.id().map_err(|e| core_err(e.to_string()))?.into();
-                let ser = kp.serialize().map_err(|e| core_err(e.to_string()))?;
-                d.save_kyber_pre_key(&creds.aci, id, &ser, false)?;
-            }
+            d.in_savepoint("aizu_replenish_aci_kpk", || {
+                let mut last_id = start;
+                for kp in &batch {
+                    let id: u32 = kp.id().map_err(|e| core_err(e.to_string()))?.into();
+                    let ser = kp.serialize().map_err(|e| core_err(e.to_string()))?;
+                    d.save_kyber_pre_key(&creds.aci, id, &ser, false)?;
+                    last_id = id;
+                }
+                d.advance_kyber_pre_key_id(false, last_id.saturating_add(1))?;
+                Ok(())
+            })?;
         }
         let owned: Vec<(KyberPreKeyId, kem::PublicKey, Vec<u8>)> = batch
             .iter()
@@ -561,17 +603,23 @@ pub async fn replenish_prekeys_if_low(
         if counts.pni_ec_pre_key_count < PREKEY_LOW_WATERMARK {
             let start = db
                 .lock()
-                .map(|d| d.max_pre_key_id(pni).saturating_add(1))
+                .map(|d| d.next_pre_key_id(true, pni))
                 .unwrap_or(1);
             let batch = generate_one_time_ec_batch(start, ONE_TIME_PREKEY_COUNT);
             {
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                for pk in &batch {
-                    let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
-                    let pubk = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
-                    let privk = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
-                    d.save_pre_key(pni, id, &pubk, &privk)?;
-                }
+                d.in_savepoint("aizu_replenish_pni_ec", || {
+                    let mut last_id = start;
+                    for pk in &batch {
+                        let id: u32 = pk.id().map_err(|e| core_err(e.to_string()))?.into();
+                        let pubk = pk.public_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                        let privk = pk.private_key().map_err(|e| core_err(e.to_string()))?.serialize();
+                        d.save_pre_key(pni, id, &pubk, &privk)?;
+                        last_id = id;
+                    }
+                    d.advance_pre_key_id(true, last_id.saturating_add(1))?;
+                    Ok(())
+                })?;
             }
             let owned: Vec<(PreKeyId, PublicKey)> = batch
                 .iter()
@@ -592,16 +640,22 @@ pub async fn replenish_prekeys_if_low(
         if counts.pni_kem_pre_key_count < PREKEY_LOW_WATERMARK {
             let start = db
                 .lock()
-                .map(|d| d.max_kyber_pre_key_id(pni).saturating_add(1))
-                .unwrap_or(1);
+                .map(|d| d.next_kyber_pre_key_id(true, pni))
+                .unwrap_or(2);
             let batch = generate_one_time_kyber_batch(pni_priv, start, ONE_TIME_PREKEY_COUNT)?;
             {
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
-                for kp in &batch {
-                    let id: u32 = kp.id().map_err(|e| core_err(e.to_string()))?.into();
-                    let ser = kp.serialize().map_err(|e| core_err(e.to_string()))?;
-                    d.save_kyber_pre_key(pni, id, &ser, false)?;
-                }
+                d.in_savepoint("aizu_replenish_pni_kpk", || {
+                    let mut last_id = start;
+                    for kp in &batch {
+                        let id: u32 = kp.id().map_err(|e| core_err(e.to_string()))?.into();
+                        let ser = kp.serialize().map_err(|e| core_err(e.to_string()))?;
+                        d.save_kyber_pre_key(pni, id, &ser, false)?;
+                        last_id = id;
+                    }
+                    d.advance_kyber_pre_key_id(true, last_id.saturating_add(1))?;
+                    Ok(())
+                })?;
             }
             let owned: Vec<(KyberPreKeyId, kem::PublicKey, Vec<u8>)> = batch
                 .iter()
@@ -722,7 +776,7 @@ mod tests {
             pni_registration_id: Some(pni_keys.registration_id),
             sender_certificate: None,
         };
-        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys)).expect("persist");
+        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys), None).expect("persist");
 
         let reloaded = db.account_credentials().expect("reload credentials");
         assert_eq!(reloaded.aci, creds.aci);

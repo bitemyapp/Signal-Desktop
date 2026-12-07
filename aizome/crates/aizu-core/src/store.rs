@@ -2,8 +2,10 @@
 //! Signal-Desktop's SQLCipher database (`SignalDb`), plus Signal safety number
 //! (`Fingerprint`) computation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use aizu_protocol::WireMessage;
 use async_trait::async_trait;
 use libsignal_core::ServiceId;
 use libsignal_protocol::{
@@ -31,6 +33,12 @@ pub struct SignalDbStoreRef<'a> {
     our_service_id: String,
     identity_pair: IdentityKeyPair,
     registration_id: u32,
+    /// Set to `true` whenever a SQLite / DB storage failure occurred during a store trait call so
+    /// the receive path distinguishes transient storage errors (defer ACK) from invalid ciphertext!
+    storage_error: Arc<AtomicBool>,
+    /// Collects `keychange` timeline rows created inside `save_identity` so callers can emit
+    /// `CoreEvent::MessageAdded` after the atomic receive savepoint commits!
+    keychange_events: Arc<Mutex<Vec<WireMessage>>>,
 }
 
 /// Owned `'static` Signal Protocol store backed by `Arc<Mutex<SignalDb>>`.
@@ -79,7 +87,26 @@ impl<'a> SignalDbStoreRef<'a> {
             our_service_id: normalize_service_id(service_id),
             identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
             registration_id,
+            storage_error: Arc::new(AtomicBool::new(false)),
+            keychange_events: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub fn had_storage_error(&self) -> bool {
+        self.storage_error.load(Ordering::Acquire)
+    }
+
+    pub fn take_keychange_events(&self) -> Vec<WireMessage> {
+        self.keychange_events
+            .lock()
+            .ok()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    }
+
+    fn note_storage_error(&self, op: &'static str, err: impl std::fmt::Display) -> SignalProtocolError {
+        self.storage_error.store(true, Ordering::Release);
+        SignalProtocolError::InvalidState(op, err.to_string())
     }
 
     fn with_db<T>(
@@ -90,7 +117,7 @@ impl<'a> SignalDbStoreRef<'a> {
             DbHandle::Locked(arc) => {
                 let guard = arc
                     .lock()
-                    .map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
+                    .map_err(|_| self.note_storage_error("db", "mutex poisoned"))?;
                 f(&guard)
             }
             DbHandle::Borrowed(db) => f(db),
@@ -147,9 +174,18 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
         self.with_db(|db| {
             let replaced = db
                 .save_identity_key(address.name(), &serialized)
-                .map_err(|e| SignalProtocolError::InvalidState("save_identity", e.to_string()))?;
+                .map_err(|e| self.note_storage_error("save_identity", e))?;
             if replaced {
-                db.record_identity_key_change(&self.our_service_id, address.name(), u32::from(address.device_id()));
+                let created = db.record_identity_key_change(
+                    &self.our_service_id,
+                    address.name(),
+                    u32::from(address.device_id()),
+                );
+                if !created.is_empty()
+                    && let Ok(mut buf) = self.keychange_events.lock()
+                {
+                    buf.extend(created);
+                }
             }
             Ok(IdentityChange::from_changed(replaced))
         })
@@ -176,7 +212,17 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
         }
 
         self.with_db(|db| match db.load_identity_key(address.name()) {
-            None => Ok(true),
+            None => {
+                // Match Signal-Desktop `SignalProtocolStore.isTrustedForSending` (:1979-1995):
+                // When a contact's PNI changes without an identity row, Desktop stores the prior
+                // key in `conversation.previousIdentityKey` and rejects mismatches!
+                if let Some(prev_key) = db.load_conversation_previous_identity_key(address.name())
+                    && prev_key.as_slice() != identity.serialize().as_ref()
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
             Some(existing) => {
                 // Match Signal-Desktop `SignalProtocolStore.isTrustedForSending` (:2009-2022):
                 // 1. Always reject candidate key mismatches regardless of `verified` state.
@@ -240,7 +286,7 @@ impl<'a> SessionStore for SignalDbStoreRef<'a> {
         let blob = record.serialize()?;
         self.with_db(|db| {
             db.store_session(&self.our_service_id, address.name(), u32::from(address.device_id()), &blob)
-                .map_err(|e| SignalProtocolError::InvalidState("store_session", e.to_string()))?;
+                .map_err(|e| self.note_storage_error("store_session", e))?;
             Ok(())
         })
     }
@@ -267,14 +313,15 @@ impl<'a> PreKeyStore for SignalDbStoreRef<'a> {
         let priv_b = record.private_key()?.serialize();
         self.with_db(|db| {
             db.save_pre_key(&self.our_service_id, u32::from(prekey_id), &pub_b, &priv_b)
-                .map_err(|e| SignalProtocolError::InvalidState("save_pre_key", e.to_string()))?;
+                .map_err(|e| self.note_storage_error("save_pre_key", e))?;
             Ok(())
         })
     }
 
     async fn remove_pre_key(&mut self, prekey_id: PreKeyId) -> Result<(), SignalProtocolError> {
         self.with_db(|db| {
-            let _ = db.remove_pre_key(&self.our_service_id, u32::from(prekey_id));
+            db.remove_pre_key(&self.our_service_id, u32::from(prekey_id))
+                .map_err(|e| self.note_storage_error("remove_pre_key", e))?;
             Ok(())
         })
     }
@@ -311,7 +358,7 @@ impl<'a> SignedPreKeyStore for SignalDbStoreRef<'a> {
         let ts = record.timestamp()?.epoch_millis();
         self.with_db(|db| {
             db.save_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id), ts, &pub_b, &priv_b, &sig)
-                .map_err(|e| SignalProtocolError::InvalidState("save_signed_pre_key", e.to_string()))?;
+                .map_err(|e| self.note_storage_error("save_signed_pre_key", e))?;
             Ok(())
         })
     }
@@ -339,7 +386,7 @@ impl<'a> KyberPreKeyStore for SignalDbStoreRef<'a> {
         let serialized = record.serialize()?;
         self.with_db(|db| {
             db.save_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id), &serialized, false)
-                .map_err(|e| SignalProtocolError::InvalidState("save_kyber_pre_key", e.to_string()))?;
+                .map_err(|e| self.note_storage_error("save_kyber_pre_key", e))?;
             Ok(())
         })
     }
@@ -357,7 +404,15 @@ impl<'a> KyberPreKeyStore for SignalDbStoreRef<'a> {
                 u32::from(ec_prekey_id),
                 &base_key.serialize(),
             )
-            .map_err(|e| SignalProtocolError::InvalidState("mark_kyber_pre_key_used", e.to_string()))?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE constraint") {
+                    // Genuine Kyber replay rejection (NOT a transient SQLite failure).
+                    SignalProtocolError::InvalidState("mark_kyber_pre_key_used", msg)
+                } else {
+                    self.note_storage_error("mark_kyber_pre_key_used", msg)
+                }
+            })?;
             Ok(())
         })
     }
@@ -380,7 +435,7 @@ impl<'a> SenderKeyStore for SignalDbStoreRef<'a> {
                 &distribution_id.to_string(),
                 &data,
             )
-            .map_err(|e| SignalProtocolError::InvalidState("store_sender_key", e.to_string()))?;
+            .map_err(|e| self.note_storage_error("store_sender_key", e))?;
             Ok(())
         })
     }
@@ -431,6 +486,8 @@ mod tests {
             our_service_id: our_sid.into(),
             identity_pair: local_pair,
             registration_id: 1,
+            storage_error: Arc::new(AtomicBool::new(false)),
+            keychange_events: Arc::new(Mutex::new(Vec::new())),
         };
 
         // Self identity check in BOTH directions rejects a spoofed self key!
@@ -500,6 +557,32 @@ mod tests {
         assert!(
             msgs.iter().any(|m| m.body.contains("Safety number changed")),
             "identity key replacement must persist a keychange timeline row"
+        );
+        assert!(
+            !store.take_keychange_events().is_empty(),
+            "save_identity must buffer keychange WireMessage events for UI notification"
+        );
+
+        // Round 5 (GPT H2): conversation.previousIdentityKey must reject mismatched candidate key on first send!
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let pni_sid = "PNI:dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let pni_addr = ProtocolAddress::new(pni_sid.to_owned(), DeviceId::new(1).unwrap());
+        let pk1 = IdentityKeyPair::generate(&mut rand::rng());
+        let pk2 = IdentityKeyPair::generate(&mut rand::rng());
+        {
+            let guard = db.lock().unwrap();
+            let pni_cid = guard.ensure_direct_conversation(pni_sid, None).unwrap();
+            let mut raw = guard.get_conversation_raw(&pni_cid).unwrap();
+            raw["previousIdentityKey"] = serde_json::json!(B64.encode(pk1.identity_key().serialize()));
+            guard.upsert_conversation_raw(&pni_cid, &raw).unwrap();
+        }
+        assert!(
+            store.is_trusted_identity(&pni_addr, pk1.identity_key(), Direction::Sending).await.unwrap(),
+            "matching previousIdentityKey must be trusted"
+        );
+        assert!(
+            !store.is_trusted_identity(&pni_addr, pk2.identity_key(), Direction::Sending).await.unwrap(),
+            "mismatched conversation.previousIdentityKey MUST be rejected on Sending"
         );
     }
 }

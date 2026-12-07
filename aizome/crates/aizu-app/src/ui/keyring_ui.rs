@@ -87,16 +87,25 @@ pub fn view_linking(linking: &WireLinkingState) -> Element<Msg> {
             .into()
     };
 
+    let link_committing = linking.error.is_none()
+        && (linking.step.starts_with("Confirming")
+            || linking.step.starts_with("Saving")
+            || linking.step.starts_with("Connecting and")
+            || linking.step.starts_with("Requesting"));
+    let mut header = row![
+        icon(Icon::QrCode).size(20.0).role(Role::Accent),
+        text("Link Signal Account").size(18.0).semibold(),
+        spacer(),
+    ]
+    .spacing(10.0);
+    if !link_committing {
+        header = header.push(button("Back").on_press(Msg::CancelLinking));
+    }
+
     container(
         container(
             column![
-                row![
-                    icon(Icon::QrCode).size(20.0).role(Role::Accent),
-                    text("Link Signal Account").size(18.0).semibold(),
-                    spacer(),
-                    button("Back").on_press(Msg::CancelLinking),
-                ]
-                .spacing(10.0),
+                header,
                 divider(),
                 body,
             ]

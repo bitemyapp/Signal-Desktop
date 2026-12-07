@@ -152,6 +152,9 @@ impl NativeCore {
             }
             dir
         };
+        if let Ok(mut db_g) = db_arc.lock() {
+            db_g.set_temp_attachment_dir(temp_media.path().to_path_buf());
+        }
 
         let socket_status = net.current_socket_status();
         let voice_notes = Arc::new(VoiceNoteManager::new(Arc::clone(&self.on_event)));
@@ -808,7 +811,7 @@ impl NativeCore {
             self.rt.block_on(async {
                 sess.net.stop().await;
             });
-            if let Ok(db) = sess.db.lock() {
+            if let Ok(mut db) = sess.db.lock() {
                 db.close_clean();
             }
             drop(sess);

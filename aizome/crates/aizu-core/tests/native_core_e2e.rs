@@ -57,7 +57,7 @@ fn native_rust_signal_core_lifecycle_and_bad_key_rejection() {
 
     // 3. Reopen with right key, write conversations + messages, verify FTS5 search & mark_read persistence
     {
-        let db = SignalDb::open(profile.path(), &good_key).expect("open SignalDb directly");
+        let mut db = SignalDb::open(profile.path(), &good_key).expect("open SignalDb directly");
         let cid = db
             .ensure_direct_conversation("11111111-1111-1111-1111-111111111111", Some("Alice"))
             .expect("create conversation");
