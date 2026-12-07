@@ -565,6 +565,16 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
         }
     }
 
+    if outgoing
+        && msg.status == Some(MessageStatus::Error)
+        && let Some(err_raw) = msg.error_text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let clean = err_raw
+            .strip_prefix("Signal core error (CORE): ")
+            .unwrap_or(err_raw);
+        content.push(text(clean).size(11.0).role(Role::Danger).into());
+    }
+
     content.push(row(footer).spacing(5.0).into());
 
     // Bubble styling: crisp Aizome geometry (hugs short messages cleanly, caps at 520pt)

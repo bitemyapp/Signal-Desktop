@@ -289,10 +289,15 @@ impl SenderKeyStore for SignalDbStore {
         record: &SenderKeyRecord,
     ) -> Result<(), SignalProtocolError> {
         let data = record.serialize()?;
-        let sender_id = format!("{}.{}", sender.name(), u32::from(sender.device_id()));
         let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        db.store_sender_key(&sender_id, &distribution_id.to_string(), &data)
-            .map_err(|e| SignalProtocolError::InvalidState("store_sender_key", e.to_string()))?;
+        db.store_sender_key(
+            &self.our_service_id,
+            sender.name(),
+            u32::from(sender.device_id()),
+            &distribution_id.to_string(),
+            &data,
+        )
+        .map_err(|e| SignalProtocolError::InvalidState("store_sender_key", e.to_string()))?;
         Ok(())
     }
 
@@ -301,9 +306,13 @@ impl SenderKeyStore for SignalDbStore {
         sender: &ProtocolAddress,
         distribution_id: Uuid,
     ) -> Result<Option<SenderKeyRecord>, SignalProtocolError> {
-        let sender_id = format!("{}.{}", sender.name(), u32::from(sender.device_id()));
         let db = self.db.lock().map_err(|_| SignalProtocolError::InvalidState("db", "mutex poisoned".into()))?;
-        let Some(data) = db.load_sender_key(&sender_id, &distribution_id.to_string()) else {
+        let Some(data) = db.load_sender_key(
+            &self.our_service_id,
+            sender.name(),
+            u32::from(sender.device_id()),
+            &distribution_id.to_string(),
+        ) else {
             return Ok(None);
         };
         Ok(Some(SenderKeyRecord::deserialize(&data)?))

@@ -128,6 +128,39 @@ pub struct AttachmentRecord {
     pub pending: bool,
 }
 
+/// Per-device sender key distribution tracking entry (matches Signal-Desktop `SenderKeyDeviceType`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SenderKeyDevice {
+    pub id: u32,
+    pub service_id: String,
+    pub registration_id: u32,
+}
+
+/// Group sender key metadata persisted in `conversations.json["senderKeyInfo"]`
+/// (matches Signal-Desktop `SenderKeyInfoType`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SenderKeyInfo {
+    pub created_at_date: u64,
+    pub distribution_id: String,
+    #[serde(default)]
+    pub member_devices: Vec<SenderKeyDevice>,
+}
+
+/// Cached zkgroup Group Send Endorsements stored in Signal-Desktop's
+/// `groupSendCombinedEndorsement` & `groupSendMemberEndorsement` tables.
+#[derive(Clone, Debug)]
+pub struct StoredGroupEndorsements {
+    pub group_id: String,
+    /// Unix expiration timestamp in seconds.
+    pub expiration: u64,
+    /// Serialized compressed combined endorsement (all members excluding local user).
+    pub combined_endorsement: Vec<u8>,
+    /// Map of lowercased member ACI -> serialized compressed member endorsement.
+    pub member_endorsements: HashMap<String, Vec<u8>>,
+}
+
 /// Stored identity key row from `identityKeys`.
 #[derive(Clone, Debug)]
 pub struct StoredIdentityRow {
@@ -288,6 +321,7 @@ impl SignalDb {
             if let Err(err) = normalize_lowercase_pni_keys(&conn) {
                 log::warn!("PNI key normalization note: {err}");
             }
+            ensure_group_send_endorsement_tables(&conn)?;
         }
 
         let has_message_attachments = table_exists(&conn, "message_attachments");
@@ -2274,27 +2308,259 @@ impl SignalDb {
         Ok(())
     }
 
-    pub fn load_sender_key(&self, sender_id: &str, distribution_id: &str) -> Option<Vec<u8>> {
-        let id = format!("{sender_id}--{distribution_id}");
+    pub fn load_all_sessions_for_service_id(&self, our_sid: &str, remote_sid: &str) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for dev in self.device_ids_for_service_id(our_sid, remote_sid) {
+            if let Some(blob) = self.load_session(our_sid, remote_sid, dev) {
+                out.push((dev, blob));
+            }
+        }
+        out
+    }
+
+    /// Resolve a contact's 16-byte Sealed Sender `UnidentifiedAccessKey` from `conversations.json`
+    /// (`accessKey` or derived from `profileKey` via `zkgroup::profiles::ProfileKey::derive_access_key`).
+    /// Returns `None` if `sealedSender` is explicitly disabled (`0`) or no key material is present.
+    pub fn contact_access_key(&self, service_id: &str) -> Option<[u8; 16]> {
+        let cid = self.find_conversation_id_by_service_id(service_id)?;
+        let convo = self.get_conversation_raw(&cid)?;
+        // Signal-Desktop SEALED_SENDER enum: 0 = DISABLED, 1 = ENABLED, 2 = UNKNOWN, 3 = UNRESTRICTED.
+        if convo.get("sealedSender").and_then(Value::as_i64) == Some(0) {
+            return None;
+        }
+        if let Some(ak_b64) = convo.get("accessKey").and_then(Value::as_str)
+            && let Ok(bytes) = B64.decode(ak_b64.trim())
+            && let Ok(arr) = <[u8; 16]>::try_from(bytes.as_slice())
+        {
+            return Some(arr);
+        }
+        if let Some(pk_val) = convo.get("profileKey")
+            && let Some(pk_bytes) = decode_bytes_value(pk_val)
+                .or_else(|| pk_val.as_str().and_then(|s| hex::decode(s.trim()).ok()))
+            && let Ok(pk_arr) = <[u8; 32]>::try_from(pk_bytes.as_slice())
+        {
+            let pk = zkgroup::profiles::ProfileKey::create(pk_arr);
+            return Some(pk.derive_access_key());
+        }
+        None
+    }
+
+    pub fn load_sender_key_info(&self, conversation_id: &str) -> Option<SenderKeyInfo> {
+        let convo = self.get_conversation_raw(conversation_id)?;
+        let raw = convo.get("senderKeyInfo")?;
+        serde_json::from_value(raw.clone()).ok()
+    }
+
+    pub fn save_sender_key_info(&self, conversation_id: &str, info: &SenderKeyInfo) -> Result<(), CoreError> {
+        let mut convo = self
+            .get_conversation_raw(conversation_id)
+            .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
+        if let Some(obj) = convo.as_object_mut() {
+            obj.insert(
+                "senderKeyInfo".into(),
+                serde_json::to_value(info).map_err(|e| core_err(e.to_string()))?,
+            );
+        }
+        self.upsert_conversation_raw(conversation_id, &convo)
+    }
+
+    pub fn load_group_send_endorsements(&self, group_id_b64: &str) -> Option<StoredGroupEndorsements> {
+        if !table_exists(&self.conn, "groupSendCombinedEndorsement")
+            || !table_exists(&self.conn, "groupSendMemberEndorsement")
+        {
+            return None;
+        }
+        let (expiration, combined): (i64, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT expiration, endorsement FROM groupSendCombinedEndorsement WHERE groupId = ?1 LIMIT 1",
+                [group_id_b64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()??;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT memberAci, endorsement FROM groupSendMemberEndorsement WHERE groupId = ?1",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([group_id_b64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .ok()?;
+        let mut member_endorsements = HashMap::new();
+        for row in rows.flatten() {
+            member_endorsements.insert(normalize_service_id(&row.0), row.1);
+        }
+        Some(StoredGroupEndorsements {
+            group_id: group_id_b64.to_owned(),
+            expiration: expiration.max(0) as u64,
+            combined_endorsement: combined,
+            member_endorsements,
+        })
+    }
+
+    pub fn replace_group_send_endorsements(
+        &self,
+        group_id_b64: &str,
+        expiration_secs: u64,
+        combined: &[u8],
+        members: &[(String, Vec<u8>)],
+    ) -> Result<(), CoreError> {
+        ensure_group_send_endorsement_tables(&self.conn)?;
+        self.conn
+            .execute_batch("SAVEPOINT replace_gse_sp")
+            .map_err(|e| core_err(format!("replace_gse savepoint: {e}")))?;
+        let res: Result<(), rusqlite::Error> = (|| {
+            self.conn.execute(
+                "DELETE FROM groupSendCombinedEndorsement WHERE groupId = ?1",
+                [group_id_b64],
+            )?;
+            self.conn.execute(
+                "DELETE FROM groupSendMemberEndorsement WHERE groupId = ?1",
+                [group_id_b64],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO groupSendCombinedEndorsement (groupId, expiration, endorsement)
+                 VALUES (?1, ?2, ?3)",
+                params![group_id_b64, expiration_secs as i64, combined],
+            )?;
+            let mut ins = self.conn.prepare(
+                "INSERT OR REPLACE INTO groupSendMemberEndorsement (groupId, memberAci, expiration, endorsement)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (member_aci, blob) in members {
+                let norm_aci = normalize_service_id(member_aci);
+                ins.execute(params![group_id_b64, norm_aci, expiration_secs as i64, blob])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT replace_gse_sp")
+                    .map_err(|e| core_err(format!("replace_gse release: {e}")))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT replace_gse_sp; RELEASE SAVEPOINT replace_gse_sp",
+                );
+                Err(core_err(format!("replace_group_send_endorsements: {e}")))
+            }
+        }
+    }
+
+    /// Load a SenderKey record using Signal-Desktop's canonical `QualifiedAddress` key format
+    /// (`{ourServiceId}:{senderServiceId}.{deviceId}--{distributionId}`), falling back to legacy
+    /// unprefixed `{senderServiceId}.{deviceId}--{distributionId}` rows written by older Aizu builds.
+    pub fn load_sender_key(
+        &self,
+        our_sid: &str,
+        sender_sid: &str,
+        device_id: u32,
+        distribution_id: &str,
+    ) -> Option<Vec<u8>> {
+        let our_norm = normalize_service_id(our_sid);
+        let sender_norm = normalize_service_id(sender_sid);
+        let dist_norm = distribution_id.trim().to_lowercase();
+        let canonical_sender = format!("{our_norm}:{sender_norm}.{device_id}");
+        let canonical_id = format!("{canonical_sender}--{dist_norm}");
+        let legacy_sender = format!("{sender_norm}.{device_id}");
+        let legacy_id = format!("{legacy_sender}--{dist_norm}");
         self.conn
             .query_row(
-                "SELECT data FROM senderKeys WHERE id = ?1 OR (lower(senderId) = lower(?2) AND lower(distributionId) = lower(?3)) LIMIT 1",
-                params![id, sender_id, distribution_id],
+                "SELECT data FROM senderKeys
+                 WHERE lower(id) = lower(?1)
+                    OR (lower(senderId) = lower(?2) AND lower(distributionId) = lower(?3))
+                    OR lower(id) = lower(?4)
+                    OR (lower(senderId) = lower(?5) AND lower(distributionId) = lower(?3))
+                 ORDER BY CASE
+                     WHEN lower(id) = lower(?1) OR lower(senderId) = lower(?2) THEN 0
+                     ELSE 1
+                 END, rowid DESC
+                 LIMIT 1",
+                params![canonical_id, canonical_sender, dist_norm, legacy_id, legacy_sender],
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()
             .ok()?
     }
 
-    pub fn store_sender_key(&self, sender_id: &str, distribution_id: &str, data: &[u8]) -> Result<(), CoreError> {
-        let id = format!("{sender_id}--{distribution_id}");
+    pub fn store_sender_key(
+        &self,
+        our_sid: &str,
+        sender_sid: &str,
+        device_id: u32,
+        distribution_id: &str,
+        data: &[u8],
+    ) -> Result<(), CoreError> {
+        let our_norm = normalize_service_id(our_sid);
+        let sender_norm = normalize_service_id(sender_sid);
+        let dist_norm = distribution_id.trim().to_lowercase();
+        let canonical_sender = format!("{our_norm}:{sender_norm}.{device_id}");
+        let canonical_id = format!("{canonical_sender}--{dist_norm}");
+        let legacy_sender = format!("{sender_norm}.{device_id}");
+        let legacy_id = format!("{legacy_sender}--{dist_norm}");
+
         self.conn
-            .execute(
+            .execute_batch("SAVEPOINT store_sk_sp")
+            .map_err(|e| core_err(format!("store_sender_key savepoint: {e}")))?;
+        let res: Result<(), rusqlite::Error> = (|| {
+            self.conn.execute(
+                "DELETE FROM senderKeys
+                 WHERE (lower(id) = lower(?1) OR lower(id) = lower(?2)
+                        OR ((lower(senderId) = lower(?3) OR lower(senderId) = lower(?4))
+                            AND lower(distributionId) = lower(?5)))
+                   AND id != ?1",
+                params![canonical_id, legacy_id, canonical_sender, legacy_sender, dist_norm],
+            )?;
+            self.conn.execute(
                 "INSERT OR REPLACE INTO senderKeys (id, senderId, distributionId, data, lastUpdatedDate)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, sender_id, distribution_id, data, now_ms() as i64],
+                params![canonical_id, canonical_sender, dist_norm, data, now_ms() as i64],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT store_sk_sp")
+                    .map_err(|e| core_err(format!("store_sender_key release: {e}")))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT store_sk_sp; RELEASE SAVEPOINT store_sk_sp",
+                );
+                Err(core_err(format!("store_sender_key: {e}")))
+            }
+        }
+    }
+
+    pub fn remove_sender_key(
+        &self,
+        our_sid: &str,
+        sender_sid: &str,
+        device_id: u32,
+        distribution_id: &str,
+    ) -> Result<(), CoreError> {
+        let our_norm = normalize_service_id(our_sid);
+        let sender_norm = normalize_service_id(sender_sid);
+        let dist_norm = distribution_id.trim().to_lowercase();
+        let canonical_sender = format!("{our_norm}:{sender_norm}.{device_id}");
+        let canonical_id = format!("{canonical_sender}--{dist_norm}");
+        let legacy_sender = format!("{sender_norm}.{device_id}");
+        let legacy_id = format!("{legacy_sender}--{dist_norm}");
+        self.conn
+            .execute(
+                "DELETE FROM senderKeys
+                 WHERE lower(id) = lower(?1) OR lower(id) = lower(?2)
+                    OR ((lower(senderId) = lower(?3) OR lower(senderId) = lower(?4))
+                        AND lower(distributionId) = lower(?5))",
+                params![canonical_id, legacy_id, canonical_sender, legacy_sender, dist_norm],
             )
-            .map_err(|e| core_err(format!("store_sender_key: {e}")))?;
+            .map_err(|e| core_err(format!("remove_sender_key: {e}")))?;
         Ok(())
     }
 
@@ -2593,6 +2859,26 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
         );",
     )
     .map_err(|e| core_err(format!("bootstrap fresh schema: {e}")))?;
+    ensure_group_send_endorsement_tables(conn)?;
+    Ok(())
+}
+
+fn ensure_group_send_endorsement_tables(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS groupSendCombinedEndorsement (
+            groupId TEXT NOT NULL PRIMARY KEY,
+            expiration INTEGER NOT NULL,
+            endorsement BLOB NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS groupSendMemberEndorsement (
+            groupId TEXT NOT NULL,
+            memberAci TEXT NOT NULL,
+            expiration INTEGER NOT NULL,
+            endorsement BLOB NOT NULL,
+            PRIMARY KEY (groupId, memberAci)
+        ) STRICT;",
+    )
+    .map_err(|e| core_err(format!("ensure groupSendEndorsement tables: {e}")))?;
     Ok(())
 }
 
@@ -3671,5 +3957,75 @@ mod tests {
         let (pub_k, priv_k) = db.load_pre_key(pni_lower, 5).expect("load prekey");
         assert_eq!(pub_k, vec![0x55u8; 33]);
         assert_eq!(priv_k, vec![0x66u8; 32]);
+    }
+
+    #[test]
+    fn sender_keys_qualified_address_endorsements_and_access_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("56".repeat(32)).expect("hex key");
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db");
+
+        let our = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let peer = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let dist = "11111111-2222-4333-8444-555555555555";
+
+        // 1. Legacy unprefixed Aizu senderKeys row is still readable as fallback.
+        db.conn
+            .execute(
+                "INSERT INTO senderKeys (id, senderId, distributionId, data, lastUpdatedDate)
+                 VALUES (?1, ?2, ?3, ?4, 100)",
+                params![format!("{peer}.1--{dist}"), format!("{peer}.1"), dist, b"legacy-sk".as_slice()],
+            )
+            .expect("insert legacy sk");
+        assert_eq!(
+            db.load_sender_key(our, peer, 1, dist).as_deref(),
+            Some(b"legacy-sk".as_slice())
+        );
+
+        // 2. Storing writes Signal-Desktop's canonical `{our}:{sender}.{dev}--{dist}` and removes legacy row.
+        db.store_sender_key(our, peer, 1, dist, b"canonical-sk")
+            .expect("store canonical sk");
+        assert_eq!(
+            db.load_sender_key(our, peer, 1, dist).as_deref(),
+            Some(b"canonical-sk".as_slice())
+        );
+        let sk_ids: Vec<String> = db
+            .conn
+            .prepare("SELECT id FROM senderKeys")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(sk_ids, vec![format!("{our}:{peer}.1--{dist}")]);
+
+        db.remove_sender_key(our, peer, 1, dist).expect("remove sk");
+        assert!(db.load_sender_key(our, peer, 1, dist).is_none());
+
+        // 3. GroupSendEndorsements table roundtrip & SenderKeyInfo roundtrip.
+        let gid = B64.encode([0x77u8; 32]);
+        db.replace_group_send_endorsements(
+            &gid,
+            1_800_000_000,
+            &[0x01; 33],
+            &[(our.to_owned(), vec![0x02; 33]), (peer.to_owned(), vec![0x03; 33])],
+        )
+        .expect("replace endorsements");
+        let loaded = db.load_group_send_endorsements(&gid).expect("load endorsements");
+        assert_eq!(loaded.expiration, 1_800_000_000);
+        assert_eq!(loaded.combined_endorsement, vec![0x01; 33]);
+        assert_eq!(loaded.member_endorsements.get(peer).map(Vec::as_slice), Some([0x03; 33].as_slice()));
+
+        // 4. contact_access_key derives 16-byte access key from profileKey and respects sealedSender == 0.
+        let cid = db.ensure_direct_conversation(peer, None).expect("convo");
+        let mut raw = db.get_conversation_raw(&cid).expect("raw");
+        let pk_bytes = [0x42u8; 32];
+        raw["profileKey"] = json!(B64.encode(pk_bytes));
+        db.upsert_conversation_raw(&cid, &raw).expect("save pk");
+        let expected_ak = zkgroup::profiles::ProfileKey::create(pk_bytes).derive_access_key();
+        assert_eq!(db.contact_access_key(peer), Some(expected_ak));
+        raw["sealedSender"] = json!(0);
+        db.upsert_conversation_raw(&cid, &raw).expect("disable sealed sender");
+        assert_eq!(db.contact_access_key(peer), None);
     }
 }

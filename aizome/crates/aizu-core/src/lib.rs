@@ -625,7 +625,8 @@ impl NativeCore {
     }
 
     pub fn retry_message(&self, message_id: &str) -> Result<(), CoreError> {
-        let (cid, body) = self.with_db(|db| {
+        let net = self.net()?;
+        let cid = self.with_db(|db| {
             let m = db
                 .get_message_raw(message_id)
                 .ok_or_else(|| core_err("Message not found".into()))?;
@@ -634,10 +635,26 @@ impl NativeCore {
                 .and_then(Value::as_str)
                 .ok_or_else(|| core_err("missing conversationId".into()))?
                 .to_owned();
-            let body = m.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
-            Ok((cid, body))
+            Ok(cid)
         })?;
-        let _ = self.send_message(&cid, &body, None, &[])?;
+        let mid = message_id.to_owned();
+        let target_cid = cid.clone();
+        let resent = self
+            .rt
+            .block_on(async move { net.retry_message(&mid, &target_cid).await })?;
+        // Remove the old failed message row so retrying replaces it cleanly instead of duplicating.
+        if resent.is_some()
+            && self
+                .with_db(|db| db.delete_message_local(message_id))
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            (self.on_event)(CoreEvent::MessageRemoved {
+                id: message_id.to_owned(),
+                conversation_id: cid,
+            });
+        }
         Ok(())
     }
 

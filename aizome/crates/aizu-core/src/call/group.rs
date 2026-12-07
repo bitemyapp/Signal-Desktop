@@ -1868,11 +1868,11 @@ async fn broadcast_group_call_update(
         })),
         ..Default::default()
     };
-    for (sid, _) in &group.members {
-        if sid.eq_ignore_ascii_case(&creds.aci) {
-            continue;
-        }
-        let _ = net.send_content_to_service_id(creds, sid, &content, ts, false, false).await;
+    if let Err(e) = net
+        .send_content_to_group_conversation(creds, &group.conversation_id, &content, ts, false, false)
+        .await
+    {
+        log::warn!("GroupCallUpdate broadcast failed: {e}");
     }
 }
 
