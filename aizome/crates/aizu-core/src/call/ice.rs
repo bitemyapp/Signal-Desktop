@@ -19,6 +19,7 @@ pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 
 pub const STUN_BINDING_REQUEST: u16 = 0x0001;
 pub const STUN_BINDING_RESPONSE: u16 = 0x0101;
+pub const STUN_BINDING_ERROR: u16 = 0x0111;
 pub const TURN_ALLOCATE_REQUEST: u16 = 0x0003;
 pub const TURN_ALLOCATE_RESPONSE: u16 = 0x0103;
 pub const TURN_ALLOCATE_ERROR: u16 = 0x0113;
@@ -120,7 +121,8 @@ impl ParsedCandidate {
         let priority: u32 = parts[3].parse().ok()?;
         let ip: IpAddr = parts[4].parse().ok()?;
         let port: u16 = parts[5].parse().ok()?;
-        if port == 0 || ip.is_loopback() || ip.is_unspecified() {
+        let is_v6_link_local = matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xFFC0) == 0xFE80);
+        if port == 0 || ip.is_loopback() || ip.is_unspecified() || is_v6_link_local {
             return None;
         }
         let kind = if parts[6] == "typ" {
@@ -219,6 +221,8 @@ pub struct StunMessage {
     pub nonce: Option<String>,
     pub error_code: Option<u16>,
     pub use_candidate: bool,
+    pub ice_controlling: Option<u64>,
+    pub ice_controlled: Option<u64>,
 }
 
 pub fn parse_stun_message(buf: &[u8]) -> Option<StunMessage> {
@@ -245,6 +249,8 @@ pub fn parse_stun_message(buf: &[u8]) -> Option<StunMessage> {
         nonce: None,
         error_code: None,
         use_candidate: false,
+        ice_controlling: None,
+        ice_controlled: None,
     };
 
     let mut pos = 20usize;
@@ -274,6 +280,16 @@ pub fn parse_stun_message(buf: &[u8]) -> Option<StunMessage> {
                 out.error_code = Some(class * 100 + number);
             }
             ATTR_USE_CANDIDATE => out.use_candidate = true,
+            ATTR_ICE_CONTROLLING if val.len() == 8 => {
+                out.ice_controlling = Some(u64::from_be_bytes([
+                    val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+                ]));
+            }
+            ATTR_ICE_CONTROLLED if val.len() == 8 => {
+                out.ice_controlled = Some(u64::from_be_bytes([
+                    val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+                ]));
+            }
             _ => {}
         }
         let padded = (attr_len + 3) & !3;
@@ -382,6 +398,22 @@ pub fn build_ice_binding_response(tx_id: [u8; 12], peer: SocketAddr, local_pwd: 
 
     let xor_addr = encode_xor_addr(peer, &tx_id);
     push_attr(&mut pkt, ATTR_XOR_MAPPED_ADDRESS, &xor_addr);
+    append_message_integrity(&mut pkt, local_pwd.as_bytes());
+    append_fingerprint(&mut pkt);
+    pkt
+}
+
+/// Build an ICE STUN Binding Error Response with `487 Role Conflict` (RFC 8445 §7.3.1.1).
+pub fn build_ice_role_conflict_response(tx_id: [u8; 12], local_pwd: &str) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(96);
+    pkt.extend_from_slice(&STUN_BINDING_ERROR.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt.extend_from_slice(&tx_id);
+
+    let mut err_val = vec![0u8, 0u8, 4u8, 87u8];
+    err_val.extend_from_slice(b"Role Conflict");
+    push_attr(&mut pkt, ATTR_ERROR_CODE, &err_val);
     append_message_integrity(&mut pkt, local_pwd.as_bytes());
     append_fingerprint(&mut pkt);
     pkt
@@ -854,183 +886,211 @@ impl TurnTcpClient {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<TurnTcpInbound>();
 
         let task = tokio::spawn(async move {
-            let Some((mut stream, spec)) = connect_first_turn_tcp(&specs).await else {
-                let _ = in_tx.send(TurnTcpInbound::Closed);
-                return;
-            };
-
-            let mut alloc_tx_id = random_tx_id();
-            let alloc = build_turn_allocate_request(alloc_tx_id);
-            if stream.write_all(&alloc).await.is_err() {
-                let _ = in_tx.send(TurnTcpInbound::Closed);
-                return;
-            }
-
-            let mut framer = StunTcpFramer::default();
-            let mut read_buf = vec![0u8; 4096];
-            let mut realm: Option<String> = None;
-            let mut nonce: Option<String> = None;
-            let mut allocated = false;
-            let mut alloc_auth_retries: u8 = 0;
-            let mut refresh_auth_retries: u8 = 0;
             let mut known_peers: Vec<SocketAddr> = Vec::new();
-            let mut permitted: HashSet<IpAddr> = HashSet::new();
-            let mut last_refresh = Instant::now();
-            let mut refresh_tick = tokio::time::interval(Duration::from_secs(30));
+            let mut spec_offset = 0usize;
 
-            loop {
-                tokio::select! {
-                    rd = stream.read(&mut read_buf) => {
-                        let Ok(n) = rd else { break };
-                        if n == 0 {
-                            break;
-                        }
-                        framer.push(&read_buf[..n]);
-                        while let Some(frame) = framer.next_frame() {
-                            if !is_stun_packet(&frame) {
-                                continue;
+            // Try each TCP/TLS relay spec in order; if a relay fails allocation before succeeding,
+            // fall through to the remaining specs instead of immediately emitting Closed.
+            while spec_offset < specs.len() {
+                let Some((mut stream, spec, matched_rel_idx)) =
+                    connect_first_turn_tcp(&specs[spec_offset..]).await
+                else {
+                    break;
+                };
+                spec_offset += matched_rel_idx + 1;
+
+                let mut alloc_tx_id = random_tx_id();
+                let alloc = build_turn_allocate_request(alloc_tx_id);
+                if stream.write_all(&alloc).await.is_err() {
+                    continue;
+                }
+
+                let mut framer = StunTcpFramer::default();
+                let mut read_buf = vec![0u8; 4096];
+                let mut realm: Option<String> = None;
+                let mut nonce: Option<String> = None;
+                let mut relayed_addr: Option<SocketAddr> = None;
+                let mut alloc_auth_retries: u8 = 0;
+                let mut refresh_auth_retries: u8 = 0;
+                let mut permitted: HashSet<IpAddr> = HashSet::new();
+                let mut last_refresh = Instant::now();
+                let mut refresh_tick = tokio::time::interval(Duration::from_secs(30));
+
+                let mut allocated_ever = false;
+                let mut out_closed = false;
+
+                loop {
+                    tokio::select! {
+                        rd = stream.read(&mut read_buf) => {
+                            let Ok(n) = rd else { break };
+                            if n == 0 {
+                                break;
                             }
-                            let Some(stun) = parse_stun_message(&frame) else { continue };
-                            match stun.msg_type {
-                                TURN_ALLOCATE_ERROR => {
-                                    if stun.tx_id == alloc_tx_id
-                                        && matches!(stun.error_code, Some(401 | 438))
-                                        && alloc_auth_retries < 3
-                                        && let (Some(r), Some(nc)) = (stun.realm, stun.nonce)
-                                    {
-                                        alloc_auth_retries += 1;
-                                        realm = Some(r.clone());
-                                        nonce = Some(nc.clone());
-                                        alloc_tx_id = random_tx_id();
-                                        let req = build_turn_allocate_auth(
-                                            alloc_tx_id, &spec.username, &r, &nc, &spec.password,
-                                        );
-                                        if stream.write_all(&req).await.is_err() {
-                                            let _ = in_tx.send(TurnTcpInbound::Closed);
-                                            return;
-                                        }
-                                    } else if stun.tx_id == alloc_tx_id {
-                                        let _ = in_tx.send(TurnTcpInbound::Closed);
-                                        return;
-                                    }
+                            framer.push(&read_buf[..n]);
+                            let mut fatal_alloc_err = false;
+                            while let Some(frame) = framer.next_frame() {
+                                if !is_stun_packet(&frame) {
+                                    continue;
                                 }
-                                TURN_ALLOCATE_RESPONSE => {
-                                    if stun.tx_id == alloc_tx_id
-                                        && let Some(relayed) = stun.xor_relayed_address
-                                    {
-                                        allocated = true;
-                                        alloc_auth_retries = 0;
-                                        refresh_auth_retries = 0;
-                                        last_refresh = Instant::now();
-                                        let _ = in_tx.send(TurnTcpInbound::Allocated(relayed));
-                                        if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
-                                            for &p in &known_peers {
-                                                if permitted.insert(p.ip()) {
-                                                    let perm = build_turn_create_permission(
-                                                        random_tx_id(), p, &spec.username, r, nc, &spec.password,
-                                                    );
-                                                    let _ = stream.write_all(&perm).await;
+                                let Some(stun) = parse_stun_message(&frame) else { continue };
+                                match stun.msg_type {
+                                    TURN_ALLOCATE_ERROR => {
+                                        if stun.tx_id == alloc_tx_id
+                                            && matches!(stun.error_code, Some(401 | 438))
+                                            && alloc_auth_retries < 3
+                                            && let (Some(r), Some(nc)) = (stun.realm, stun.nonce)
+                                        {
+                                            alloc_auth_retries += 1;
+                                            realm = Some(r.clone());
+                                            nonce = Some(nc.clone());
+                                            alloc_tx_id = random_tx_id();
+                                            let req = build_turn_allocate_auth(
+                                                alloc_tx_id, &spec.username, &r, &nc, &spec.password,
+                                            );
+                                            if stream.write_all(&req).await.is_err() {
+                                                fatal_alloc_err = true;
+                                                break;
+                                            }
+                                        } else if stun.tx_id == alloc_tx_id {
+                                            fatal_alloc_err = true;
+                                            break;
+                                        }
+                                    }
+                                    TURN_ALLOCATE_RESPONSE => {
+                                        if stun.tx_id == alloc_tx_id
+                                            && let Some(relayed) = stun.xor_relayed_address
+                                        {
+                                            relayed_addr = Some(relayed);
+                                            allocated_ever = true;
+                                            alloc_auth_retries = 0;
+                                            refresh_auth_retries = 0;
+                                            last_refresh = Instant::now();
+                                            let _ = in_tx.send(TurnTcpInbound::Allocated(relayed));
+                                            if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
+                                                for &p in &known_peers {
+                                                    if p.is_ipv4() == relayed.is_ipv4() && permitted.insert(p.ip()) {
+                                                        let perm = build_turn_create_permission(
+                                                            random_tx_id(), p, &spec.username, r, nc, &spec.password,
+                                                        );
+                                                        let _ = stream.write_all(&perm).await;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                TURN_REFRESH_ERROR | TURN_CREATE_PERMISSION_ERROR => {
-                                    if matches!(stun.error_code, Some(401 | 438))
-                                        && refresh_auth_retries < 3
-                                        && let Some(nc) = stun.nonce
-                                    {
-                                        refresh_auth_retries += 1;
-                                        if let Some(r) = stun.realm {
-                                            realm = Some(r);
-                                        }
-                                        nonce = Some(nc.clone());
-                                        if let Some(r) = realm.as_deref() {
-                                            let ref_pkt = build_turn_refresh(
-                                                random_tx_id(), &spec.username, r, &nc, &spec.password,
-                                            );
-                                            let _ = stream.write_all(&ref_pkt).await;
-                                            for &p in &known_peers {
-                                                let perm = build_turn_create_permission(
-                                                    random_tx_id(), p, &spec.username, r, &nc, &spec.password,
+                                    TURN_REFRESH_ERROR | TURN_CREATE_PERMISSION_ERROR => {
+                                        if matches!(stun.error_code, Some(401 | 438))
+                                            && refresh_auth_retries < 3
+                                            && let Some(nc) = stun.nonce
+                                        {
+                                            refresh_auth_retries += 1;
+                                            if let Some(r) = stun.realm {
+                                                realm = Some(r);
+                                            }
+                                            nonce = Some(nc.clone());
+                                            if let (Some(r), Some(relayed)) = (realm.as_deref(), relayed_addr) {
+                                                let ref_pkt = build_turn_refresh(
+                                                    random_tx_id(), &spec.username, r, &nc, &spec.password,
                                                 );
-                                                let _ = stream.write_all(&perm).await;
+                                                let _ = stream.write_all(&ref_pkt).await;
+                                                for &p in &known_peers {
+                                                    if p.is_ipv4() == relayed.is_ipv4() {
+                                                        let perm = build_turn_create_permission(
+                                                            random_tx_id(), p, &spec.username, r, &nc, &spec.password,
+                                                        );
+                                                        let _ = stream.write_all(&perm).await;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                0x0104 => {
-                                    // TURN Refresh Success Response resets stale-nonce retry budget.
-                                    refresh_auth_retries = 0;
-                                }
-                                TURN_DATA_INDICATION => {
-                                    if let (Some(peer), Some(payload)) = (stun.xor_peer_address, stun.data) {
-                                        let _ = in_tx.send(TurnTcpInbound::Data { peer, payload });
+                                    0x0104 => {
+                                        // TURN Refresh Success Response resets stale-nonce retry budget.
+                                        refresh_auth_retries = 0;
                                     }
+                                    TURN_DATA_INDICATION => {
+                                        if let (Some(peer), Some(payload)) = (stun.xor_peer_address, stun.data) {
+                                            let _ = in_tx.send(TurnTcpInbound::Data { peer, payload });
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
+                            }
+                            if fatal_alloc_err {
+                                break;
                             }
                         }
-                    }
-                    cmd = out_rx.recv() => match cmd {
-                        Some(TurnTcpOutbound::CreatePermission(peer)) => {
-                            if !known_peers.contains(&peer) {
-                                known_peers.push(peer);
+                        cmd = out_rx.recv() => match cmd {
+                            Some(TurnTcpOutbound::CreatePermission(peer)) => {
+                                if !known_peers.contains(&peer) {
+                                    known_peers.push(peer);
+                                }
+                                if let Some(relayed) = relayed_addr
+                                    && peer.is_ipv4() == relayed.is_ipv4()
+                                    && permitted.insert(peer.ip())
+                                    && let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref())
+                                {
+                                    let perm = build_turn_create_permission(
+                                        random_tx_id(), peer, &spec.username, r, nc, &spec.password,
+                                    );
+                                    if stream.write_all(&perm).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
-                            if allocated
-                                && permitted.insert(peer.ip())
+                            Some(TurnTcpOutbound::SendPacket { peer, payload }) => {
+                                if let Some(relayed) = relayed_addr
+                                    && peer.is_ipv4() == relayed.is_ipv4()
+                                {
+                                    if permitted.insert(peer.ip()) {
+                                        if !known_peers.contains(&peer) {
+                                            known_peers.push(peer);
+                                        }
+                                        if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
+                                            let perm = build_turn_create_permission(
+                                                random_tx_id(), peer, &spec.username, r, nc, &spec.password,
+                                            );
+                                            let _ = stream.write_all(&perm).await;
+                                        }
+                                    }
+                                    let ind = build_turn_send_indication(peer, &payload);
+                                    if stream.write_all(&ind).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                out_closed = true;
+                                break;
+                            }
+                        },
+                        _ = refresh_tick.tick() => {
+                            if let Some(relayed) = relayed_addr
+                                && last_refresh.elapsed() >= Duration::from_secs(240)
                                 && let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref())
                             {
-                                let perm = build_turn_create_permission(
-                                    random_tx_id(), peer, &spec.username, r, nc, &spec.password,
+                                last_refresh = Instant::now();
+                                refresh_auth_retries = 0;
+                                let ref_pkt = build_turn_refresh(
+                                    random_tx_id(), &spec.username, r, nc, &spec.password,
                                 );
-                                if stream.write_all(&perm).await.is_err() {
+                                if stream.write_all(&ref_pkt).await.is_err() {
                                     break;
                                 }
-                            }
-                        }
-                        Some(TurnTcpOutbound::SendPacket { peer, payload }) => {
-                            if allocated {
-                                if permitted.insert(peer.ip()) {
-                                    if !known_peers.contains(&peer) {
-                                        known_peers.push(peer);
-                                    }
-                                    if let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref()) {
+                                for &p in &known_peers {
+                                    if p.is_ipv4() == relayed.is_ipv4() {
                                         let perm = build_turn_create_permission(
-                                            random_tx_id(), peer, &spec.username, r, nc, &spec.password,
+                                            random_tx_id(), p, &spec.username, r, nc, &spec.password,
                                         );
                                         let _ = stream.write_all(&perm).await;
                                     }
                                 }
-                                let ind = build_turn_send_indication(peer, &payload);
-                                if stream.write_all(&ind).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        None => break,
-                    },
-                    _ = refresh_tick.tick() => {
-                        if allocated
-                            && last_refresh.elapsed() >= Duration::from_secs(240)
-                            && let (Some(r), Some(nc)) = (realm.as_deref(), nonce.as_deref())
-                        {
-                            last_refresh = Instant::now();
-                            refresh_auth_retries = 0;
-                            let ref_pkt = build_turn_refresh(
-                                random_tx_id(), &spec.username, r, nc, &spec.password,
-                            );
-                            if stream.write_all(&ref_pkt).await.is_err() {
-                                break;
-                            }
-                            for &p in &known_peers {
-                                let perm = build_turn_create_permission(
-                                    random_tx_id(), p, &spec.username, r, nc, &spec.password,
-                                );
-                                let _ = stream.write_all(&perm).await;
                             }
                         }
                     }
+                }
+                if allocated_ever || out_closed {
+                    break;
                 }
             }
             let _ = in_tx.send(TurnTcpInbound::Closed);
@@ -1045,13 +1105,23 @@ impl TurnTcpClient {
         }
     }
 
+    pub fn family_matches(&self, peer: SocketAddr) -> bool {
+        self.relayed_addr.is_some_and(|r| r.is_ipv4() == peer.is_ipv4())
+    }
+
     pub fn create_permission(&mut self, peer: SocketAddr) {
+        if self.relayed_addr.is_some_and(|r| r.is_ipv4() != peer.is_ipv4()) {
+            return;
+        }
         if self.permitted_ips.insert(peer.ip()) {
             let _ = self.tx.send(TurnTcpOutbound::CreatePermission(peer));
         }
     }
 
     pub fn send_packet(&self, peer: SocketAddr, payload: &[u8]) {
+        if !self.family_matches(peer) {
+            return;
+        }
         let _ = self.tx.send(TurnTcpOutbound::SendPacket {
             peer,
             payload: payload.to_vec(),
@@ -1065,7 +1135,7 @@ impl Drop for TurnTcpClient {
     }
 }
 
-async fn connect_first_turn_tcp(specs: &[TurnTcpRelaySpec]) -> Option<(TcpOrTls, TurnTcpRelaySpec)> {
+async fn connect_first_turn_tcp(specs: &[TurnTcpRelaySpec]) -> Option<(TcpOrTls, TurnTcpRelaySpec, usize)> {
     let mut root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let libsignal_net::certs::RootCertificates::FromStaticDers(ders) =
         libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES
@@ -1080,7 +1150,7 @@ async fn connect_first_turn_tcp(specs: &[TurnTcpRelaySpec]) -> Option<(TcpOrTls,
             .with_no_client_auth(),
     );
 
-    for spec in specs {
+    for (idx, spec) in specs.iter().enumerate() {
         // Use (host, port) tuple so bare IPv6 literals connect cleanly without bracket formatting bugs.
         let Ok(Ok(tcp)) =
             tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((spec.connect_host.as_str(), spec.port))).await
@@ -1096,10 +1166,10 @@ async fn connect_first_turn_tcp(specs: &[TurnTcpRelaySpec]) -> Option<(TcpOrTls,
             if let Ok(Ok(tls)) =
                 tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp)).await
             {
-                return Some((TcpOrTls::Tls(tls), spec.clone()));
+                return Some((TcpOrTls::Tls(tls), spec.clone(), idx));
             }
         } else {
-            return Some((TcpOrTls::Tcp(tcp), spec.clone()));
+            return Some((TcpOrTls::Tcp(tcp), spec.clone(), idx));
         }
     }
     None
@@ -1221,5 +1291,55 @@ mod tests {
 
         // RFC 1321 MD5 sanity check ("message digest")
         assert_eq!(hex::encode(md5_digest(b"message digest")), "f96b697d7cb7938d525a2f31aaf161d0");
+    }
+
+    #[test]
+    fn ice_rejects_link_local_ipv6_and_parses_role_conflict_487() {
+        // L2: Link-local IPv6 candidates (fe80::/10) must be rejected while global IPv6 is accepted.
+        let ll = "candidate:1 1 UDP 2122260223 fe80::1234:5678:9abc:def0 54321 typ host";
+        assert!(ParsedCandidate::parse_sdp_line(ll).is_none());
+        let global = "candidate:1 1 UDP 2122260223 2001:db8::1 54321 typ host";
+        assert!(ParsedCandidate::parse_sdp_line(global).is_some());
+
+        // L3: ICE-CONTROLLING / ICE-CONTROLLED tie-breaker parsing and 487 Role Conflict roundtrip.
+        let tx = [0xAA; 12];
+        let req_ctrl = build_ice_binding_request(tx, "ru", "lu", "pwd123", 1000, true, 0x0102_0304_0506_0708, false);
+        let parsed_ctrl = parse_stun_message(&req_ctrl).expect("parse controlling");
+        assert_eq!(parsed_ctrl.ice_controlling, Some(0x0102_0304_0506_0708));
+        assert_eq!(parsed_ctrl.ice_controlled, None);
+
+        let req_ctld = build_ice_binding_request(tx, "ru", "lu", "pwd123", 1000, false, 0x1112_1314_1516_1718, false);
+        let parsed_ctld = parse_stun_message(&req_ctld).expect("parse controlled");
+        assert_eq!(parsed_ctld.ice_controlling, None);
+        assert_eq!(parsed_ctld.ice_controlled, Some(0x1112_1314_1516_1718));
+
+        let err487 = build_ice_role_conflict_response(tx, "localpwd487");
+        let parsed_err = parse_stun_message(&err487).expect("parse 487");
+        assert_eq!(parsed_err.msg_type, STUN_BINDING_ERROR);
+        assert_eq!(parsed_err.tx_id, tx);
+        assert_eq!(parsed_err.error_code, Some(487));
+        assert!(verify_stun_integrity(&err487, b"localpwd487"));
+        assert!(!verify_stun_integrity(&err487, b"wrongpwd"));
+    }
+
+    #[tokio::test]
+    async fn turn_tcp_client_filters_mismatched_address_family() {
+        let mut client = TurnTcpClient::spawn(Vec::new());
+        let v4_relay: SocketAddr = "198.51.100.1:49152".parse().unwrap();
+        let v4_peer: SocketAddr = "203.0.113.5:5000".parse().unwrap();
+        let v6_peer: SocketAddr = "[2001:db8::5]:5000".parse().unwrap();
+
+        // Unallocated client matches nothing.
+        assert!(!client.family_matches(v4_peer));
+        assert!(!client.family_matches(v6_peer));
+
+        // Allocated IPv4 relay matches IPv4 peers and rejects IPv6 peers (M1).
+        client.relayed_addr = Some(v4_relay);
+        assert!(client.family_matches(v4_peer));
+        assert!(!client.family_matches(v6_peer));
+        client.create_permission(v6_peer);
+        assert!(client.permitted_ips.is_empty());
+        client.create_permission(v4_peer);
+        assert!(client.permitted_ips.contains(&v4_peer.ip()));
     }
 }

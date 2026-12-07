@@ -36,15 +36,15 @@ use crate::call::audio::{OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder,
 use crate::call::devices::{SelectedMediaDevices, enumerate_media_devices};
 use crate::call::screencast::ScreenCastCapture;
 use crate::call::ice::{
-    CandidateKind, ParsedCandidate, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE,
-    TURN_ALLOCATE_ERROR, TURN_ALLOCATE_RESPONSE, TURN_CREATE_PERMISSION_ERROR,
-    TURN_CREATE_PERMISSION_RESPONSE, TURN_DATA_INDICATION, TURN_REFRESH_ERROR, TurnTcpClient,
-    TurnTcpInbound, build_ice_binding_request, build_ice_binding_response,
-    build_stun_binding_request, build_turn_allocate_auth, build_turn_allocate_request,
-    build_turn_create_permission, build_turn_refresh, build_turn_send_indication,
-    compute_priority, discover_local_ipv4, discover_local_ipv6, is_stun_packet,
-    parse_stun_message, parse_tcp_turn_relays, random_ice_pwd, random_ice_ufrag, random_tx_id,
-    verify_stun_integrity,
+    CandidateKind, ParsedCandidate, STUN_BINDING_ERROR, STUN_BINDING_REQUEST,
+    STUN_BINDING_RESPONSE, TURN_ALLOCATE_ERROR, TURN_ALLOCATE_RESPONSE,
+    TURN_CREATE_PERMISSION_ERROR, TURN_CREATE_PERMISSION_RESPONSE, TURN_DATA_INDICATION,
+    TURN_REFRESH_ERROR, TurnTcpClient, TurnTcpInbound, build_ice_binding_request,
+    build_ice_binding_response, build_ice_role_conflict_response, build_stun_binding_request,
+    build_turn_allocate_auth, build_turn_allocate_request, build_turn_create_permission,
+    build_turn_refresh, build_turn_send_indication, compute_priority, discover_local_ipv4,
+    discover_local_ipv6, is_stun_packet, parse_stun_message, parse_tcp_turn_relays,
+    random_ice_pwd, random_ice_ufrag, random_tx_id, verify_stun_integrity,
 };
 use crate::call::srtp::{
     CallKeyPair, SrtpSession, build_rtcp_fir, build_rtcp_pli, build_rtp_packet, is_rtcp_packet,
@@ -125,9 +125,10 @@ const PENDING_EARLY_TTL: Duration = Duration::from_secs(15);
 const PENDING_EARLY_MAX_ENTRIES: usize = 32;
 
 /// RingRTC Hangup filtering rules (matches `ringrtc/src/rust/src/core/call_fsm.rs`):
-/// 1. When we are the callee (`!is_caller`), ignore any Hangup echoing our own `local_device_id`
-///    (when we answer, the caller broadcasts `Hangup(HANGUP_ACCEPTED, device_id=our_dev)` to all
-///    of our linked devices so our phone stops ringing).
+/// 1. When we are the callee (`!is_caller`), ignore `HANGUP_ACCEPTED` (type 1) echoing our own
+///    `local_device_id` (when we answer, the caller broadcasts `Hangup(HANGUP_ACCEPTED, device_id=our_dev)`
+///    to all of our linked devices so our phone stops ringing). Other hangup types (e.g. caller's
+///    `HANGUP_NORMAL`, even if the caller's device happens to have the same numeric ID) are NEVER ignored.
 /// 2. Once locked to a specific peer device (`locked_device_id == Some(locked)`), ignore Hangups
 ///    from any secondary peer device (`source_device_id != locked`) unless it is an authenticated
 ///    self-sync Hangup from our own account.
@@ -137,10 +138,10 @@ pub(crate) fn should_ignore_remote_hangup(
     locked_device_id: Option<u32>,
     source_device_id: u32,
     is_self_sync: bool,
-    _hangup_type: i32,
+    hangup_type: i32,
     hangup_device_id: Option<u32>,
 ) -> bool {
-    if !is_caller && hangup_device_id == Some(local_device_id) {
+    if !is_caller && hangup_type == 1 && hangup_device_id == Some(local_device_id) {
         return true;
     }
     if !is_self_sync
@@ -554,7 +555,7 @@ impl CallManager {
                 initial_remote_v4: None,
                 initial_remote_device: None,
                 relays,
-                pre_cmds: Vec::new(),
+                pre_cmds: VecDeque::new(),
                 cmd_rx,
             })
             .await;
@@ -620,6 +621,12 @@ impl CallManager {
             match net.incoming_call_policy(&source_norm) {
                 IncomingCallPolicy::Blocked => {
                     log::debug!("ignoring incoming call offer {call_id} from blocked sender");
+                    return;
+                }
+                IncomingCallPolicy::Ignore => {
+                    log::debug!(
+                        "ignoring incoming call offer {call_id} (unknown conversation or unverified identity)"
+                    );
                     return;
                 }
                 IncomingCallPolicy::NeedsPermission => {
@@ -826,13 +833,31 @@ impl CallManager {
         remote_v4: ConnectionParametersV4,
         mut cmd_rx: mpsc::UnboundedReceiver<CallCmd>,
     ) {
-        let mut pre_cmds = Vec::new();
+        enum PreSessionEnd {
+            Remote,
+            Local {
+                peer_hangup_type: i32,
+                sync_hangup_type: i32,
+                send_signaling: bool,
+            },
+        }
+        let mut pre_cmds = VecDeque::new();
         let drain_and_check_ended = |rx: &mut mpsc::UnboundedReceiver<CallCmd>,
-                                     buf: &mut Vec<CallCmd>|
-         -> bool {
+                                     buf: &mut VecDeque<CallCmd>|
+         -> Option<PreSessionEnd> {
             while let Ok(cmd) = rx.try_recv() {
                 match &cmd {
-                    CallCmd::LocalHangup { .. } => return true,
+                    CallCmd::LocalHangup {
+                        peer_hangup_type,
+                        sync_hangup_type,
+                        send_signaling,
+                    } => {
+                        return Some(PreSessionEnd::Local {
+                            peer_hangup_type: *peer_hangup_type,
+                            sync_hangup_type: *sync_hangup_type,
+                            send_signaling: *send_signaling,
+                        });
+                    }
                     CallCmd::RemoteHangup {
                         source_device_id,
                         is_self_sync,
@@ -848,17 +873,17 @@ impl CallManager {
                             *hangup_type,
                             *hangup_device_id,
                         ) {
-                            return true;
+                            return Some(PreSessionEnd::Remote);
                         }
                     }
-                    _ => buf.push(cmd),
+                    _ => buf.push_back(cmd),
                 }
             }
-            false
+            None
         };
 
         // Check immediately if an early Hangup was already replayed before Answer.
-        if drain_and_check_ended(&mut cmd_rx, &mut pre_cmds) {
+        if drain_and_check_ended(&mut cmd_rx, &mut pre_cmds).is_some() {
             self.clear_if_matches(call_id);
             return;
         }
@@ -871,7 +896,7 @@ impl CallManager {
             return;
         };
 
-        if drain_and_check_ended(&mut cmd_rx, &mut pre_cmds) {
+        if drain_and_check_ended(&mut cmd_rx, &mut pre_cmds).is_some() {
             self.clear_if_matches(call_id);
             return;
         }
@@ -900,12 +925,53 @@ impl CallManager {
         let relays = net.fetch_ice_relays().await;
 
         // Check that the call wasn't cancelled locally or hung up remotely while awaiting Answer / relays.
+        // Because Answer has already been delivered, any local cancellation must send Hangup signaling
+        // so the remote caller does not stay stuck ringing or open.
+        let ended = drain_and_check_ended(&mut cmd_rx, &mut pre_cmds);
         let still_active = self
             .active
             .lock()
             .ok()
             .is_some_and(|g| g.as_ref().map(ActiveCallSlot::call_id) == Some(call_id));
-        if !still_active || drain_and_check_ended(&mut cmd_rx, &mut pre_cmds) {
+        if let Some(end_reason) = ended {
+            if let PreSessionEnd::Local {
+                peer_hangup_type,
+                sync_hangup_type,
+                send_signaling: true,
+            } = end_reason
+            {
+                let h_peer = CallMessage {
+                    hangup: Some(signalservice::call_message::Hangup {
+                        id: Some(call_id),
+                        r#type: Some(peer_hangup_type),
+                        device_id: (peer_hangup_type != 0).then_some(creds.device_id),
+                    }),
+                    ..Default::default()
+                };
+                let h_sync = CallMessage {
+                    hangup: Some(signalservice::call_message::Hangup {
+                        id: Some(call_id),
+                        r#type: Some(sync_hangup_type),
+                        device_id: Some(creds.device_id),
+                    }),
+                    ..Default::default()
+                };
+                let _ = net.send_call_message(&creds, &source_sid, h_peer, true).await;
+                let _ = net.send_call_message(&creds, &creds.aci, h_sync, true).await;
+            }
+            self.clear_if_matches(call_id);
+            return;
+        }
+        if !still_active {
+            let h_peer = CallMessage {
+                hangup: Some(signalservice::call_message::Hangup {
+                    id: Some(call_id),
+                    r#type: Some(0),
+                    device_id: None,
+                }),
+                ..Default::default()
+            };
+            let _ = net.send_call_message(&creds, &source_sid, h_peer, true).await;
             self.clear_if_matches(call_id);
             return;
         }
@@ -1235,7 +1301,7 @@ struct CallSessionArgs {
     initial_remote_v4: Option<ConnectionParametersV4>,
     initial_remote_device: Option<u32>,
     relays: Vec<IceRelay>,
-    pre_cmds: Vec<CallCmd>,
+    pre_cmds: VecDeque<CallCmd>,
     cmd_rx: mpsc::UnboundedReceiver<CallCmd>,
 }
 
@@ -1306,7 +1372,11 @@ impl VideoSessionState {
             ) {
                 Some(cam) => {
                     self.camera_available = true;
-                    if self.vp8_enc.is_none() {
+                    if self
+                        .vp8_enc
+                        .as_ref()
+                        .is_none_or(|e| e.dimensions() != (cam.width, cam.height))
+                    {
                         self.vp8_enc = Vp8Encoder::new(
                             cam.width,
                             cam.height,
@@ -1346,7 +1416,11 @@ impl VideoSessionState {
         }
         let sc = ScreenCastCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS).await?;
         self.is_video_call = true;
-        if self.vp8_enc.is_none() {
+        if self
+            .vp8_enc
+            .as_ref()
+            .is_none_or(|e| e.dimensions() != (sc.width, sc.height))
+        {
             self.vp8_enc = Vp8Encoder::new(
                 sc.width,
                 sc.height,
@@ -1462,10 +1536,155 @@ impl TurnState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransportPath {
+pub(crate) enum TransportPath {
     Direct,
     TurnUdp,
     TurnTcp,
+}
+
+/// Decide whether an ICE-CONTROLLING agent should send a triggered check with
+/// `USE-CANDIDATE=true` in response to an incoming STUN Binding Request.
+///
+/// Prevents ICE pair thrashing (e.g., nominating a backup TURN relay or secondary
+/// NIC once Direct connectivity or active SRTP media is already established), while
+/// still nominating before connect and allowing Relay -> Direct upgrades.
+pub(crate) fn should_nominate_triggered_check(
+    is_controlling: bool,
+    ice_connected: bool,
+    received_srtp: bool,
+    selected_peer: Option<(SocketAddr, TransportPath)>,
+    incoming_addr: SocketAddr,
+    incoming_path: TransportPath,
+) -> bool {
+    if !is_controlling {
+        return false;
+    }
+    let Some((sel_addr, sel_path)) = selected_peer else {
+        return true;
+    };
+    if !ice_connected {
+        return true;
+    }
+    if sel_path == TransportPath::Direct && incoming_path != TransportPath::Direct {
+        return false;
+    }
+    if incoming_path == TransportPath::Direct && sel_path != TransportPath::Direct {
+        return true;
+    }
+    if received_srtp {
+        return false;
+    }
+    sel_addr == incoming_addr && sel_path == incoming_path
+}
+
+enum RoleConflictAction {
+    None,
+    Send487,
+    SwitchedRole,
+}
+
+/// RFC 8445 §7.3.1.1 ICE role conflict detection and tie-breaker resolution.
+fn check_ice_role_conflict(
+    is_controlling: &mut bool,
+    local_tie_breaker: u64,
+    peer_controlling: Option<u64>,
+    peer_controlled: Option<u64>,
+) -> RoleConflictAction {
+    if *is_controlling {
+        if let Some(peer_tb) = peer_controlling {
+            if local_tie_breaker >= peer_tb {
+                return RoleConflictAction::Send487;
+            }
+            *is_controlling = false;
+            return RoleConflictAction::SwitchedRole;
+        }
+    } else if let Some(peer_tb) = peer_controlled {
+        if local_tie_breaker < peer_tb {
+            return RoleConflictAction::Send487;
+        }
+        *is_controlling = true;
+        return RoleConflictAction::SwitchedRole;
+    }
+    RoleConflictAction::None
+}
+
+async fn next_call_cmd(
+    pre_cmds: &mut VecDeque<CallCmd>,
+    rx: &mut mpsc::UnboundedReceiver<CallCmd>,
+) -> Option<CallCmd> {
+    if let Some(cmd) = pre_cmds.pop_front() {
+        return Some(cmd);
+    }
+    rx.recv().await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_ice_checks_all_paths(
+    sock4: &UdpSocket,
+    sock6: Option<&UdpSocket>,
+    turn_state: Option<&TurnState>,
+    turn_tcp: Option<&TurnTcpClient>,
+    peer_ctx: &mut PeerDeviceCtx,
+    rc: SocketAddr,
+    local_ufrag: &str,
+    is_controlling: bool,
+    tie_breaker: u64,
+    use_candidate: bool,
+) {
+    // Allocate a distinct STUN transaction ID per transport path so Direct, UDP TURN,
+    // and TCP/TLS TURN responses never consume each other's pending transaction entry.
+    let tx_direct = random_tx_id();
+    record_pending_tx(&mut peer_ctx.pending_ice_txs, tx_direct);
+    let req_direct = build_ice_binding_request(
+        tx_direct,
+        &peer_ctx.remote_ufrag,
+        local_ufrag,
+        &peer_ctx.remote_pwd,
+        compute_priority(&CandidateKind::Host, 65535),
+        is_controlling,
+        tie_breaker,
+        use_candidate,
+    );
+    let _ = send_direct(sock4, sock6, rc, &req_direct).await;
+
+    if let Some(ts) = turn_state
+        && ts.relayed_addr.is_some()
+        && ts.family_matches(rc)
+    {
+        let tx_udp = random_tx_id();
+        record_pending_tx(&mut peer_ctx.pending_ice_txs, tx_udp);
+        let req_udp = build_ice_binding_request(
+            tx_udp,
+            &peer_ctx.remote_ufrag,
+            local_ufrag,
+            &peer_ctx.remote_pwd,
+            compute_priority(&CandidateKind::Relay, 65534),
+            is_controlling,
+            tie_breaker,
+            use_candidate,
+        );
+        let ind = build_turn_send_indication(rc, &req_udp);
+        let _ = send_direct(sock4, sock6, ts.server, &ind).await;
+    }
+
+    if let Some(tt) = turn_tcp
+        && tt.relayed_addr.is_some()
+        && tt.family_matches(rc)
+    {
+        let tx_tcp = random_tx_id();
+        record_pending_tx(&mut peer_ctx.pending_ice_txs, tx_tcp);
+        let req_tcp = build_ice_binding_request(
+            tx_tcp,
+            &peer_ctx.remote_ufrag,
+            local_ufrag,
+            &peer_ctx.remote_pwd,
+            compute_priority(&CandidateKind::Relay, 65533),
+            is_controlling,
+            tie_breaker,
+            use_candidate,
+        );
+        tt.send_packet(rc, &req_tcp);
+    }
 }
 
 /// Independent per-device ICE + SRTP context so an outgoing 1:1 call can ring
@@ -1546,6 +1765,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
     };
 
     // State variables
+    let mut is_controlling = args.is_caller;
     let mut phase = if args.is_caller {
         CallPhase::OutgoingRinging
     } else {
@@ -1578,32 +1798,11 @@ async fn run_call_session(mut args: CallSessionArgs) {
                 selected_peer: None,
                 ice_connected: false,
                 received_srtp: false,
-                pending_ice_txs: VecDeque::with_capacity(64),
+                pending_ice_txs: VecDeque::with_capacity(256),
                 last_remote_rtp_data_ts: None,
             },
         );
         locked_device_id = Some(caller_dev);
-    }
-
-    // Apply any buffered pre-session commands (e.g. early RemoteIce that arrived during Answer/relay setup).
-    for pre in args.pre_cmds.drain(..) {
-        if let CallCmd::RemoteIce { source_device_id, cands } = pre {
-            if locked_device_id.is_some_and(|l| l != source_device_id) {
-                continue;
-            }
-            for c in cands {
-                if let Some(p) = peers.get_mut(&source_device_id) {
-                    if !p.candidates.contains(&c.addr) {
-                        p.candidates.push(c.addr);
-                    }
-                } else {
-                    let buf = early_ice_cands.entry(source_device_id).or_default();
-                    if !buf.contains(&c.addr) {
-                        buf.push(c.addr);
-                    }
-                }
-            }
-        }
     }
 
     // Gather initial IPv4 and IPv6 host candidates and send them in one non-blocking batch.
@@ -1694,7 +1893,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
         srflx6_done = true;
     }
 
-    let tcp_specs = parse_tcp_turn_relays(&args.relays);
+    let mut tcp_specs = parse_tcp_turn_relays(&args.relays);
     let mut tcp_reconnects: u8 = 0;
     let mut turn_tcp: Option<TurnTcpClient> = if !tcp_specs.is_empty() {
         Some(TurnTcpClient::spawn(tcp_specs.clone()))
@@ -1851,14 +2050,17 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         }
                         if tcp_reconnects < 2 && !tcp_specs.is_empty() {
                             tcp_reconnects += 1;
+                            if tcp_specs.len() > 1 {
+                                tcp_specs.rotate_left(1);
+                            }
                             turn_tcp = Some(TurnTcpClient::spawn(tcp_specs.clone()));
                         }
                     }
                 }
             }
 
-            // 2. Commands from CallManager (UI actions or incoming Signal CallMessages)
-            cmd = args.cmd_rx.recv() => {
+            // 2. Commands from CallManager (replaying pre_cmds first in strict FIFO order)
+            cmd = next_call_cmd(&mut args.pre_cmds, &mut args.cmd_rx) => {
                 match cmd {
                     Some(CallCmd::RemoteAnswer { remote_device_id: dev, v4 }) => {
                         if let Some(locked) = locked_device_id
@@ -1887,7 +2089,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             selected_peer: None,
                             ice_connected: false,
                             received_srtp: false,
-                            pending_ice_txs: VecDeque::with_capacity(64),
+                            pending_ice_txs: VecDeque::with_capacity(256),
                             last_remote_rtp_data_ts: None,
                         });
                         entry.remote_ufrag = v4.ice_ufrag.unwrap_or_default();
@@ -1903,31 +2105,19 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         if !entry.ice_connected && !entry.remote_ufrag.is_empty() && !entry.remote_pwd.is_empty() {
                             let cands_now = entry.candidates.clone();
                             for rc in cands_now {
-                                let tx = random_tx_id();
-                                record_pending_tx(&mut entry.pending_ice_txs, tx);
-                                let req = build_ice_binding_request(
-                                    tx,
-                                    &entry.remote_ufrag,
+                                send_ice_checks_all_paths(
+                                    &sock4,
+                                    sock6.as_ref(),
+                                    turn_state.as_ref(),
+                                    turn_tcp.as_ref(),
+                                    entry,
+                                    rc,
                                     &args.local_ufrag,
-                                    &entry.remote_pwd,
-                                    compute_priority(&CandidateKind::Host, 65535),
-                                    args.is_caller,
+                                    is_controlling,
                                     tie_breaker,
-                                    args.is_caller,
-                                );
-                                let _ = send_direct(&sock4, sock6.as_ref(), rc, &req).await;
-                                if let Some(ts) = turn_state.as_ref()
-                                    && ts.relayed_addr.is_some()
-                                    && ts.family_matches(rc)
-                                {
-                                    let ind = build_turn_send_indication(rc, &req);
-                                    let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &ind).await;
-                                }
-                                if let Some(tt) = turn_tcp.as_ref()
-                                    && tt.relayed_addr.is_some()
-                                {
-                                    tt.send_packet(rc, &req);
-                                }
+                                    is_controlling,
+                                )
+                                .await;
                             }
                         }
                         // Batch all gathered local candidates (preserving distinct foundations) in one
@@ -1975,34 +2165,42 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     tt.create_permission(c.addr);
                                 }
                                 if let Some(p) = peers.get_mut(&source_device_id)
-                                    && !p.ice_connected
                                     && !p.remote_ufrag.is_empty()
                                     && !p.remote_pwd.is_empty()
                                 {
-                                    let tx = random_tx_id();
-                                    record_pending_tx(&mut p.pending_ice_txs, tx);
-                                    let req = build_ice_binding_request(
-                                        tx,
-                                        &p.remote_ufrag,
-                                        &args.local_ufrag,
-                                        &p.remote_pwd,
-                                        compute_priority(&CandidateKind::Host, 65535),
-                                        args.is_caller,
-                                        tie_breaker,
-                                        args.is_caller,
-                                    );
-                                    let _ = send_direct(&sock4, sock6.as_ref(), c.addr, &req).await;
-                                    if let Some(ts) = turn_state.as_ref()
-                                        && ts.relayed_addr.is_some()
-                                        && ts.family_matches(c.addr)
+                                    if !p.ice_connected {
+                                        send_ice_checks_all_paths(
+                                            &sock4,
+                                            sock6.as_ref(),
+                                            turn_state.as_ref(),
+                                            turn_tcp.as_ref(),
+                                            p,
+                                            c.addr,
+                                            &args.local_ufrag,
+                                            is_controlling,
+                                            tie_breaker,
+                                            is_controlling,
+                                        )
+                                        .await;
+                                    } else if p
+                                        .selected_peer
+                                        .is_some_and(|(_, path)| path != TransportPath::Direct)
                                     {
-                                        let ind = build_turn_send_indication(c.addr, &req);
-                                        let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &ind).await;
-                                    }
-                                    if let Some(tt) = turn_tcp.as_ref()
-                                        && tt.relayed_addr.is_some()
-                                    {
-                                        tt.send_packet(c.addr, &req);
+                                        // Connected via relay: probe newly trickled candidate directly
+                                        // to allow upgrading Relay -> Direct.
+                                        let tx = random_tx_id();
+                                        record_pending_tx(&mut p.pending_ice_txs, tx);
+                                        let req = build_ice_binding_request(
+                                            tx,
+                                            &p.remote_ufrag,
+                                            &args.local_ufrag,
+                                            &p.remote_pwd,
+                                            compute_priority(&CandidateKind::Host, 65535),
+                                            is_controlling,
+                                            tie_breaker,
+                                            is_controlling,
+                                        );
+                                        let _ = send_direct(&sock4, sock6.as_ref(), c.addr, &req).await;
                                     }
                                 }
                             }
@@ -2017,8 +2215,10 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         } else {
                             video.disable_local_camera();
                         }
-                        if audio_io.is_none() {
+                        if phase == CallPhase::Connected {
                             connected_at_ms.get_or_insert_with(now_ms);
+                        }
+                        if audio_io.is_none() {
                             let io = PipeWireCallAudio::start_with_devices(
                                 &args.peer_name,
                                 selected_devices.audio_input.as_deref(),
@@ -2204,6 +2404,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
                     }
                     Some(CallCmd::LocalHangup { peer_hangup_type, sync_hangup_type, send_signaling }) => {
+                        let peer_hangup_device_id = (peer_hangup_type != 0).then_some(args.creds.device_id);
                         for p in peers.values_mut().filter(|p| p.ice_connected) {
                             send_rtp_data(
                                 &sock4,
@@ -2217,7 +2418,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     hangup: Some(RtpHangup {
                                         id: Some(args.call_id),
                                         r#type: Some(peer_hangup_type),
-                                        device_id: Some(args.creds.device_id),
+                                        device_id: peer_hangup_device_id,
                                     }),
                                     ..Default::default()
                                 },
@@ -2229,7 +2430,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 hangup: Some(signalservice::call_message::Hangup {
                                     id: Some(args.call_id),
                                     r#type: Some(peer_hangup_type),
-                                    device_id: Some(args.creds.device_id),
+                                    device_id: peer_hangup_device_id,
                                 }),
                                 ..Default::default()
                             };
@@ -2299,35 +2500,27 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     if p.ice_connected || p.remote_ufrag.is_empty() || p.remote_pwd.is_empty() {
                         continue;
                     }
-                    for &rc in &p.candidates {
-                        let tx = random_tx_id();
-                        record_pending_tx(&mut p.pending_ice_txs, tx);
-                        let req = build_ice_binding_request(
-                            tx,
-                            &p.remote_ufrag,
+                    let cands_now = p.candidates.clone();
+                    for rc in cands_now {
+                        send_ice_checks_all_paths(
+                            &sock4,
+                            sock6.as_ref(),
+                            turn_state.as_ref(),
+                            turn_tcp.as_ref(),
+                            p,
+                            rc,
                             &args.local_ufrag,
-                            &p.remote_pwd,
-                            compute_priority(&CandidateKind::Host, 65535),
-                            args.is_caller,
+                            is_controlling,
                             tie_breaker,
-                            args.is_caller,
-                        );
-                        let _ = send_direct(&sock4, sock6.as_ref(), rc, &req).await;
-                        if let Some(ts) = turn_state.as_ref()
-                            && ts.relayed_addr.is_some()
-                            && ts.family_matches(rc)
-                        {
-                            let ind = build_turn_send_indication(rc, &req);
-                            let _ = send_direct(&sock4, sock6.as_ref(), ts.server, &ind).await;
-                        }
-                        if let Some(tt) = turn_tcp.as_ref()
-                            && tt.relayed_addr.is_some()
-                        {
-                            tt.send_packet(rc, &req);
-                        }
+                            is_controlling,
+                        )
+                        .await;
                     }
                 }
-                if connected_at_ms.is_none() && started_at.elapsed() > Duration::from_secs(60) {
+                if phase != CallPhase::Connected
+                    && connected_at_ms.is_none()
+                    && started_at.elapsed() > Duration::from_secs(60)
+                {
                     // Per RingRTC call.rs:779-789, an unaccepted incoming call MUST NOT send
                     // Hangup to the caller on timeout (or our other linked devices stop ringing).
                     if args.is_caller || local_accepted {
@@ -2335,7 +2528,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             hangup: Some(signalservice::call_message::Hangup {
                                 id: Some(args.call_id),
                                 r#type: Some(0),
-                                device_id: Some(args.creds.device_id),
+                                device_id: None,
                             }),
                             ..Default::default()
                         };
@@ -2428,16 +2621,16 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     {
                         let tx = random_tx_id();
                         record_pending_tx(&mut p.pending_ice_txs, tx);
-                        // As ICE-CONTROLLING caller, keep setting USE-CANDIDATE on keepalives until
+                        // As ICE-CONTROLLING agent, keep setting USE-CANDIDATE on keepalives until
                         // authenticated SRTP flows so WebRTC ICE-CONTROLLED always completes nomination.
-                        let nominate = args.is_caller && !p.received_srtp;
+                        let nominate = is_controlling && !p.received_srtp;
                         let ka = build_ice_binding_request(
                             tx,
                             &p.remote_ufrag,
                             &args.local_ufrag,
                             &p.remote_pwd,
                             compute_priority(&CandidateKind::Host, 65535),
-                            args.is_caller,
+                            is_controlling,
                             tie_breaker,
                             nominate,
                         );
@@ -2611,7 +2804,16 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     && verify_stun_integrity(pkt, p.remote_pwd.as_bytes())
                             }) {
                                 take_pending_tx(&mut peer_ctx.pending_ice_txs, &stun.tx_id);
-                                peer_ctx.selected_peer = Some((from_addr, TransportPath::Direct));
+                                let allow_select = match peer_ctx.selected_peer {
+                                    None => true,
+                                    Some((sel_addr, TransportPath::Direct)) => {
+                                        !peer_ctx.ice_connected || sel_addr == from_addr
+                                    }
+                                    Some((_, _)) => true, // Upgrade Relay -> Direct
+                                };
+                                if allow_select {
+                                    peer_ctx.selected_peer = Some((from_addr, TransportPath::Direct));
+                                }
                                 if !peer_ctx.ice_connected {
                                     peer_ctx.ice_connected = true;
                                     just_connected_ice = true;
@@ -2622,6 +2824,21 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 }
                             }
                         }
+                        STUN_BINDING_ERROR => {
+                            if stun.error_code == Some(487)
+                                && let Some(peer_ctx) = peers.values_mut().find(|p| {
+                                    p.pending_ice_txs.contains(&stun.tx_id)
+                                        && verify_stun_integrity(pkt, p.remote_pwd.as_bytes())
+                                })
+                            {
+                                take_pending_tx(&mut peer_ctx.pending_ice_txs, &stun.tx_id);
+                                is_controlling = !is_controlling;
+                                log::info!(
+                                    "Signal call {} resolved direct STUN 487 Role Conflict: is_controlling={is_controlling}",
+                                    args.call_id
+                                );
+                            }
+                        }
                         STUN_BINDING_REQUEST => {
                             if let Some(peer_ufrag) = stun
                                 .username
@@ -2629,24 +2846,59 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 .and_then(|u| u.strip_prefix(&expected_stun_user_prefix))
                                 && verify_stun_integrity(pkt, args.local_pwd.as_bytes())
                             {
+                                match check_ice_role_conflict(
+                                    &mut is_controlling,
+                                    tie_breaker,
+                                    stun.ice_controlling,
+                                    stun.ice_controlled,
+                                ) {
+                                    RoleConflictAction::Send487 => {
+                                        let err = build_ice_role_conflict_response(stun.tx_id, &args.local_pwd);
+                                        let _ = send_direct(&sock4, sock6.as_ref(), from_addr, &err).await;
+                                        continue;
+                                    }
+                                    RoleConflictAction::SwitchedRole => {
+                                        log::info!(
+                                            "Signal call {} switched ICE role on direct request: is_controlling={is_controlling}",
+                                            args.call_id
+                                        );
+                                    }
+                                    RoleConflictAction::None => {}
+                                }
                                 let resp = build_ice_binding_response(stun.tx_id, from_addr, &args.local_pwd);
                                 let _ = send_direct(&sock4, sock6.as_ref(), from_addr, &resp).await;
                                 let target_dev = peers
                                     .values()
-                                    .find(|p| p.remote_ufrag == peer_ufrag)
+                                    .find(|p| !p.remote_ufrag.is_empty() && p.remote_ufrag == peer_ufrag)
                                     .map(|p| p.device_id)
-                                    .or_else(|| if peers.len() == 1 { peers.keys().next().copied() } else { None });
+                                    .or_else(|| {
+                                        if peers.len() == 1
+                                            && peers.values().next().is_some_and(|p| p.remote_ufrag.is_empty())
+                                        {
+                                            peers.keys().next().copied()
+                                        } else {
+                                            None
+                                        }
+                                    });
                                 if let Some(dev) = target_dev
                                     && let Some(peer_ctx) = peers.get_mut(&dev)
                                 {
                                     if !peer_ctx.candidates.contains(&from_addr) {
                                         peer_ctx.candidates.push(from_addr);
                                     }
-                                    if args.is_caller {
-                                        // As ICE-CONTROLLING caller, never stop probing on an incoming
-                                        // non-nominated Binding Request; immediately send a triggered check
-                                        // with USE-CANDIDATE=true to nominate this (possibly prflx) pair!
-                                        if !peer_ctx.remote_ufrag.is_empty() && !peer_ctx.remote_pwd.is_empty() {
+                                    if is_controlling {
+                                        let nominate = should_nominate_triggered_check(
+                                            is_controlling,
+                                            peer_ctx.ice_connected,
+                                            peer_ctx.received_srtp,
+                                            peer_ctx.selected_peer,
+                                            from_addr,
+                                            TransportPath::Direct,
+                                        );
+                                        if (nominate || !peer_ctx.ice_connected)
+                                            && !peer_ctx.remote_ufrag.is_empty()
+                                            && !peer_ctx.remote_pwd.is_empty()
+                                        {
                                             let tx = random_tx_id();
                                             record_pending_tx(&mut peer_ctx.pending_ice_txs, tx);
                                             let trig = build_ice_binding_request(
@@ -2657,7 +2909,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                                 compute_priority(&CandidateKind::Prflx, 65535),
                                                 true,
                                                 tie_breaker,
-                                                true,
+                                                nominate,
                                             );
                                             let _ = send_direct(&sock4, sock6.as_ref(), from_addr, &trig).await;
                                         }
@@ -2874,6 +3126,21 @@ async fn run_call_session(mut args: CallSessionArgs) {
             if is_stun_packet(&inner) {
                 if let Some(inner_stun) = parse_stun_message(&inner) {
                     match inner_stun.msg_type {
+                        STUN_BINDING_ERROR => {
+                            if inner_stun.error_code == Some(487)
+                                && let Some(peer_ctx) = peers.values_mut().find(|p| {
+                                    p.pending_ice_txs.contains(&inner_stun.tx_id)
+                                        && verify_stun_integrity(&inner, p.remote_pwd.as_bytes())
+                                })
+                            {
+                                take_pending_tx(&mut peer_ctx.pending_ice_txs, &inner_stun.tx_id);
+                                is_controlling = !is_controlling;
+                                log::info!(
+                                    "Signal call {} resolved relayed STUN 487 Role Conflict: is_controlling={is_controlling}",
+                                    args.call_id
+                                );
+                            }
+                        }
                         STUN_BINDING_REQUEST => {
                             if let Some(peer_ufrag) = inner_stun
                                 .username
@@ -2881,25 +3148,63 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 .and_then(|u| u.strip_prefix(&expected_stun_user_prefix))
                                 && verify_stun_integrity(&inner, args.local_pwd.as_bytes())
                             {
+                                match check_ice_role_conflict(
+                                    &mut is_controlling,
+                                    tie_breaker,
+                                    inner_stun.ice_controlling,
+                                    inner_stun.ice_controlled,
+                                ) {
+                                    RoleConflictAction::Send487 => {
+                                        let err = build_ice_role_conflict_response(inner_stun.tx_id, &args.local_pwd);
+                                        send_via_path(
+                                            &sock4, sock6.as_ref(), peer, relay_path, turn_state.as_ref(), turn_tcp.as_ref(), &err,
+                                        ).await;
+                                        continue;
+                                    }
+                                    RoleConflictAction::SwitchedRole => {
+                                        log::info!(
+                                            "Signal call {} switched ICE role on relayed request: is_controlling={is_controlling}",
+                                            args.call_id
+                                        );
+                                    }
+                                    RoleConflictAction::None => {}
+                                }
                                 let resp = build_ice_binding_response(inner_stun.tx_id, peer, &args.local_pwd);
                                 send_via_path(
                                     &sock4, sock6.as_ref(), peer, relay_path, turn_state.as_ref(), turn_tcp.as_ref(), &resp,
                                 ).await;
                                 let target_dev = peers
                                     .values()
-                                    .find(|p| p.remote_ufrag == peer_ufrag)
+                                    .find(|p| !p.remote_ufrag.is_empty() && p.remote_ufrag == peer_ufrag)
                                     .map(|p| p.device_id)
-                                    .or_else(|| if peers.len() == 1 { peers.keys().next().copied() } else { None });
+                                    .or_else(|| {
+                                        if peers.len() == 1
+                                            && peers.values().next().is_some_and(|p| p.remote_ufrag.is_empty())
+                                        {
+                                            peers.keys().next().copied()
+                                        } else {
+                                            None
+                                        }
+                                    });
                                 if let Some(dev) = target_dev
                                     && let Some(peer_ctx) = peers.get_mut(&dev)
                                 {
                                     if !peer_ctx.candidates.contains(&peer) {
                                         peer_ctx.candidates.push(peer);
                                     }
-                                    if args.is_caller {
-                                        // Triggered check with USE-CANDIDATE=true over the exact relay path
-                                        // so ICE-CONTROLLED WebRTC completes nomination on this pair.
-                                        if !peer_ctx.remote_ufrag.is_empty() && !peer_ctx.remote_pwd.is_empty() {
+                                    if is_controlling {
+                                        let nominate = should_nominate_triggered_check(
+                                            is_controlling,
+                                            peer_ctx.ice_connected,
+                                            peer_ctx.received_srtp,
+                                            peer_ctx.selected_peer,
+                                            peer,
+                                            relay_path,
+                                        );
+                                        if (nominate || !peer_ctx.ice_connected)
+                                            && !peer_ctx.remote_ufrag.is_empty()
+                                            && !peer_ctx.remote_pwd.is_empty()
+                                        {
                                             let tx = random_tx_id();
                                             record_pending_tx(&mut peer_ctx.pending_ice_txs, tx);
                                             let trig = build_ice_binding_request(
@@ -2910,7 +3215,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                                 compute_priority(&CandidateKind::Relay, 65535),
                                                 true,
                                                 tie_breaker,
-                                                true,
+                                                nominate,
                                             );
                                             send_via_path(
                                                 &sock4, sock6.as_ref(), peer, relay_path, turn_state.as_ref(), turn_tcp.as_ref(), &trig,
@@ -3100,7 +3405,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
 }
 
 fn record_pending_tx(pending: &mut VecDeque<[u8; 12]>, tx: [u8; 12]) {
-    if pending.len() >= 64 {
+    if pending.len() >= 256 {
         pending.pop_front();
     }
     pending.push_back(tx);
@@ -3229,17 +3534,11 @@ fn handle_srtp_packet(
     let ssrc = u32::from_be_bytes([plain_rtp[8], plain_rtp[9], plain_rtp[10], plain_rtp[11]]);
 
     if pt == RTP_DATA_PT && ssrc == RTP_DATA_SSRC {
-        // RFC 1982 serial-number arithmetic handles u32 timestamp wraparound safely.
-        if let Some(last) = *last_remote_rtp_data_ts
-            && ts != last
-            && ts.wrapping_sub(last) > 0x8000_0000
-        {
-            return true;
-        }
-        *last_remote_rtp_data_ts = Some(ts);
         let Ok(msg) = RtpDataMessage::decode(payload) else {
             return true;
         };
+        // Always process lifecycle transitions (Accepted / Hangup) even if reordered
+        // behind a newer SenderStatus heartbeat.
         if let Some(acc) = msg.accepted
             && acc.id == Some(call_id)
             && !*remote_accepted
@@ -3259,43 +3558,52 @@ fn handle_srtp_packet(
             }
             emit_state(*phase, muted, *remote_muted, video, *connected_at_ms, 0, 0, Some("Connected".into()));
         }
-        if let Some(st) = msg.sender_status
-            && st.id == Some(call_id)
-        {
-            let mut changed = false;
-            if let Some(ae) = st.audio_enabled {
-                let next = !ae;
-                if *remote_muted != next {
-                    *remote_muted = next;
-                    changed = true;
-                }
-            }
-            if let Some(ve) = st.video_enabled {
-                if video.remote_video_enabled != ve {
-                    video.remote_video_enabled = ve;
-                    if ve {
-                        video.is_video_call = true;
-                        video.needs_remote_pli = true;
-                    }
-                    changed = true;
-                }
-            }
-            if changed {
-                emit_state(*phase, muted, *remote_muted, video, *connected_at_ms, 0, 0, None);
-            }
-        }
-        if let Some(rs) = msg.receiver_status
-            && rs.id == Some(call_id)
-            && let Some(bps) = rs.max_bitrate_bps
-            && let Some(enc) = video.vp8_enc.as_mut()
-        {
-            let kbps = ((bps / 1000) as u32).clamp(150, 1500);
-            enc.set_bitrate_kbps(kbps);
-        }
         if let Some(h) = msg.hangup
             && h.id == Some(call_id)
         {
             *phase = CallPhase::Ended;
+        }
+        // RFC 1982 serial-number arithmetic handles u32 timestamp wraparound safely and
+        // gates only mutable state snapshots (sender_status / receiver_status).
+        let is_stale_status = last_remote_rtp_data_ts
+            .is_some_and(|last| ts != last && ts.wrapping_sub(last) > 0x8000_0000);
+        if !is_stale_status {
+            if msg.sender_status.is_some() || msg.receiver_status.is_some() {
+                *last_remote_rtp_data_ts = Some(ts);
+            }
+            if let Some(st) = msg.sender_status
+                && st.id == Some(call_id)
+            {
+                let mut changed = false;
+                if let Some(ae) = st.audio_enabled {
+                    let next = !ae;
+                    if *remote_muted != next {
+                        *remote_muted = next;
+                        changed = true;
+                    }
+                }
+                if let Some(ve) = st.video_enabled {
+                    if video.remote_video_enabled != ve {
+                        video.remote_video_enabled = ve;
+                        if ve {
+                            video.is_video_call = true;
+                            video.needs_remote_pli = true;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    emit_state(*phase, muted, *remote_muted, video, *connected_at_ms, 0, 0, None);
+                }
+            }
+            if let Some(rs) = msg.receiver_status
+                && rs.id == Some(call_id)
+                && let Some(bps) = rs.max_bitrate_bps
+                && let Some(enc) = video.vp8_enc.as_mut()
+            {
+                let kbps = ((bps / 1000) as u32).clamp(150, 1500);
+                enc.set_bitrate_kbps(kbps);
+            }
         }
     } else if pt == OPUS_PT {
         if *phase == CallPhase::Connected
@@ -3550,37 +3858,48 @@ fn spawn_local_ice_candidates(
 
 async fn resolve_first_udp_relay(relays: &[IceRelay], want_ipv6: bool) -> Option<(SocketAddr, &IceRelay)> {
     let matches_family = |a: &SocketAddr| if want_ipv6 { a.is_ipv6() } else { a.is_ipv4() };
-    for r in relays {
-        for url in r.urls_with_ips.iter().chain(r.urls.iter()) {
-            let rest = url
-                .strip_prefix("turn:")
-                .or_else(|| url.strip_prefix("stun:"))
-                .unwrap_or(url);
-            if rest.contains("transport=tcp") || url.starts_with("turns:") {
-                continue;
-            }
-            let host_port = rest.split('?').next().unwrap_or(rest);
-            let (host, port) = ice::split_host_port(host_port, 3478);
-            if host.is_empty() {
-                continue;
-            }
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                let addr = SocketAddr::new(ip, port);
-                if matches_family(&addr) {
-                    return Some((addr, r));
+    // Pass 0: strictly prefer explicit UDP `turn:` URLs over `stun:`-only URLs so
+    // TURN allocation does not stall against a STUN-only endpoint listed first.
+    for turn_only in [true, false] {
+        for r in relays {
+            for url in r.urls_with_ips.iter().chain(r.urls.iter()) {
+                if url.starts_with("turns:") {
+                    continue;
                 }
-            } else if let Ok(mut resolved) = tokio::net::lookup_host((host.as_str(), port)).await {
-                if let Some(addr) = resolved.find(matches_family) {
-                    return Some((addr, r));
+                let rest = if let Some(s) = url.strip_prefix("turn:") {
+                    s
+                } else if turn_only {
+                    continue;
+                } else {
+                    url.strip_prefix("stun:").unwrap_or(url)
+                };
+                if rest.contains("transport=tcp") {
+                    continue;
+                }
+                let host_port = rest.split('?').next().unwrap_or(rest);
+                let (host, port) = ice::split_host_port(host_port, 3478);
+                if host.is_empty() {
+                    continue;
+                }
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    let addr = SocketAddr::new(ip, port);
+                    if matches_family(&addr) {
+                        return Some((addr, r));
+                    }
+                } else if let Ok(mut resolved) = tokio::net::lookup_host((host.as_str(), port)).await {
+                    if let Some(addr) = resolved.find(matches_family) {
+                        return Some((addr, r));
+                    }
                 }
             }
-        }
-        if let Some(host) = r.hostname.as_deref()
-            && !host.is_empty()
-            && let Ok(mut resolved) = tokio::net::lookup_host((host, 3478)).await
-            && let Some(addr) = resolved.find(matches_family)
-        {
-            return Some((addr, r));
+            if !turn_only
+                && let Some(host) = r.hostname.as_deref()
+                && !host.is_empty()
+                && let Ok(mut resolved) = tokio::net::lookup_host((host, 3478)).await
+                && let Some(addr) = resolved.find(matches_family)
+            {
+                return Some((addr, r));
+            }
         }
     }
     None
@@ -3693,9 +4012,12 @@ mod tests {
 
         // Callee MUST honor Hangup(HANGUP_ACCEPTED, device_id=1) (our phone answered elsewhere).
         assert!(!should_ignore_remote_hangup(false, 2, Some(1), 1, false, 1, Some(1)));
-        // Callee MUST honor caller normal hangup (device_id=None or caller's device).
+        // Callee MUST honor caller normal hangup (device_id=None or caller's device — INCLUDING
+        // when caller happens to have the same numeric device_id as local_device_id, H1!).
         assert!(!should_ignore_remote_hangup(false, 2, Some(1), 1, false, 0, None));
         assert!(!should_ignore_remote_hangup(false, 2, Some(1), 1, false, 0, Some(1)));
+        assert!(!should_ignore_remote_hangup(false, 2, Some(2), 2, false, 0, Some(2)));
+        assert!(!should_ignore_remote_hangup(false, 2, Some(2), 2, false, 2, Some(2)));
 
         // C4: Outgoing caller locked to peer device 1 MUST ignore Hangup from peer device 2.
         assert!(should_ignore_remote_hangup(true, 2, Some(1), 2, false, 0, Some(2)));
@@ -3703,6 +4025,94 @@ mod tests {
         assert!(!should_ignore_remote_hangup(true, 2, Some(1), 1, false, 0, Some(1)));
         // Outgoing caller MUST honor self-sync Hangup from our own other device.
         assert!(!should_ignore_remote_hangup(true, 2, Some(1), 3, true, 0, Some(3)));
+    }
+
+    #[test]
+    fn selective_ice_nomination_and_role_conflict_resolution() {
+        let direct1: SocketAddr = "198.51.100.10:50000".parse().unwrap();
+        let direct2: SocketAddr = "198.51.100.11:50001".parse().unwrap();
+        let relay1: SocketAddr = "203.0.113.20:40000".parse().unwrap();
+        let relay2: SocketAddr = "203.0.113.21:40001".parse().unwrap();
+
+        // H4: Controlled peer never nominates.
+        assert!(!should_nominate_triggered_check(false, false, false, None, direct1, TransportPath::Direct));
+        // Controlling peer nominates before ICE connects.
+        assert!(should_nominate_triggered_check(true, false, false, None, relay1, TransportPath::TurnUdp));
+        // Controlling peer connected on Relay upgrades to Direct.
+        assert!(should_nominate_triggered_check(
+            true,
+            true,
+            true,
+            Some((relay1, TransportPath::TurnUdp)),
+            direct1,
+            TransportPath::Direct,
+        ));
+        // Controlling peer connected on Direct MUST NOT nominate backup TURN relay!
+        assert!(!should_nominate_triggered_check(
+            true,
+            true,
+            false,
+            Some((direct1, TransportPath::Direct)),
+            relay1,
+            TransportPath::TurnUdp,
+        ));
+        assert!(!should_nominate_triggered_check(
+            true,
+            true,
+            true,
+            Some((direct1, TransportPath::Direct)),
+            relay2,
+            TransportPath::TurnTcp,
+        ));
+        // Once SRTP flows on Direct, do not re-nominate secondary Direct or keepalive probes.
+        assert!(!should_nominate_triggered_check(
+            true,
+            true,
+            true,
+            Some((direct1, TransportPath::Direct)),
+            direct2,
+            TransportPath::Direct,
+        ));
+        assert!(!should_nominate_triggered_check(
+            true,
+            true,
+            true,
+            Some((direct1, TransportPath::Direct)),
+            direct1,
+            TransportPath::Direct,
+        ));
+        // Before SRTP flows, re-nominating the selected pair is still allowed.
+        assert!(should_nominate_triggered_check(
+            true,
+            true,
+            false,
+            Some((direct1, TransportPath::Direct)),
+            direct1,
+            TransportPath::Direct,
+        ));
+
+        // L3: RFC 8445 §7.3.1.1 tie-breaker role conflict resolution.
+        let mut controlling = true;
+        assert!(matches!(
+            check_ice_role_conflict(&mut controlling, 100, Some(50), None),
+            RoleConflictAction::Send487
+        ));
+        assert!(controlling);
+        assert!(matches!(
+            check_ice_role_conflict(&mut controlling, 100, Some(200), None),
+            RoleConflictAction::SwitchedRole
+        ));
+        assert!(!controlling);
+        assert!(matches!(
+            check_ice_role_conflict(&mut controlling, 100, None, Some(200)),
+            RoleConflictAction::Send487
+        ));
+        assert!(!controlling);
+        assert!(matches!(
+            check_ice_role_conflict(&mut controlling, 100, None, Some(50)),
+            RoleConflictAction::SwitchedRole
+        ));
+        assert!(controlling);
     }
 
     #[test]

@@ -147,12 +147,27 @@ impl FrameCryptoContext {
         self.current_send_key()
     }
 
+    /// Rotate to a cryptographically fresh random 32-byte secret (with incremented ratchet counter)
+    /// for true post-compromise / forward secrecy when a participant leaves the group call.
+    pub fn rotate_to_fresh_send_key(&mut self) -> (u8, [u8; 32]) {
+        let mut next_secret = [0u8; 32];
+        rand::rng().fill_bytes(&mut next_secret);
+        let next_counter = self.sender.ratchet_counter.wrapping_add(1);
+        self.sender = RatchetKeys::new(next_counter, next_secret);
+        self.current_send_key()
+    }
+
     pub fn add_receive_secret(&mut self, sender_demux_id: u32, ratchet_counter: u8, secret: [u8; 32]) {
         let list = self.receivers.entry(sender_demux_id).or_default();
         if list.len() >= 5 {
             list.remove(0);
         }
         list.push(RatchetKeys::new(ratchet_counter, secret));
+    }
+
+    /// Evict all receive keys bound to `sender_demux_id` (e.g. on participant departure or SFU owner mismatch).
+    pub fn remove_receive_secret(&mut self, sender_demux_id: u32) {
+        self.receivers.remove(&sender_demux_id);
     }
 
     /// Encrypt a plaintext audio/data frame (zero unencrypted header bytes) and append the 21-byte RingRTC footer.
@@ -734,7 +749,8 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut sfu_addr: Option<SocketAddr> = None;
     let mut phase = CallPhase::Connecting;
     let mut connected_at_ms: Option<u64> = None;
-    let mut pending_ice_txs: VecDeque<[u8; 12]> = VecDeque::with_capacity(64);
+    let mut pending_ice_txs: VecDeque<[u8; 12]> = VecDeque::with_capacity(256);
+    let sfu_connect_started = Instant::now();
     let expected_user_prefix = format!("{local_ufrag}:");
     let tie_breaker = {
         let mut b = [0u8; 8];
@@ -803,7 +819,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                 DEFAULT_VIDEO_FPS,
                             ) {
                                 camera_available = true;
-                                vp8_enc = Vp8Encoder::new(cam.width, cam.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                                if vp8_enc.as_ref().is_none_or(|e| e.dimensions() != (cam.width, cam.height)) {
+                                    vp8_enc = Vp8Encoder::new(cam.width, cam.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                                }
                                 camera = Some(cam);
                                 local_video_enabled = true;
                                 force_keyframe = true;
@@ -844,7 +862,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         }
                         match ScreenCastCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS).await {
                             Ok(sc) => {
-                                vp8_enc = Vp8Encoder::new(sc.width, sc.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                                if vp8_enc.as_ref().is_none_or(|e| e.dimensions() != (sc.width, sc.height)) {
+                                    vp8_enc = Vp8Encoder::new(sc.width, sc.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                                }
                                 screencast = Some(sc);
                                 screen_sharing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                                 local_video_enabled = true;
@@ -905,66 +925,50 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             DEFAULT_VIDEO_HEIGHT,
                             DEFAULT_VIDEO_FPS,
                         ) {
+                            if vp8_enc.as_ref().is_none_or(|e| e.dimensions() != (cam.width, cam.height)) {
+                                vp8_enc = Vp8Encoder::new(cam.width, cam.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                            }
                             camera = Some(cam);
                             force_keyframe = true;
                         }
                     }
                 }
                 Some(GroupCallCmd::RemoteMediaKey { sender_sid, demux_id, ratchet_counter, secret }) => {
-                    // Security: only accept E2EE MediaKeys from verified group members (or our own linked devices),
-                    // and never let one member overwrite a demux_id bound by the SFU to another member.
-                    let member_name = args
-                        .group
-                        .members
-                        .iter()
-                        .find(|(s, _)| s.eq_ignore_ascii_case(&sender_sid))
-                        .map(|(_, n)| n.clone());
-                    let is_authorized = member_name.is_some()
-                        || sender_sid.eq_ignore_ascii_case(&args.creds.aci);
-                    if !is_authorized {
-                        log::warn!("ignoring group call MediaKey from non-member sender");
-                        continue;
+                    if apply_remote_media_key(
+                        &mut remotes,
+                        &mut frame_crypto,
+                        &args.group.members,
+                        &args.creds.aci,
+                        &sender_sid,
+                        demux_id,
+                        ratchet_counter,
+                        secret,
+                    ) {
+                        emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                     }
-                    if let Some(existing) = remotes.get(&demux_id)
-                        && let Some(owner) = existing.service_id.as_deref()
-                        && !owner.eq_ignore_ascii_case(&sender_sid)
-                    {
-                        log::warn!(
-                            "ignoring group call MediaKey for demux_id {demux_id} owned by another member"
-                        );
-                        continue;
-                    }
-                    frame_crypto.add_receive_secret(demux_id, ratchet_counter, secret);
-                    let display = member_name.unwrap_or_else(|| format!("Member #{demux_id}"));
-                    remotes.entry(demux_id).or_insert_with(|| {
-                        RemoteParticipantState::new(demux_id, Some(sender_sid), display)
-                    });
-                    emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                 }
                 Some(GroupCallCmd::RemoteLeaving { sender_sid, demux_id }) => {
-                    let is_member = args
-                        .group
-                        .members
-                        .iter()
-                        .any(|(s, _)| s.eq_ignore_ascii_case(&sender_sid))
-                        || sender_sid.eq_ignore_ascii_case(&args.creds.aci);
-                    if !is_member {
-                        log::warn!("ignoring group call Leaving from non-member sender");
-                        continue;
-                    }
-                    if let Some(existing) = remotes.get(&demux_id)
-                        && let Some(owner) = existing.service_id.as_deref()
-                        && !owner.eq_ignore_ascii_case(&sender_sid)
-                    {
-                        log::warn!(
-                            "ignoring group call Leaving for demux_id {demux_id} owned by another member"
+                    if apply_remote_leaving(
+                        &mut remotes,
+                        &mut frame_crypto,
+                        &mut known_key_targets,
+                        &args.group.members,
+                        &args.creds.aci,
+                        &sender_sid,
+                        demux_id,
+                    ) {
+                        // Rotate to a fresh random secret (true post-compromise secrecy) and distribute
+                        // only to remaining active call participants (excluding the departed member).
+                        let (next_r, next_s) = frame_crypto.rotate_to_fresh_send_key();
+                        let targets = collect_rotation_targets(
+                            &remotes,
+                            &args.group,
+                            &args.creds.aci,
+                            &[sender_sid],
                         );
-                        continue;
-                    }
-                    if remotes.remove(&demux_id).is_some() {
-                        // Rotate our media send key forward for forward secrecy when a participant leaves!
-                        let (next_r, next_s) = frame_crypto.advance_send_ratchet();
-                        spawn_broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, next_r, next_s);
+                        spawn_broadcast_media_key_to_targets(
+                            &args.net, &args.creds, &args.group, local_demux_id, next_r, next_s, targets,
+                        );
                         emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                     }
                 }
@@ -990,9 +994,13 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
             },
             _ = ice_tick.tick() => {
                 if sfu_addr.is_none() {
+                    if sfu_connect_started.elapsed() > Duration::from_secs(30) {
+                        emit_error("Timed out connecting to Signal group call SFU".into());
+                        break;
+                    }
                     for &cand_addr in &joined.udp_addresses {
                         let tx = random_tx_id();
-                        if pending_ice_txs.len() >= 64 {
+                        if pending_ice_txs.len() >= 256 {
                             pending_ice_txs.pop_front();
                         }
                         pending_ice_txs.push_back(tx);
@@ -1104,7 +1112,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                 if let Some(addr) = sfu_addr {
                     // ICE keepalive to SFU
                     let tx = random_tx_id();
-                    if pending_ice_txs.len() >= 64 {
+                    if pending_ice_txs.len() >= 256 {
                         pending_ice_txs.pop_front();
                     }
                     pending_ice_txs.push_back(tx);
@@ -1247,33 +1255,31 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         if let Some(joined_left) = sfu_msg.device_joined_or_left
                             && let Some(peek) = joined_left.peek_info
                         {
-                            let mut active_set = HashSet::new();
-                            let mut new_joiner = false;
-                            for dev in peek.devices {
-                                let Some(demux) = dev.demux_id else { continue };
-                                if demux == local_demux_id {
-                                    continue;
-                                }
-                                active_set.insert(demux);
-                                let resolved = dev
-                                    .opaque_user_id
-                                    .as_deref()
-                                    .and_then(|op| opaque_map.get(op));
-                                let (sid, name) = match resolved {
-                                    Some((s, n)) => (Some(s.clone()), n.clone()),
-                                    None => (None, format!("Participant #{demux}")),
-                                };
-                                remotes.entry(demux).or_insert_with(|| {
-                                    new_joiner = true;
-                                    RemoteParticipantState::new(demux, sid, name)
-                                });
-                            }
-                            let before = remotes.len();
-                            remotes.retain(|id, _| active_set.contains(id));
-                            let someone_left = remotes.len() < before;
+                            let peek_devices: Vec<(u32, Option<&str>)> = peek
+                                .devices
+                                .iter()
+                                .filter_map(|d| d.demux_id.map(|id| (id, d.opaque_user_id.as_deref())))
+                                .collect();
+                            let (new_joiner, someone_left, departed_sids) = apply_sfu_peek_info(
+                                &mut remotes,
+                                &mut frame_crypto,
+                                &mut known_key_targets,
+                                &opaque_map,
+                                local_demux_id,
+                                &peek_devices,
+                            );
                             if someone_left {
-                                let (r, s) = frame_crypto.advance_send_ratchet();
-                                spawn_broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, r, s);
+                                // At least one participant left; rotate to fresh entropy for remaining peers.
+                                let (r, s) = frame_crypto.rotate_to_fresh_send_key();
+                                let targets = collect_rotation_targets(
+                                    &remotes,
+                                    &args.group,
+                                    &args.creds.aci,
+                                    &departed_sids,
+                                );
+                                spawn_broadcast_media_key_to_targets(
+                                    &args.net, &args.creds, &args.group, local_demux_id, r, s, targets,
+                                );
                             } else if new_joiner {
                                 // Send our current media key so the newly joined device can decrypt us!
                                 let (r, s) = frame_crypto.current_send_key();
@@ -1283,7 +1289,25 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     .filter(|id| known_key_targets.insert(*id))
                                     .collect();
                                 if !newly_seen.is_empty() {
-                                    spawn_broadcast_media_key(&args.net, &args.creds, &args.group, local_demux_id, r, s);
+                                    let all_new_resolved = newly_seen
+                                        .iter()
+                                        .all(|id| remotes.get(id).and_then(|r| r.service_id.as_ref()).is_some());
+                                    if all_new_resolved {
+                                        let mut targets: Vec<String> = newly_seen
+                                            .iter()
+                                            .filter_map(|id| remotes.get(id).and_then(|r| r.service_id.clone()))
+                                            .collect();
+                                        if !targets.iter().any(|t| t.eq_ignore_ascii_case(&args.creds.aci)) {
+                                            targets.push(args.creds.aci.clone());
+                                        }
+                                        spawn_broadcast_media_key_to_targets(
+                                            &args.net, &args.creds, &args.group, local_demux_id, r, s, targets,
+                                        );
+                                    } else {
+                                        spawn_broadcast_media_key(
+                                            &args.net, &args.creds, &args.group, local_demux_id, r, s,
+                                        );
+                                    }
                                 }
                             }
                             emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
@@ -1314,15 +1338,27 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     r.video_enabled = !vm;
                                 }
                             }
-                            if d2d.leaving.is_some() && remotes.remove(&remote_demux).is_some() {
-                                let (next_r, next_s) = frame_crypto.advance_send_ratchet();
-                                spawn_broadcast_media_key(
+                            if d2d.leaving.is_some()
+                                && let Some(departed) = remotes.remove(&remote_demux)
+                            {
+                                frame_crypto.remove_receive_secret(remote_demux);
+                                known_key_targets.remove(&remote_demux);
+                                let departed_sids: Vec<String> = departed.service_id.into_iter().collect();
+                                let (next_r, next_s) = frame_crypto.rotate_to_fresh_send_key();
+                                let targets = collect_rotation_targets(
+                                    &remotes,
+                                    &args.group,
+                                    &args.creds.aci,
+                                    &departed_sids,
+                                );
+                                spawn_broadcast_media_key_to_targets(
                                     &args.net,
                                     &args.creds,
                                     &args.group,
                                     local_demux_id,
                                     next_r,
                                     next_s,
+                                    targets,
                                 );
                                 emit_snapshot(
                                     phase, muted, local_video_enabled, camera_available,
@@ -1524,6 +1560,188 @@ async fn send_d2d_heartbeat(
     send_d2d_rtp(sock4, sock6, sfu_addr, srtp, frame_crypto, local_demux_id, seq, &hb).await;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_remote_media_key(
+    remotes: &mut HashMap<u32, RemoteParticipantState>,
+    frame_crypto: &mut FrameCryptoContext,
+    members: &[(String, String)],
+    our_aci: &str,
+    sender_sid: &str,
+    demux_id: u32,
+    ratchet_counter: u8,
+    secret: [u8; 32],
+) -> bool {
+    let member_name = members
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case(sender_sid))
+        .map(|(_, n)| n.clone());
+    let is_authorized = member_name.is_some() || sender_sid.eq_ignore_ascii_case(our_aci);
+    if !is_authorized {
+        log::warn!("ignoring group call MediaKey from non-member sender");
+        return false;
+    }
+    if let Some(existing) = remotes.get(&demux_id)
+        && let Some(owner) = existing.service_id.as_deref()
+        && !owner.eq_ignore_ascii_case(sender_sid)
+    {
+        log::warn!(
+            "ignoring group call MediaKey for demux_id {demux_id} owned by another member"
+        );
+        return false;
+    }
+    frame_crypto.add_receive_secret(demux_id, ratchet_counter, secret);
+    let display = member_name.unwrap_or_else(|| format!("Member #{demux_id}"));
+    match remotes.get_mut(&demux_id) {
+        Some(existing) => {
+            if existing.service_id.is_none() {
+                existing.service_id = Some(sender_sid.to_owned());
+                existing.display_name = display;
+            }
+        }
+        None => {
+            remotes.insert(
+                demux_id,
+                RemoteParticipantState::new(demux_id, Some(sender_sid.to_owned()), display),
+            );
+        }
+    }
+    true
+}
+
+fn apply_remote_leaving(
+    remotes: &mut HashMap<u32, RemoteParticipantState>,
+    frame_crypto: &mut FrameCryptoContext,
+    known_key_targets: &mut HashSet<u32>,
+    members: &[(String, String)],
+    our_aci: &str,
+    sender_sid: &str,
+    demux_id: u32,
+) -> bool {
+    let is_member = members
+        .iter()
+        .any(|(s, _)| s.eq_ignore_ascii_case(sender_sid))
+        || sender_sid.eq_ignore_ascii_case(our_aci);
+    if !is_member {
+        log::warn!("ignoring group call Leaving from non-member sender");
+        return false;
+    }
+    if let Some(existing) = remotes.get(&demux_id)
+        && let Some(owner) = existing.service_id.as_deref()
+        && !owner.eq_ignore_ascii_case(sender_sid)
+    {
+        log::warn!(
+            "ignoring group call Leaving for demux_id {demux_id} owned by another member"
+        );
+        return false;
+    }
+    if remotes.remove(&demux_id).is_some() {
+        frame_crypto.remove_receive_secret(demux_id);
+        known_key_targets.remove(&demux_id);
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply an authoritative SFU `peek_info` participant snapshot.
+/// Returns `(new_joiner, someone_left, departed_sids)`.
+fn apply_sfu_peek_info(
+    remotes: &mut HashMap<u32, RemoteParticipantState>,
+    frame_crypto: &mut FrameCryptoContext,
+    known_key_targets: &mut HashSet<u32>,
+    opaque_map: &HashMap<String, (String, String)>,
+    local_demux_id: u32,
+    devices: &[(u32, Option<&str>)],
+) -> (bool, bool, Vec<String>) {
+    let mut active_set = HashSet::new();
+    let mut new_joiner = false;
+    for &(demux, opaque_id) in devices {
+        if demux == local_demux_id {
+            continue;
+        }
+        active_set.insert(demux);
+        let resolved = opaque_id.and_then(|op| opaque_map.get(op));
+        let (sid, name) = match resolved {
+            Some((s, n)) => (Some(s.clone()), n.clone()),
+            None => (None, format!("Participant #{demux}")),
+        };
+        match remotes.get_mut(&demux) {
+            Some(existing) => {
+                if let Some(auth_sid) = sid {
+                    if existing
+                        .service_id
+                        .as_deref()
+                        .is_some_and(|old| !old.eq_ignore_ascii_case(&auth_sid))
+                    {
+                        log::warn!(
+                            "SFU peek_info overrode mismatched owner for demux_id {demux}; evicting stale receive key"
+                        );
+                        frame_crypto.remove_receive_secret(demux);
+                    }
+                    existing.service_id = Some(auth_sid);
+                    existing.display_name = name;
+                }
+            }
+            None => {
+                new_joiner = true;
+                remotes.insert(demux, RemoteParticipantState::new(demux, sid, name));
+            }
+        }
+    }
+    let departed: Vec<(u32, Option<String>)> = remotes
+        .iter()
+        .filter(|(id, _)| !active_set.contains(id))
+        .map(|(&id, r)| (id, r.service_id.clone()))
+        .collect();
+    let someone_left = !departed.is_empty();
+    let mut departed_sids = Vec::new();
+    for (demux, sid) in departed {
+        remotes.remove(&demux);
+        frame_crypto.remove_receive_secret(demux);
+        known_key_targets.remove(&demux);
+        if let Some(s) = sid {
+            departed_sids.push(s);
+        }
+    }
+    (new_joiner, someone_left, departed_sids)
+}
+
+/// Collect the recipient service IDs for a post-departure fresh media key rotation:
+/// prefers currently active call participants (excluding any departed members) so
+/// departed peers cannot receive the rotated secret.
+fn collect_rotation_targets(
+    remotes: &HashMap<u32, RemoteParticipantState>,
+    group: &GroupCallContext,
+    our_aci: &str,
+    departed_sids: &[String],
+) -> Vec<String> {
+    if remotes.is_empty() {
+        return Vec::new();
+    }
+    let all_resolved = remotes.values().all(|r| r.service_id.is_some());
+    let mut targets: Vec<String> = Vec::new();
+    let mut push_unique = |sid: &str| {
+        if !departed_sids.iter().any(|d| d.eq_ignore_ascii_case(sid))
+            && !targets.iter().any(|t| t.eq_ignore_ascii_case(sid))
+        {
+            targets.push(sid.to_owned());
+        }
+    };
+    if all_resolved {
+        for r in remotes.values() {
+            if let Some(sid) = r.service_id.as_deref() {
+                push_unique(sid);
+            }
+        }
+    } else {
+        for (sid, _) in &group.members {
+            push_unique(sid);
+        }
+    }
+    push_unique(our_aci);
+    targets
+}
+
 /// Spawn asynchronous distribution of our E2EE group call `MediaKey` so HTTP sends
 /// never block the 20 ms UDP media loop.
 fn spawn_broadcast_media_key(
@@ -1534,11 +1752,47 @@ fn spawn_broadcast_media_key(
     ratchet_counter: u8,
     secret: [u8; 32],
 ) {
+    let mut targets: Vec<String> = group.members.iter().map(|(sid, _)| sid.clone()).collect();
+    if !targets.iter().any(|t| t.eq_ignore_ascii_case(&creds.aci)) {
+        targets.push(creds.aci.clone());
+    }
+    spawn_broadcast_media_key_to_targets(
+        net,
+        creds,
+        group,
+        local_demux_id,
+        ratchet_counter,
+        secret,
+        targets,
+    );
+}
+
+fn spawn_broadcast_media_key_to_targets(
+    net: &Arc<SignalNet>,
+    creds: &AccountCredentials,
+    group: &GroupCallContext,
+    local_demux_id: u32,
+    ratchet_counter: u8,
+    secret: [u8; 32],
+    targets: Vec<String>,
+) {
+    if targets.is_empty() {
+        return;
+    }
     let net = Arc::clone(net);
     let creds = creds.clone();
-    let group = group.clone();
+    let group_id_bytes = group.group_id_bytes.clone();
     tokio::spawn(async move {
-        broadcast_media_key(&net, &creds, &group, local_demux_id, ratchet_counter, &secret).await;
+        broadcast_media_key_to_targets(
+            &net,
+            &creds,
+            &group_id_bytes,
+            local_demux_id,
+            ratchet_counter,
+            &secret,
+            &targets,
+        )
+        .await;
     });
 }
 
@@ -1557,18 +1811,18 @@ fn spawn_broadcast_group_call_update(
     });
 }
 
-/// Distribute our E2EE group call `MediaKey` to every member in the group (including our own
-/// ACI so our other linked devices can decrypt our media) via Signal `CallMessage::Opaque`.
-async fn broadcast_media_key(
+/// Distribute our E2EE group call `MediaKey` to `targets` via Signal `CallMessage::Opaque`.
+async fn broadcast_media_key_to_targets(
     net: &Arc<SignalNet>,
     creds: &AccountCredentials,
-    group: &GroupCallContext,
+    group_id_bytes: &[u8],
     local_demux_id: u32,
     ratchet_counter: u8,
     secret: &[u8; 32],
+    targets: &[String],
 ) {
     let d2d = DeviceToDevice {
-        group_id: Some(group.group_id_bytes.clone()),
+        group_id: Some(group_id_bytes.to_vec()),
         media_key: Some(MediaKey {
             ratchet_counter: Some(u32::from(ratchet_counter)),
             secret: Some(secret.to_vec()),
@@ -1586,15 +1840,8 @@ async fn broadcast_media_key(
         }),
         ..Default::default()
     };
-    let mut sent_self = false;
-    for (sid, _) in &group.members {
-        if sid.eq_ignore_ascii_case(&creds.aci) {
-            sent_self = true;
-        }
+    for sid in targets {
         let _ = net.send_call_message(creds, sid, call_msg.clone(), true).await;
-    }
-    if !sent_self {
-        let _ = net.send_call_message(creds, &creds.aci, call_msg, true).await;
     }
 }
 
@@ -1605,6 +1852,7 @@ async fn broadcast_group_call_update(
     group: &GroupCallContext,
     era_id: &str,
 ) {
+    let ts = now_ms();
     let content = Content {
         content: Some(signalservice::content::Content::DataMessage(DataMessage {
             group_v2: Some(GroupContextV2 {
@@ -1615,12 +1863,11 @@ async fn broadcast_group_call_update(
             group_call_update: Some(GroupCallUpdate {
                 era_id: Some(era_id.to_owned()),
             }),
-            timestamp: Some(now_ms()),
+            timestamp: Some(ts),
             ..Default::default()
         })),
         ..Default::default()
     };
-    let ts = now_ms();
     for (sid, _) in &group.members {
         if sid.eq_ignore_ascii_case(&creds.aci) {
             continue;
@@ -1726,5 +1973,106 @@ mod tests {
         assert!((mixed[0] - 0.75).abs() < 1e-6);
         let clipped = mix_pcm_frames(&[c.clone(), c]);
         assert_eq!(clipped[0], 1.0);
+    }
+
+    #[test]
+    fn group_call_fresh_key_rotation_and_authoritative_peek_info_binding() {
+        // 1. M4: rotate_to_fresh_send_key provides true post-compromise secrecy
+        // (departed receiver holding the old secret cannot ratchet forward to decrypt).
+        let mut sender = FrameCryptoContext::random();
+        let mut departed_recv = FrameCryptoContext::random();
+        let mut active_recv = FrameCryptoContext::random();
+        let (r0, s0) = sender.current_send_key();
+        departed_recv.add_receive_secret(0x100, r0, s0);
+        active_recv.add_receive_secret(0x100, r0, s0);
+
+        let before = sender.encrypt_frame(b"before-departure");
+        assert_eq!(departed_recv.decrypt_frame(0x100, &before).as_deref(), Some(b"before-departure".as_slice()));
+
+        let (r1, s1) = sender.rotate_to_fresh_send_key();
+        assert_eq!(r1, r0.wrapping_add(1));
+        assert_ne!(s1, s0);
+        active_recv.add_receive_secret(0x100, r1, s1);
+
+        let after = sender.encrypt_frame(b"after-departure");
+        assert!(departed_recv.decrypt_frame(0x100, &after).is_none());
+        assert_eq!(active_recv.decrypt_frame(0x100, &after).as_deref(), Some(b"after-departure".as_slice()));
+
+        // 2. M4: Authorization, SFU peek_info override of spoofed MediaKey, and targeted rotation.
+        let our_aci = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let alice = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let bob = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let mallory = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let members = vec![
+            (our_aci.to_owned(), "You".into()),
+            (alice.to_owned(), "Alice".into()),
+            (bob.to_owned(), "Bob".into()),
+        ];
+        let mut remotes: HashMap<u32, RemoteParticipantState> = HashMap::new();
+        let mut known_targets: HashSet<u32> = HashSet::new();
+        let mut crypto = FrameCryptoContext::random();
+
+        // Non-member MediaKey and Leaving must be rejected.
+        assert!(!apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, mallory, 0x200, 0, [0x99; 32]));
+        assert!(!apply_remote_leaving(&mut remotes, &mut crypto, &mut known_targets, &members, our_aci, mallory, 0x200));
+
+        // Suppose Bob sends a spoofed MediaKey claiming Alice's demux_id (0x200) BEFORE SFU peek_info arrives.
+        let mut bob_fake_sender = FrameCryptoContext::new([0x11; 32]);
+        let fake_ct = bob_fake_sender.encrypt_frame(b"spoofed");
+        assert!(apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, bob, 0x200, 0, [0x11; 32]));
+        assert!(crypto.decrypt_frame(0x200, &fake_ct).is_some());
+
+        // Also seed an early-RTP nameless entry for Bob's real demux_id (0x300) with service_id=None.
+        remotes.insert(0x300, RemoteParticipantState::new(0x300, None, "Participant #768".into()));
+
+        // Authoritative SFU peek_info arrives binding 0x200 -> Alice and 0x300 -> Bob.
+        let mut opaque_map = HashMap::new();
+        opaque_map.insert("op_alice".to_owned(), (alice.to_owned(), "Alice".to_owned()));
+        opaque_map.insert("op_bob".to_owned(), (bob.to_owned(), "Bob".to_owned()));
+        let (new_joiner, someone_left, _) = apply_sfu_peek_info(
+            &mut remotes,
+            &mut crypto,
+            &mut known_targets,
+            &opaque_map,
+            0x100,
+            &[(0x200, Some("op_alice")), (0x300, Some("op_bob"))],
+        );
+        assert!(!new_joiner);
+        assert!(!someone_left);
+        // SFU MUST override spoofed owner on 0x200, evict Bob's spoofed receive key, and populate 0x300!
+        assert_eq!(remotes.get(&0x200).unwrap().service_id.as_deref(), Some(alice));
+        assert_eq!(remotes.get(&0x200).unwrap().display_name, "Alice");
+        assert!(crypto.decrypt_frame(0x200, &fake_ct).is_none());
+        assert_eq!(remotes.get(&0x300).unwrap().service_id.as_deref(), Some(bob));
+        assert_eq!(remotes.get(&0x300).unwrap().display_name, "Bob");
+
+        // Now Bob cannot overwrite Alice's MediaKey or forge Alice's Leaving, while Alice's real MediaKey succeeds.
+        assert!(!apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, bob, 0x200, 0, [0x22; 32]));
+        assert!(!apply_remote_leaving(&mut remotes, &mut crypto, &mut known_targets, &members, our_aci, bob, 0x200));
+        assert!(apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, alice, 0x200, 0, [0x33; 32]));
+
+        // When Alice leaves via peek_info, rotation targets include Bob + our_aci and EXCLUDE Alice!
+        let (_, left_now, departed_sids) = apply_sfu_peek_info(
+            &mut remotes,
+            &mut crypto,
+            &mut known_targets,
+            &opaque_map,
+            0x100,
+            &[(0x300, Some("op_bob"))],
+        );
+        assert!(left_now);
+        assert_eq!(departed_sids, vec![alice.to_owned()]);
+        let group_ctx = GroupCallContext {
+            conversation_id: "g1".into(),
+            group_name: "Test".into(),
+            group_id_bytes: vec![1, 2, 3],
+            master_key: [7u8; 32],
+            revision: 1,
+            members,
+        };
+        let targets = collect_rotation_targets(&remotes, &group_ctx, our_aci, &departed_sids);
+        assert!(targets.iter().any(|s| s == bob));
+        assert!(targets.iter().any(|s| s == our_aci));
+        assert!(!targets.iter().any(|s| s == alice));
     }
 }

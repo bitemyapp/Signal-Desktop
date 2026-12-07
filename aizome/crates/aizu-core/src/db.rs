@@ -44,6 +44,10 @@ pub enum IncomingCallPolicy {
     Allow,
     Blocked,
     NeedsPermission,
+    /// No local conversation record (or unverified safety number change) — silently ignore
+    /// without sending `HANGUP_NEED_PERMISSION` (matching Signal-Desktop `calling.preload.ts:3423`
+    /// so we never abort a legitimate call on the user's primary phone).
+    Ignore,
 }
 
 /// Account credentials & cryptographic identity loaded from Signal-Desktop's `items` table.
@@ -277,6 +281,13 @@ impl SignalDb {
         let has_items = table_exists(&conn, "items");
         if !has_items {
             bootstrap_fresh_schema(&conn)?;
+        } else {
+            // Migrate any legacy lowercase `pni:` keys written by earlier Aizu builds
+            // to canonical uppercase `PNI:` so Signal-Desktop DB coexistence and
+            // `kyberPreKey_triples` foreign-key constraints never break.
+            if let Err(err) = normalize_lowercase_pni_keys(&conn) {
+                log::warn!("PNI key normalization note: {err}");
+            }
         }
 
         let has_message_attachments = table_exists(&conn, "message_attachments");
@@ -623,6 +634,7 @@ impl SignalDb {
             obj.insert("isBlocked".into(), json!(blocked));
         }
         self.upsert_conversation_raw(conversation_id, &convo)?;
+        self.sync_blocked_items_for_convo(&convo, blocked);
         Ok(self.get_conversation(conversation_id, false).ok())
     }
 
@@ -634,15 +646,19 @@ impl SignalDb {
         let Some(mut convo) = self.get_conversation_raw(conversation_id) else {
             return Ok(None);
         };
+        let mut blocked_change: Option<bool> = None;
         if let Some(obj) = convo.as_object_mut() {
             match action {
                 "accept" => {
                     obj.insert("messageRequest".into(), json!(false));
+                    obj.insert("messageRequestResponseType".into(), json!(1)); // ACCEPT
                     obj.insert("profileSharing".into(), json!(true));
+                    obj.remove("removalStage");
                 }
                 "block" | "spam" => {
                     obj.insert("messageRequest".into(), json!(false));
                     obj.insert("isBlocked".into(), json!(true));
+                    blocked_change = Some(true);
                 }
                 "delete" => {
                     obj.insert("messageRequest".into(), json!(false));
@@ -655,6 +671,7 @@ impl SignalDb {
                     obj.insert("messageRequest".into(), json!(false));
                     obj.insert("isBlocked".into(), json!(true));
                     obj.insert("isArchived".into(), json!(true));
+                    blocked_change = Some(true);
                     let _ = self
                         .conn
                         .execute("DELETE FROM messages WHERE conversationId = ?1", [conversation_id]);
@@ -663,7 +680,50 @@ impl SignalDb {
             }
         }
         self.upsert_conversation_raw(conversation_id, &convo)?;
+        if let Some(b) = blocked_change {
+            self.sync_blocked_items_for_convo(&convo, b);
+        }
         Ok(self.get_conversation(conversation_id, false).ok())
+    }
+
+    fn sync_blocked_items_for_convo(&self, convo: &Value, blocked: bool) {
+        if let Some(sid) = convo
+            .get("serviceId")
+            .or_else(|| convo.get("aci"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = normalize_service_id(sid);
+            let mut list = self
+                .get_item("blocked-uuids")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            list.retain(|entry| {
+                let s = entry
+                    .get("serviceId")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.as_str());
+                !s.is_some_and(|v| v.eq_ignore_ascii_case(&norm))
+            });
+            if blocked {
+                list.push(json!({ "serviceId": norm, "blockedAt": now_ms() }));
+            }
+            let _ = self.put_item("blocked-uuids", &Value::Array(list));
+        }
+        if let Some(e164) = convo.get("e164").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let mut list = self
+                .get_item("blocked")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            list.retain(|entry| {
+                let s = entry.get("e164").and_then(Value::as_str).or_else(|| entry.as_str());
+                s != Some(e164)
+            });
+            if blocked {
+                list.push(json!({ "e164": e164, "blockedAt": now_ms() }));
+            }
+            let _ = self.put_item("blocked", &Value::Array(list));
+        }
     }
 
     /// Create a local Group v2 conversation entry with title, master key, and initial member ACIs.
@@ -788,33 +848,129 @@ impl SignalDb {
         }
     }
 
+    /// Check whether `source_sid` (and optional conversation row) is blocked under either
+    /// Signal-Desktop's `items["blocked-uuids"]` / `items["blocked"]` schema or Aizu's `isBlocked`.
+    fn is_sender_blocked(&self, norm_sid: &str, convo: Option<&Value>) -> bool {
+        if convo
+            .and_then(|c| c.get("isBlocked"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        // Signal-Desktop stores blocked service IDs under `items["blocked-uuids"]` as
+        // `[{ "serviceId": "...", "blockedAt": ... }]` (also accept legacy bare strings / `blockedUuids`).
+        for key in ["blocked-uuids", "blockedUuids"] {
+            if let Some(arr) = self.get_item(key).and_then(|v| v.as_array().cloned())
+                && arr.iter().any(|entry| {
+                    entry
+                        .get("serviceId")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(norm_sid))
+                })
+            {
+                return true;
+            }
+        }
+        // Signal-Desktop stores blocked phone numbers under `items["blocked"]` as
+        // `[{ "e164": "...", "blockedAt": ... }]`.
+        if let Some(e164) = convo
+            .and_then(|c| c.get("e164"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && let Some(arr) = self.get_item("blocked").and_then(|v| v.as_array().cloned())
+            && arr.iter().any(|entry| {
+                entry
+                    .get("e164")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.as_str())
+                    == Some(e164)
+            })
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Faithful port of Signal-Desktop `isConversationAccepted(attrs, { ignoreEmptyConvo: true })`
+    /// (`ts/util/isConversationAccepted.preload.ts` + `ts/util/isInSystemContacts.std.ts`).
+    fn is_direct_conversation_accepted(&self, cid: &str, convo: &Value, norm_sid: &str) -> bool {
+        if self.our_aci().is_some_and(|me| me.eq_ignore_ascii_case(norm_sid)) {
+            return true;
+        }
+        if convo.get("removalStage").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        // Explicit Signal-Desktop ACCEPT (Proto.SyncMessage.MessageRequestResponse.Type.ACCEPT = 1).
+        if convo.get("messageRequestResponseType").and_then(Value::as_i64) == Some(1) {
+            return true;
+        }
+        // Explicit Aizu messageRequest flag (when not accepted above).
+        if convo.get("messageRequest").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        if convo.get("profileSharing").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        // isInSystemContacts: direct/private conversation with `name`, `systemGivenName`, or `systemFamilyName`.
+        let ctype = convo.get("type").and_then(Value::as_str).unwrap_or("private");
+        if (ctype == "private" || ctype == "direct")
+            && (convo.get("name").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                || convo
+                    .get("systemGivenName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                || convo
+                    .get("systemFamilyName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()))
+        {
+            return true;
+        }
+        if convo.get("sentMessageCount").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            return true;
+        }
+        if convo
+            .get("messageCountBeforeMessageRequests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0
+        {
+            return true;
+        }
+        // Fallback: if we have any outgoing message stored in this conversation, it is accepted.
+        self.conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE conversationId = ?1 AND type = 'outgoing' LIMIT 1",
+                [cid],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     pub fn incoming_call_policy(&self, source_sid: &str) -> IncomingCallPolicy {
         let norm = normalize_service_id(source_sid);
-        // Check global blockedUuids list (Signal-Desktop `items` table) in addition to per-conversation flag.
-        if let Some(arr) = self.get_item("blockedUuids").and_then(|v| v.as_array().cloned())
-            && arr
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|s| s.eq_ignore_ascii_case(&norm))
-        {
+        let cid_opt = self.find_conversation_id_by_service_id(&norm);
+        let convo_opt = cid_opt.as_deref().and_then(|cid| self.get_conversation_raw(cid));
+
+        if self.is_sender_blocked(&norm, convo_opt.as_ref()) {
             return IncomingCallPolicy::Blocked;
         }
-        let Some(cid) = self.find_conversation_id_by_service_id(&norm) else {
-            return IncomingCallPolicy::NeedsPermission;
-        };
-        let Some(convo) = self.get_conversation_raw(&cid) else {
-            return IncomingCallPolicy::NeedsPermission;
-        };
-        if convo.get("isBlocked").and_then(Value::as_bool) == Some(true) {
-            return IncomingCallPolicy::Blocked;
+        // Reject incoming calls when a previously verified contact's identity key changed (verified == 2)
+        // until the user explicitly approves the safety number (matching Signal-Desktop).
+        if self.load_identity_key(&norm).is_some_and(|id| id.verified == 2) {
+            return IncomingCallPolicy::Ignore;
         }
-        if convo.get("messageRequest").and_then(Value::as_bool) == Some(true) {
-            return IncomingCallPolicy::NeedsPermission;
-        }
-        if convo.get("profileSharing").and_then(Value::as_bool) == Some(false)
-            && convo.get("messageRequest").and_then(Value::as_bool) != Some(false)
-            && convo.get("active_at").is_none()
-        {
+        let (Some(cid), Some(convo)) = (cid_opt, convo_opt) else {
+            // Missing local conversation (e.g. fresh link before full sync): silently ignore
+            // instead of sending HANGUP_NEED_PERMISSION, which would kill the call on the user's phone!
+            return IncomingCallPolicy::Ignore;
+        };
+        if !self.is_direct_conversation_accepted(&cid, &convo, &norm) {
             return IncomingCallPolicy::NeedsPermission;
         }
         IncomingCallPolicy::Allow
@@ -1768,11 +1924,58 @@ impl SignalDb {
         rows.flatten().filter(|&d| d > 0).map(|d| d as u32).collect()
     }
 
+    fn upsert_key_json_dedup(&self, table: &str, id: &str, raw: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute_batch("SAVEPOINT upsert_key_dedup_sp")
+            .map_err(|e| core_err(format!("{table} savepoint: {e}")))?;
+        let res: Result<(), rusqlite::Error> = (|| {
+            if table == "kyberPreKeys" && table_exists(&self.conn, "kyberPreKey_triples") {
+                // Insert canonical parent row first so reparenting kyberPreKey_triples never trips FK checks.
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO kyberPreKeys (id, json) VALUES (?1, ?2)",
+                    params![id, raw],
+                )?;
+                self.conn.execute(
+                    "UPDATE OR IGNORE kyberPreKey_triples SET id = ?1 WHERE lower(id) = lower(?1) AND id != ?1",
+                    [id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM kyberPreKey_triples WHERE lower(id) = lower(?1) AND id != ?1",
+                    [id],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM kyberPreKeys WHERE lower(id) = lower(?1) AND id != ?1",
+                    [id],
+                )?;
+            } else {
+                let del_sql = format!("DELETE FROM {table} WHERE lower(id) = lower(?1) AND id != ?1");
+                let ins_sql = format!("INSERT OR REPLACE INTO {table} (id, json) VALUES (?1, ?2)");
+                self.conn.execute(&del_sql, [id])?;
+                self.conn.execute(&ins_sql, params![id, raw])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT upsert_key_dedup_sp")
+                    .map_err(|e| core_err(format!("{table} release: {e}")))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT upsert_key_dedup_sp; RELEASE SAVEPOINT upsert_key_dedup_sp",
+                );
+                Err(core_err(format!("{table} upsert: {e}")))
+            }
+        }
+    }
+
     pub fn load_identity_key(&self, service_id: &str) -> Option<StoredIdentityRow> {
         let raw: String = self
             .conn
             .query_row(
-                "SELECT json FROM identityKeys WHERE lower(id) = lower(?1) LIMIT 1",
+                "SELECT json FROM identityKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
                 [service_id],
                 |r| r.get(0),
             )
@@ -1804,9 +2007,7 @@ impl SignalDb {
             "nonblockingApproval": false,
         });
         let raw = serde_json::to_string(&row).map_err(|e| core_err(e.to_string()))?;
-        self.conn
-            .execute("INSERT OR REPLACE INTO identityKeys (id, json) VALUES (?1, ?2)", params![sid, raw])
-            .map_err(|e| core_err(format!("save_identity_key: {e}")))?;
+        self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
         Ok(replaced)
     }
 
@@ -1826,9 +2027,7 @@ impl SignalDb {
             "nonblockingApproval": row.nonblocking_approval,
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
-        self.conn
-            .execute("INSERT OR REPLACE INTO identityKeys (id, json) VALUES (?1, ?2)", params![sid, raw])
-            .map_err(|e| core_err(format!("toggle_verified: {e}")))?;
+        self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
         if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
             && let Some(mut c) = self.get_conversation_raw(&cid)
             && let Some(obj) = c.as_object_mut()
@@ -1869,9 +2068,7 @@ impl SignalDb {
             "nonblockingApproval": existing.as_ref().is_none_or(|r| r.nonblocking_approval),
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
-        self.conn
-            .execute("INSERT OR REPLACE INTO identityKeys (id, json) VALUES (?1, ?2)", params![sid, raw])
-            .map_err(|e| core_err(format!("set_verified_state: {e}")))?;
+        self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
         let cid = self.find_conversation_id_by_service_id(&sid);
         if let Some(ref cid) = cid
             && let Some(mut c) = self.get_conversation_raw(cid)
@@ -1931,7 +2128,7 @@ impl SignalDb {
         let raw: String = self
             .conn
             .query_row(
-                "SELECT json FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2 LIMIT 1",
+                "SELECT json FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2 ORDER BY rowid DESC LIMIT 1",
                 params![id, key_id.to_string()],
                 |r| r.get(0),
             )
@@ -1955,10 +2152,7 @@ impl SignalDb {
             "createdAt": now_ms(),
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
-        self.conn
-            .execute("INSERT OR REPLACE INTO preKeys (id, json) VALUES (?1, ?2)", params![id, raw])
-            .map_err(|e| core_err(format!("save_pre_key: {e}")))?;
-        Ok(())
+        self.upsert_key_json_dedup("preKeys", &id, &raw)
     }
 
     pub fn remove_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
@@ -1974,7 +2168,7 @@ impl SignalDb {
         let raw: String = self
             .conn
             .query_row(
-                "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) OR id = ?2 LIMIT 1",
+                "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) OR id = ?2 ORDER BY rowid DESC LIMIT 1",
                 params![id, key_id.to_string()],
                 |r| r.get(0),
             )
@@ -2009,27 +2203,29 @@ impl SignalDb {
             "signature": B64.encode(sig),
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
-        self.conn
-            .execute("INSERT OR REPLACE INTO signedPreKeys (id, json) VALUES (?1, ?2)", params![id, raw])
-            .map_err(|e| core_err(format!("save_signed_pre_key: {e}")))?;
-        Ok(())
+        self.upsert_key_json_dedup("signedPreKeys", &id, &raw)
     }
 
-    pub fn load_kyber_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, bool)> {
+    fn load_kyber_pre_key_with_id(&self, our_sid: &str, key_id: u32) -> Option<(String, Vec<u8>, bool)> {
         let id = format!("{}:{key_id}", normalize_service_id(our_sid));
-        let raw: String = self
+        let (stored_id, raw): (String, String) = self
             .conn
             .query_row(
-                "SELECT json FROM kyberPreKeys WHERE lower(id) = lower(?1) LIMIT 1",
+                "SELECT id, json FROM kyberPreKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
                 [&id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .ok()??;
         let v: Value = serde_json::from_str(&raw).ok()?;
         let serialized = v.get("serialized").or_else(|| v.get("record")).and_then(decode_bytes_value)?;
         let is_last_resort = v.get("isLastResort").and_then(Value::as_bool).unwrap_or(false);
-        Some((serialized, is_last_resort))
+        Some((stored_id, serialized, is_last_resort))
+    }
+
+    pub fn load_kyber_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(Vec<u8>, bool)> {
+        self.load_kyber_pre_key_with_id(our_sid, key_id)
+            .map(|(_, ser, lr)| (ser, lr))
     }
 
     pub fn save_kyber_pre_key(
@@ -2051,10 +2247,7 @@ impl SignalDb {
             "createdAt": now_ms(),
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
-        self.conn
-            .execute("INSERT OR REPLACE INTO kyberPreKeys (id, json) VALUES (?1, ?2)", params![id, raw])
-            .map_err(|e| core_err(format!("save_kyber_pre_key: {e}")))?;
-        Ok(())
+        self.upsert_key_json_dedup("kyberPreKeys", &id, &raw)
     }
 
     pub fn mark_kyber_pre_key_used(
@@ -2064,19 +2257,18 @@ impl SignalDb {
         ec_prekey_id: u32,
         base_key: &[u8],
     ) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
-        if let Some((_, is_last_resort)) = self.load_kyber_pre_key(our_sid, key_id) {
+        if let Some((stored_id, _, is_last_resort)) = self.load_kyber_pre_key_with_id(our_sid, key_id) {
             if is_last_resort {
                 if table_exists(&self.conn, "kyberPreKey_triples") {
                     self.conn
                         .execute(
                             "INSERT INTO kyberPreKey_triples (id, signedPreKeyId, baseKey) VALUES (?1, ?2, ?3)",
-                            params![id, ec_prekey_id as i64, base_key],
+                            params![stored_id, ec_prekey_id as i64, base_key],
                         )
                         .map_err(|e| core_err(format!("kyber replay detected: {e}")))?;
                 }
             } else {
-                let _ = self.conn.execute("DELETE FROM kyberPreKeys WHERE lower(id) = lower(?1)", [&id]);
+                let _ = self.conn.execute("DELETE FROM kyberPreKeys WHERE lower(id) = lower(?1)", [&stored_id]);
             }
         }
         Ok(())
@@ -2402,6 +2594,143 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
     )
     .map_err(|e| core_err(format!("bootstrap fresh schema: {e}")))?;
     Ok(())
+}
+
+/// Normalize any pre-existing lowercase `pni:` primary keys written by earlier Aizu builds
+/// to canonical uppercase `PNI:` across key and session tables (respecting `kyberPreKey_triples` FK).
+fn normalize_lowercase_pni_keys(conn: &Connection) -> Result<(), CoreError> {
+    let rewrite_json_pni = |raw: &str, new_id: &str| -> String {
+        let Ok(mut v) = serde_json::from_str::<Value>(raw) else {
+            return raw.to_owned();
+        };
+        if let Some(obj) = v.as_object_mut() {
+            if obj.get("id").and_then(Value::as_str).is_some() {
+                obj.insert("id".into(), Value::String(new_id.to_owned()));
+            }
+            if let Some(our) = obj.get("ourUuid").and_then(Value::as_str).map(normalize_service_id) {
+                obj.insert("ourUuid".into(), Value::String(our));
+            }
+        }
+        serde_json::to_string(&v).unwrap_or_else(|_| raw.to_owned())
+    };
+
+    conn.execute_batch("SAVEPOINT normalize_pni_sp")
+        .map_err(|e| core_err(format!("normalize_pni savepoint: {e}")))?;
+
+    let res: Result<(), rusqlite::Error> = (|| {
+        // 1. kyberPreKeys (+ reparent kyberPreKey_triples before deleting old parent row)
+        if table_exists(conn, "kyberPreKeys") {
+            let has_triples = table_exists(conn, "kyberPreKey_triples");
+            let mut stmt = conn.prepare("SELECT id, json FROM kyberPreKeys WHERE id GLOB 'pni:*'")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .flatten()
+                .collect();
+            drop(stmt);
+            for (old_id, raw) in rows {
+                let new_id = format!("PNI:{}", &old_id[4..]);
+                let exists: bool = conn
+                    .query_row("SELECT 1 FROM kyberPreKeys WHERE id = ?1", [&new_id], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    let fixed_json = rewrite_json_pni(&raw, &new_id);
+                    conn.execute(
+                        "INSERT INTO kyberPreKeys (id, json) VALUES (?1, ?2)",
+                        params![new_id, fixed_json],
+                    )?;
+                }
+                if has_triples {
+                    conn.execute(
+                        "UPDATE OR IGNORE kyberPreKey_triples SET id = ?1 WHERE id = ?2",
+                        params![new_id, old_id],
+                    )?;
+                    conn.execute("DELETE FROM kyberPreKey_triples WHERE id = ?1", [&old_id])?;
+                }
+                conn.execute("DELETE FROM kyberPreKeys WHERE id = ?1", [&old_id])?;
+            }
+        }
+
+        // 2. identityKeys, preKeys, signedPreKeys
+        for table in ["identityKeys", "preKeys", "signedPreKeys"] {
+            if !table_exists(conn, table) {
+                continue;
+            }
+            let sel_sql = format!("SELECT id, json FROM {table} WHERE id GLOB 'pni:*' ORDER BY rowid DESC");
+            let mut stmt = conn.prepare(&sel_sql)?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .flatten()
+                .collect();
+            drop(stmt);
+            let exists_sql = format!("SELECT 1 FROM {table} WHERE id = ?1");
+            let ins_sql = format!("INSERT INTO {table} (id, json) VALUES (?1, ?2)");
+            let del_sql = format!("DELETE FROM {table} WHERE id = ?1");
+            for (old_id, raw) in rows {
+                let new_id = format!("PNI:{}", &old_id[4..]);
+                let exists: bool = conn
+                    .query_row(&exists_sql, [&new_id], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    let fixed_json = rewrite_json_pni(&raw, &new_id);
+                    conn.execute(&ins_sql, params![new_id, fixed_json])?;
+                }
+                conn.execute(&del_sql, [&old_id])?;
+            }
+        }
+
+        // 3. sessions (`ourServiceId` or `serviceId` or `id` with lowercase `pni:`)
+        if table_exists(conn, "sessions") {
+            let mut stmt = conn.prepare(
+                "SELECT id, ourServiceId, serviceId, conversationId, deviceId, record \
+                 FROM sessions \
+                 WHERE id GLOB '*pni:*' OR ourServiceId GLOB 'pni:*' OR serviceId GLOB 'pni:*' \
+                 ORDER BY rowid DESC",
+            )?;
+            let rows: Vec<(String, String, String, String, i64, Vec<u8>)> = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?
+                .flatten()
+                .collect();
+            drop(stmt);
+            for (old_id, our_s, rem_s, cid, dev, rec) in rows {
+                let our_norm = normalize_service_id(&our_s);
+                let rem_norm = normalize_service_id(&rem_s);
+                let new_id = format!("{our_norm}:{rem_norm}.{dev}");
+                let exists: bool = conn
+                    .query_row("SELECT 1 FROM sessions WHERE id = ?1", [&new_id], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    conn.execute(
+                        "INSERT INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![new_id, our_norm, rem_norm, cid, dev, rec],
+                    )?;
+                }
+                if old_id != new_id {
+                    conn.execute("DELETE FROM sessions WHERE id = ?1", [&old_id])?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT normalize_pni_sp")
+                .map_err(|e| core_err(format!("normalize_pni release: {e}")))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT normalize_pni_sp; RELEASE SAVEPOINT normalize_pni_sp",
+            );
+            Err(core_err(format!("normalize_pni: {e}")))
+        }
+    }
 }
 
 // =============================================================================
@@ -3192,19 +3521,155 @@ mod tests {
             .collect();
         assert_eq!(stored_rows, vec![(format!("{pni_upper}:{peer}.1"), pni_upper.to_owned())]);
 
-        // Incoming call policy: unknown -> NeedsPermission, accepted -> Allow, messageRequest -> NeedsPermission, blocked -> Blocked.
+        // Incoming call policy (Signal-Desktop schema compatibility — C1 & M6):
+        // 1. Missing local conversation -> Ignore (never send HANGUP_NEED_PERMISSION).
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Ignore);
+
+        // 2. Stranger who texted once (`active_at` set, no name/profileSharing/messageRequestResponseType) -> NeedsPermission.
+        let cid = db.ensure_direct_conversation(peer, Some("+15550001111")).expect("ensure convo");
         assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::NeedsPermission);
-        let cid = db.ensure_direct_conversation(peer, None).expect("ensure convo");
+
+        // 3. System contact (`name` set, `profileSharing: false`, `active_at: null`) -> Allow.
+        let mut raw = db.get_conversation_raw(&cid).expect("raw");
+        raw["active_at"] = Value::Null;
+        raw["profileSharing"] = json!(false);
+        raw["name"] = json!("Alice Contact");
+        db.upsert_conversation_raw(&cid, &raw).expect("mark system contact");
         assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Allow);
 
-        let mut raw = db.get_conversation_raw(&cid).expect("raw");
-        raw["messageRequest"] = json!(true);
-        db.upsert_conversation_raw(&cid, &raw).expect("mark request");
-        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::NeedsPermission);
+        // 4. Explicit messageRequestResponseType == 1 (ACCEPT) -> Allow even without name/profileSharing.
+        raw.as_object_mut().unwrap().remove("name");
+        raw["messageRequestResponseType"] = json!(1);
+        db.upsert_conversation_raw(&cid, &raw).expect("mark accepted");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Allow);
 
-        raw["messageRequest"] = json!(false);
+        // 5. Signal-Desktop `items["blocked-uuids"]` object array blocks caller even if `isBlocked` is absent.
+        db.put_item("blocked-uuids", &json!([{ "serviceId": peer, "blockedAt": 123456 }]))
+            .expect("set blocked-uuids");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Blocked);
+        db.put_item("blocked-uuids", &json!([])).expect("clear blocked-uuids");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Allow);
+
+        // 6. Signal-Desktop `items["blocked"]` e164 object array blocks caller by phone number.
+        db.put_item("blocked", &json!([{ "e164": "+15550001111", "blockedAt": 123456 }]))
+            .expect("set blocked e164");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Blocked);
+        db.put_item("blocked", &json!([])).expect("clear blocked e164");
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Allow);
+
+        // 7. Verified identity key changed (`verified == 2` UNVERIFIED) -> Ignore until approved.
+        db.save_identity_key(peer, &[0x05; 33]).expect("save id k1");
+        db.set_verified_state(peer, None, 1).expect("verify k1");
+        let changed = db.save_identity_key(peer, &[0x06; 33]).expect("save id k2");
+        assert!(changed);
+        assert_eq!(db.load_identity_key(peer).unwrap().verified, 2);
+        assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Ignore);
+
+        // 8. Legacy Aizu `isBlocked` flag also yields Blocked.
+        db.set_verified_state(peer, None, 0).expect("reset verified");
         raw["isBlocked"] = json!(true);
         db.upsert_conversation_raw(&cid, &raw).expect("mark blocked");
         assert_eq!(db.incoming_call_policy(peer), IncomingCallPolicy::Blocked);
+    }
+
+    #[test]
+    fn lowercase_pni_migration_and_kyber_fk_safety() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("12".repeat(32)).expect("hex key");
+
+        let pni_lower = "pni:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let pni_upper = "PNI:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let kyber_lower_id = format!("{pni_lower}:1");
+        let kyber_upper_id = format!("{pni_upper}:1");
+
+        // 1. Seed a pre-upgrade DB with legacy lowercase `pni:` rows across key tables.
+        {
+            let db = SignalDb::open(dir.path(), &hex_key).expect("open db 1");
+            let k_json = json!({
+                "id": kyber_lower_id,
+                "keyId": 1,
+                "serviceId": pni_lower,
+                "isLastResort": true,
+                "record": B64.encode(b"kyber-rec-v1"),
+            })
+            .to_string();
+            db.conn
+                .execute(
+                    "INSERT INTO kyberPreKeys (id, json) VALUES (?1, ?2)",
+                    params![kyber_lower_id, k_json],
+                )
+                .expect("seed lowercase kyberPreKeys");
+            db.conn
+                .execute(
+                    "INSERT INTO kyberPreKey_triples (id, signedPreKeyId, baseKey) VALUES (?1, 7, ?2)",
+                    params![kyber_lower_id, b"existing-triple".as_slice()],
+                )
+                .expect("seed lowercase kyberPreKey_triples");
+
+            let id_json = json!({
+                "id": pni_lower,
+                "publicKey": B64.encode([0x11u8; 33]),
+                "verified": 0,
+            })
+            .to_string();
+            db.conn
+                .execute(
+                    "INSERT INTO identityKeys (id, json) VALUES (?1, ?2)",
+                    params![pni_lower, id_json],
+                )
+                .expect("seed lowercase identityKeys");
+
+            let pk_json = json!({
+                "id": format!("{pni_lower}:5"),
+                "keyId": 5,
+                "serviceId": pni_lower,
+                "publicKey": B64.encode([0x22u8; 33]),
+                "privateKey": B64.encode([0x33u8; 32]),
+            })
+            .to_string();
+            db.conn
+                .execute(
+                    "INSERT INTO preKeys (id, json) VALUES (?1, ?2)",
+                    params![format!("{pni_lower}:5"), pk_json],
+                )
+                .expect("seed lowercase preKeys");
+        }
+
+        // 2. Re-opening SignalDb runs startup normalization with PRAGMA foreign_keys = ON.
+        let db = SignalDb::open(dir.path(), &hex_key).expect("open db 2");
+
+        // Existing triple must survive reparenting to canonical uppercase `PNI:...`,
+        // and inserting a new last-resort triple MUST succeed without FOREIGN KEY failure!
+        db.mark_kyber_pre_key_used(pni_upper, 1, 8, b"new-base-key")
+            .expect("mark_kyber_pre_key_used must succeed under foreign_keys=ON");
+
+        let stored_kyber_ids: Vec<String> = db
+            .conn
+            .prepare("SELECT id FROM kyberPreKeys")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(stored_kyber_ids, vec![kyber_upper_id.clone()]);
+
+        let triple_count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kyberPreKey_triples WHERE id = ?1",
+                [&kyber_upper_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triple_count, 2);
+
+        // 3. Re-saving identity key and preKey must replace without stale lowercase shadowing.
+        db.save_identity_key(pni_upper, &[0x44u8; 33]).expect("save identity");
+        assert_eq!(db.load_identity_key(pni_lower).unwrap().public_key, vec![0x44u8; 33]);
+
+        db.save_pre_key(pni_upper, 5, &[0x55u8; 33], &[0x66u8; 32]).expect("save prekey");
+        let (pub_k, priv_k) = db.load_pre_key(pni_lower, 5).expect("load prekey");
+        assert_eq!(pub_k, vec![0x55u8; 33]);
+        assert_eq!(priv_k, vec![0x66u8; 32]);
     }
 }

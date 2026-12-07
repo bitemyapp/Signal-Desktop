@@ -126,6 +126,9 @@ pub struct SignalNet {
     link_cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     dem_rate_limit: Mutex<HashMap<(String, u32), Instant>>,
     send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Synchronous per-peer lock (never held across `.await`) serializing Double Ratchet
+    /// SessionRecord read-modify-write between incoming WebSocket decrypt and outgoing encrypt/prekeys.
+    session_rmw_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     prekey_upload_lock: tokio::sync::Mutex<()>,
     last_prekey_upload: Mutex<Option<Instant>>,
 }
@@ -172,6 +175,7 @@ impl SignalNet {
             link_cancel_tx: Mutex::new(None),
             dem_rate_limit: Mutex::new(HashMap::new()),
             send_locks: Mutex::new(HashMap::new()),
+            session_rmw_locks: Mutex::new(HashMap::new()),
             prekey_upload_lock: tokio::sync::Mutex::new(()),
             last_prekey_upload: Mutex::new(None),
         })
@@ -180,12 +184,27 @@ impl SignalNet {
     fn peer_send_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
         let key = normalize_service_id(sid);
         if let Ok(mut map) = self.send_locks.lock() {
+            if map.len() > 64 {
+                map.retain(|k, v| k == &key || Arc::strong_count(v) > 1);
+            }
             Arc::clone(
                 map.entry(key)
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         } else {
             Arc::new(tokio::sync::Mutex::new(()))
+        }
+    }
+
+    fn peer_session_lock(&self, sid: &str) -> Arc<Mutex<()>> {
+        let key = normalize_service_id(sid);
+        if let Ok(mut map) = self.session_rmw_locks.lock() {
+            if map.len() > 64 {
+                map.retain(|k, v| k == &key || Arc::strong_count(v) > 1);
+            }
+            Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+        } else {
+            Arc::new(Mutex::new(()))
         }
     }
 
@@ -468,6 +487,8 @@ impl SignalNet {
             && let Some(conn) = self.auth_conn.read().await.clone()
             && let Some(target_sid) = ServiceId::parse_from_service_id_string(&sid)
         {
+            let send_lock = self.peer_send_lock(&sid);
+            let _send_guard = send_lock.lock().await;
             let _ = self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await;
         }
         self.resolve_call_peer(conversation_id)
@@ -495,10 +516,12 @@ impl SignalNet {
             return Ok(res);
         }
         // Identity key wasn't cached in SQLite yet (e.g. fresh link or first call from contact);
-        // fetch their prekey bundle so we obtain their authentic identity key and establish a session.
+        // fetch their prekey bundle under `peer_send_lock` so it cannot race with active sends.
         if let Some(conn) = self.auth_conn.read().await.clone()
             && let Some(target_sid) = ServiceId::parse_from_service_id_string(sid)
         {
+            let send_lock = self.peer_send_lock(sid);
+            let _send_guard = send_lock.lock().await;
             let _ = self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await;
         }
         self.resolve_call_peer_by_sid(sid)
@@ -547,7 +570,7 @@ impl SignalNet {
             ..Default::default()
         };
         if target_sid.eq_ignore_ascii_case(&creds.aci) {
-            self.send_sync_content(creds, &content, now).await
+            self.send_sync_content_with_urgency(creds, &content, now, urgent).await
         } else {
             // IMPORTANT: `online_only` MUST be `false` (matching Signal-Desktop `sendCallingMessage`).
             // Setting `online = true` causes Signal's server to silently drop CallMessage::Offer/Answer
@@ -881,6 +904,8 @@ impl SignalNet {
                                         sealed_sender_cert_key =
                                             Some((sender_uuid.clone(), sender_key.serialize().to_vec()));
                                     }
+                                    let rmw_lock = self.peer_session_lock(&sender_uuid);
+                                    let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
                                     let remote_addr = ProtocolAddress::new(sender_uuid, sender_dev);
                                     let mut sess_s = store.clone();
                                     let mut pk_s = store.clone();
@@ -952,6 +977,8 @@ impl SignalNet {
                 if let Some(sid) = source_sid.as_deref()
                     && let Ok(dev) = DeviceId::try_from(source_device as u8)
                 {
+                    let rmw_lock = self.peer_session_lock(sid);
+                    let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let addr = ProtocolAddress::new(sid.to_owned(), dev);
                     let mut sess_s = store.clone();
                     let mut id_s = store.clone();
@@ -983,6 +1010,8 @@ impl SignalNet {
                 if let Some(sid) = source_sid.as_deref()
                     && let Ok(dev) = DeviceId::try_from(source_device as u8)
                 {
+                    let rmw_lock = self.peer_session_lock(sid);
+                    let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let addr = ProtocolAddress::new(sid.to_owned(), dev);
                     let mut sess_s = store.clone();
                     let mut id_s = store.clone();
@@ -1520,6 +1549,8 @@ impl SignalNet {
             log::warn!("Ignoring DecryptionErrorMessage with invalid ratchet_key from {sid}.{source_device}");
             return;
         };
+        let rmw_lock = self.peer_session_lock(sid);
+        let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(db) = self.db.lock()
             && let Some(raw_session) = db.load_session(&creds.aci, sid, source_device)
             && let Ok(mut session) = SessionRecord::deserialize(&raw_session)
@@ -1654,37 +1685,56 @@ impl SignalNet {
             Some(signalservice::sync_message::Content::Blocked(blocked)) => {
                 if let Ok(db) = self.db.lock() {
                     let mut blocked_cids = std::collections::HashSet::new();
+                    let mut blocked_sids = std::collections::HashSet::new();
+                    let mut blocked_e164s = std::collections::HashSet::new();
                     for a in &blocked.acis {
-                        if let Some(cid) = db.find_conversation_id_by_service_id(a) {
+                        let norm = normalize_service_id(a);
+                        if let Some(cid) = db.find_conversation_id_by_service_id(&norm) {
                             blocked_cids.insert(cid);
                         }
+                        blocked_sids.insert(norm);
                     }
                     for b in &blocked.acis_binary {
-                        if let Some(a) = extract_service_id(None, Some(b))
-                            && let Some(cid) = db.find_conversation_id_by_service_id(&a)
-                        {
-                            blocked_cids.insert(cid);
+                        if let Some(a) = extract_service_id(None, Some(b)) {
+                            if let Some(cid) = db.find_conversation_id_by_service_id(&a) {
+                                blocked_cids.insert(cid);
+                            }
+                            blocked_sids.insert(a);
                         }
                     }
                     for ba in &blocked.blocked_acis {
-                        if let Some(a) = extract_service_id(None, ba.aci_binary.as_deref())
-                            && let Some(cid) = db.find_conversation_id_by_service_id(&a)
-                        {
-                            blocked_cids.insert(cid);
+                        if let Some(a) = extract_service_id(None, ba.aci_binary.as_deref()) {
+                            if let Some(cid) = db.find_conversation_id_by_service_id(&a) {
+                                blocked_cids.insert(cid);
+                            }
+                            blocked_sids.insert(a);
                         }
                     }
                     for num in &blocked.numbers {
                         if let Some(cid) = db.find_conversation_id_by_e164(num) {
                             blocked_cids.insert(cid);
                         }
+                        blocked_e164s.insert(num.clone());
                     }
                     for be in &blocked.blocked_e164s {
-                        if let Some(num) = be.e164.as_deref()
-                            && let Some(cid) = db.find_conversation_id_by_e164(num)
-                        {
-                            blocked_cids.insert(cid);
+                        if let Some(num) = be.e164.as_deref() {
+                            if let Some(cid) = db.find_conversation_id_by_e164(num) {
+                                blocked_cids.insert(cid);
+                            }
+                            blocked_e164s.insert(num.to_owned());
                         }
                     }
+                    let now_ts = now_ms();
+                    let sid_entries: Vec<Value> = blocked_sids
+                        .into_iter()
+                        .map(|s| json!({ "serviceId": s, "blockedAt": now_ts }))
+                        .collect();
+                    let _ = db.put_item("blocked-uuids", &Value::Array(sid_entries));
+                    let e164_entries: Vec<Value> = blocked_e164s
+                        .into_iter()
+                        .map(|e| json!({ "e164": e, "blockedAt": now_ts }))
+                        .collect();
+                    let _ = db.put_item("blocked", &Value::Array(e164_entries));
                     for gid in &blocked.group_ids {
                         let gid_b64 = B64.encode(gid);
                         if let Some(cid) = db.find_conversation_id_by_group_id(&gid_b64) {
@@ -3563,6 +3613,17 @@ impl SignalNet {
         content: &Content,
         timestamp: u64,
     ) -> Result<(), CoreError> {
+        self.send_sync_content_with_urgency(creds, content, timestamp, false)
+            .await
+    }
+
+    async fn send_sync_content_with_urgency(
+        &self,
+        creds: &AccountCredentials,
+        content: &Content,
+        timestamp: u64,
+        urgent: bool,
+    ) -> Result<(), CoreError> {
         let self_norm = normalize_service_id(&creds.aci);
         let send_lock = self.peer_send_lock(&self_norm);
         let _send_guard = send_lock.lock().await;
@@ -3615,7 +3676,7 @@ impl SignalNet {
             }
             let ts = Timestamp::from_epoch_millis(timestamp);
             let res = conn
-                .as_typed(|c| Box::pin(async move { c.send_sync_message(ts, &messages, false).await }))
+                .as_typed(|c| Box::pin(async move { c.send_sync_message(ts, &messages, urgent).await }))
                 .await;
             match res {
                 Ok(()) => return Ok(()),
@@ -3636,12 +3697,14 @@ impl SignalNet {
         padded: &[u8],
         _timestamp: u64,
     ) -> Result<(Vec<SingleOutboundUnsealedMessage<CiphertextMessage>>, Vec<u32>), CoreError> {
+        let target_norm = normalize_service_id(target_sid);
+        let rmw_lock = self.peer_session_lock(&target_norm);
+        let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
         let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
         let mut out = Vec::with_capacity(device_ids.len());
         let mut failed = Vec::new();
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
         let local_addr = ProtocolAddress::new(normalize_service_id(&creds.aci), local_dev);
-        let target_norm = normalize_service_id(target_sid);
         let now = SystemTime::now();
         let mut rng = rand::rng();
 
@@ -3804,6 +3867,8 @@ impl SignalNet {
         let local_addr = ProtocolAddress::new(normalize_service_id(&creds.aci), local_dev);
         let mut rng = rand::rng();
 
+        let rmw_lock = self.peer_session_lock(&sid_str);
+        let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
         for dev in parsed.devices {
             if sid_str.eq_ignore_ascii_case(&creds.aci) && dev.device_id == creds.device_id {
                 continue;

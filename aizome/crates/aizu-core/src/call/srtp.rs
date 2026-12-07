@@ -834,6 +834,49 @@ mod tests {
         assert!(matches!(recv.unprotect_rtp(&protected), Err(SrtpError::Replay)));
     }
 
+    /// Verify RFC 7714 §13 AES-256-CTR KDF inside `SrtpDirection::from_master` end-to-end
+    /// (ensuring label placement `base[7] ^= label`, session key/salt derivation, AEAD
+    /// protection, tamper detection, and replay rejection are all exercised via `from_master`).
+    #[test]
+    fn srtp_from_master_kdf_roundtrip_and_tamper() {
+        let master = SrtpMasterKey {
+            key: [0xA5; SRTP_KEY_LEN],
+            salt: [0x5A; SRTP_SALT_LEN],
+        };
+        // Cross-check KDF labels 0x00 (RTP key) and 0x02 (RTP salt) match direct AES-256-CTR PRF.
+        let mut expected_rtp_key = [0u8; SRTP_KEY_LEN];
+        let mut expected_rtp_salt = [0u8; SRTP_SALT_LEN];
+        srtp_kdf_aes256_ctr(&master.key, &master.salt, 0x00, &mut expected_rtp_key);
+        srtp_kdf_aes256_ctr(&master.key, &master.salt, 0x02, &mut expected_rtp_salt);
+
+        let mut sender = SrtpDirection::from_master(&master);
+        assert_eq!(sender.rtp_salt, expected_rtp_salt);
+        assert_ne!(sender.rtp_salt, master.salt);
+        assert_ne!(sender.rtcp_salt, sender.rtp_salt);
+
+        let mut manual_recv = SrtpDirection {
+            rtp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&expected_rtp_key.into())),
+            rtp_salt: expected_rtp_salt,
+            rtcp_cipher: SrtpAead::Aes256(Aes256Gcm::new(&expected_rtp_key.into())),
+            rtcp_salt: expected_rtp_salt,
+            ssrc_state: std::collections::HashMap::new(),
+            rtcp_index: 0,
+            rtcp_recv_by_ssrc: std::collections::HashMap::new(),
+        };
+        let mut kdf_recv = SrtpDirection::from_master(&master);
+
+        let rtp = build_rtp_packet(102, false, 42, 9600, 0x1234_5678, b"kdf-derived-payload");
+        let enc = sender.protect_rtp(&rtp).expect("protect");
+        assert_eq!(manual_recv.unprotect_rtp(&enc).expect("manual unprotect"), rtp);
+        assert_eq!(kdf_recv.unprotect_rtp(&enc).expect("kdf unprotect"), rtp);
+
+        // Tampered header AAD or ciphertext must fail AEAD authentication.
+        let mut bad_hdr = enc.clone();
+        bad_hdr[3] ^= 0x01;
+        assert!(matches!(kdf_recv.unprotect_rtp(&bad_hdr), Err(SrtpError::AuthFailed)));
+        assert!(matches!(kdf_recv.unprotect_rtp(&enc), Err(SrtpError::Replay)));
+    }
+
     #[test]
     fn signal_v4_negotiation_and_duplex_srtp_roundtrip() {
         let caller_kp = CallKeyPair::generate();

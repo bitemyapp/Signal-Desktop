@@ -121,8 +121,13 @@ impl IdentityKeyStore for SignalDbStore {
         match db.load_identity_key(address.name()) {
             None => Ok(true),
             Some(existing) => {
-                // Trust if key matches; if user hasn't explicitly verified an old key, TOFU accepts.
-                Ok(existing.public_key.as_slice() == identity.serialize().as_ref() || existing.verified != 1)
+                // Reject unverified identity key changes (verified == 2) until the user approves,
+                // and enforce exact match when explicitly verified (verified == 1).
+                match existing.verified {
+                    2 => Ok(false),
+                    1 => Ok(existing.public_key.as_slice() == identity.serialize().as_ref()),
+                    _ => Ok(true),
+                }
             }
         }
     }
@@ -306,3 +311,51 @@ impl SenderKeyStore for SignalDbStore {
 }
 
 impl ProtocolStore for SignalDbStore {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aizu_keyring::os_crypt::SecretHexKey;
+    use libsignal_core::DeviceId;
+
+    #[tokio::test]
+    async fn is_trusted_identity_rejects_unverified_key_change_on_send() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex_key = SecretHexKey::parse("34".repeat(32)).expect("hex key");
+        let db = Arc::new(Mutex::new(SignalDb::open(dir.path(), &hex_key).expect("open db")));
+
+        let local_pair = IdentityKeyPair::generate(&mut rand::rng());
+        let peer_k1 = IdentityKeyPair::generate(&mut rand::rng());
+        let peer_k2 = IdentityKeyPair::generate(&mut rand::rng());
+        let peer_sid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let addr = ProtocolAddress::new(peer_sid.to_owned(), DeviceId::new(1).unwrap());
+
+        let mut store = SignalDbStore {
+            db: Arc::clone(&db),
+            our_service_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            identity_pair: local_pair,
+            registration_id: 1,
+        };
+
+        // TOFU: unknown peer is trusted on send and receive.
+        assert!(store.is_trusted_identity(&addr, peer_k1.identity_key(), Direction::Sending).await.unwrap());
+
+        // Save K1 and mark verified == 1.
+        store.save_identity(&addr, peer_k1.identity_key()).await.unwrap();
+        db.lock().unwrap().set_verified_state(peer_sid, None, 1).unwrap();
+        assert!(store.is_trusted_identity(&addr, peer_k1.identity_key(), Direction::Sending).await.unwrap());
+        assert!(!store.is_trusted_identity(&addr, peer_k2.identity_key(), Direction::Sending).await.unwrap());
+
+        // Receiving a message from peer's new key K2 saves K2 with verified == 2 (UNVERIFIED).
+        assert!(store.is_trusted_identity(&addr, peer_k2.identity_key(), Direction::Receiving).await.unwrap());
+        store.save_identity(&addr, peer_k2.identity_key()).await.unwrap();
+        assert_eq!(db.lock().unwrap().load_identity_key(peer_sid).unwrap().verified, 2);
+
+        // Sending to K2 MUST still be rejected until the user approves the changed safety number!
+        assert!(!store.is_trusted_identity(&addr, peer_k2.identity_key(), Direction::Sending).await.unwrap());
+
+        // Once user resets/approves (verified == 0), sending succeeds again.
+        db.lock().unwrap().set_verified_state(peer_sid, None, 0).unwrap();
+        assert!(store.is_trusted_identity(&addr, peer_k2.identity_key(), Direction::Sending).await.unwrap());
+    }
+}
