@@ -113,6 +113,7 @@ enum CallCmd {
         peer_hangup_type: i32,
         sync_hangup_type: i32,
         send_signaling: bool,
+        bounded_shutdown: bool,
     },
 }
 
@@ -539,12 +540,27 @@ impl CallManager {
         }
 
         // Verify the call was not cancelled / stopped (e.g. account relink) while awaiting offer send.
+        // If cancelled after the Offer was accepted by the server, send a best-effort Hangup so the
+        // callee doesn't keep ringing a dead call!
         let still_active = self
             .active
             .lock()
             .ok()
             .is_some_and(|g| g.as_ref().map(ActiveCallSlot::call_id) == Some(call_id));
         if !still_active {
+            let cancel_hangup = CallMessage {
+                hangup: Some(signalservice::call_message::Hangup {
+                    id: Some(call_id),
+                    r#type: Some(0),
+                    device_id: None,
+                }),
+                ..Default::default()
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_millis(120),
+                net.send_call_message(&creds, &peer_sid, cancel_hangup, true),
+            )
+            .await;
             return Err(core_err("Call cancelled while sending offer".into()));
         }
 
@@ -869,6 +885,7 @@ impl CallManager {
                         peer_hangup_type,
                         sync_hangup_type,
                         send_signaling,
+                        ..
                     } => {
                         return Some(PreSessionEnd::Local {
                             peer_hangup_type: *peer_hangup_type,
@@ -1116,6 +1133,7 @@ impl CallManager {
                         peer_hangup_type: 0,
                         sync_hangup_type: 2,
                         send_signaling: true,
+                        bounded_shutdown: false,
                     });
                 }
                 Some(ActiveCallSlot::Reserving { call_id: id }) if *id == call_id => {
@@ -1142,6 +1160,7 @@ impl CallManager {
                         peer_hangup_type: 0,
                         sync_hangup_type: 0,
                         send_signaling: true,
+                        bounded_shutdown: false,
                     });
                 }
                 Some(ActiveCallSlot::GroupRunning { call_id: id, cmd_tx, .. })
@@ -1237,6 +1256,7 @@ impl CallManager {
                         peer_hangup_type: 0,
                         sync_hangup_type: 0,
                         send_signaling: true,
+                        bounded_shutdown: true,
                     });
                     task
                 }
@@ -1449,19 +1469,18 @@ impl VideoSessionState {
     }
 
     fn disable_local_camera(&mut self) {
-        self.stop_screen_share();
         self.local_video_enabled = false;
         if let Some(mut cam) = self.camera.take() {
             cam.stop();
         }
+        self.stop_screen_share();
     }
 
-    async fn start_screen_share(&mut self) -> Result<(), String> {
-        self.stop_screen_share();
+    fn install_screen_share(&mut self, sc: ScreenCastCapture) {
         if let Some(mut cam) = self.camera.take() {
             cam.stop();
         }
-        let sc = ScreenCastCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS).await?;
+        self.stop_screen_share();
         self.is_video_call = true;
         if self
             .vp8_enc
@@ -1480,7 +1499,6 @@ impl VideoSessionState {
         self.screen_sharing = true;
         self.local_video_enabled = true;
         self.force_keyframe = true;
-        Ok(())
     }
 
     fn stop_screen_share(&mut self) {
@@ -2024,6 +2042,10 @@ async fn run_call_session(mut args: CallSessionArgs) {
     }
 
     let mut udp_buf6 = vec![0u8; 4096];
+    let mut pending_sc_picker: Option<(
+        tokio::sync::oneshot::Receiver<Result<ScreenCastCapture, String>>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
 
     loop {
         let mut just_connected_ice = false;
@@ -2031,6 +2053,45 @@ async fn run_call_session(mut args: CallSessionArgs) {
         let mut incoming_relayed: Option<(SocketAddr, Vec<u8>, TransportPath)> = None;
 
         tokio::select! {
+            // 0. Non-blocking compositor screen-share picker completion
+            sc_res = async {
+                match pending_sc_picker.as_mut() {
+                    Some((rx, _)) => rx.await.unwrap_or_else(|_| Err("Screen sharing cancelled".into())),
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending_sc_picker = None;
+                let detail = match sc_res {
+                    Ok(sc) => {
+                        video.install_screen_share(sc);
+                        Some("Sharing screen".into())
+                    }
+                    Err(e) => Some(e),
+                };
+                for p in peers.values_mut().filter(|p| p.ice_connected) {
+                    send_rtp_data(
+                        &sock4,
+                        sock6.as_ref(),
+                        p.selected_peer,
+                        turn_state.as_ref(),
+                        turn_tcp.as_ref(),
+                        p.srtp.as_mut(),
+                        &mut rtp_data_seq,
+                        RtpDataMessage {
+                            sender_status: Some(RtpSenderStatus {
+                                id: Some(args.call_id),
+                                video_enabled: Some(video.local_video_enabled),
+                                sharing_screen: Some(video.screen_sharing),
+                                audio_enabled: Some(!muted),
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                }
+                emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, detail);
+            }
+
             // 1a. Incoming IPv4 UDP packet (STUN / TURN / SRTP)
             recv_res = sock4.recv_from(&mut udp_buf) => {
                 if let Ok((n, from_addr)) = recv_res {
@@ -2360,6 +2421,9 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
                     }
                     Some(CallCmd::SetVideoEnabled(enabled)) => {
+                        if let Some((_, h)) = pending_sc_picker.take() {
+                            h.abort();
+                        }
                         if enabled {
                             video.enable_local_camera();
                         } else {
@@ -2394,37 +2458,52 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, detail);
                     }
                     Some(CallCmd::SetScreenSharing(enabled)) => {
-                        let detail = if enabled {
-                            match video.start_screen_share().await {
-                                Ok(()) => Some("Sharing screen".into()),
-                                Err(e) => Some(e),
+                        if let Some((_, h)) = pending_sc_picker.take() {
+                            h.abort();
+                        }
+                        if enabled {
+                            video.stop_screen_share();
+                            if let Some(mut cam) = video.camera.take() {
+                                cam.stop();
                             }
+                            // Run the 120s compositor picker off the select loop so LocalHangup
+                            // and media processing NEVER stall while the picker dialog is open!
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let h = tokio::spawn(async move {
+                                let res = ScreenCastCapture::start(
+                                    DEFAULT_VIDEO_WIDTH,
+                                    DEFAULT_VIDEO_HEIGHT,
+                                    DEFAULT_VIDEO_FPS,
+                                )
+                                .await;
+                                let _ = tx.send(res);
+                            });
+                            pending_sc_picker = Some((rx, h));
                         } else {
                             video.stop_screen_share();
-                            None
-                        };
-                        for p in peers.values_mut().filter(|p| p.ice_connected) {
-                            send_rtp_data(
-                                &sock4,
-                                sock6.as_ref(),
-                                p.selected_peer,
-                                turn_state.as_ref(),
-                                turn_tcp.as_ref(),
-                                p.srtp.as_mut(),
-                                &mut rtp_data_seq,
-                                RtpDataMessage {
-                                    sender_status: Some(RtpSenderStatus {
-                                        id: Some(args.call_id),
-                                        video_enabled: Some(video.local_video_enabled),
-                                        sharing_screen: Some(video.screen_sharing),
-                                        audio_enabled: Some(!muted),
-                                    }),
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
+                            for p in peers.values_mut().filter(|p| p.ice_connected) {
+                                send_rtp_data(
+                                    &sock4,
+                                    sock6.as_ref(),
+                                    p.selected_peer,
+                                    turn_state.as_ref(),
+                                    turn_tcp.as_ref(),
+                                    p.srtp.as_mut(),
+                                    &mut rtp_data_seq,
+                                    RtpDataMessage {
+                                        sender_status: Some(RtpSenderStatus {
+                                            id: Some(args.call_id),
+                                            video_enabled: Some(video.local_video_enabled),
+                                            sharing_screen: Some(video.screen_sharing),
+                                            audio_enabled: Some(!muted),
+                                        }),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                            }
+                            emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
                         }
-                        emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, detail);
                     }
                     Some(CallCmd::SwitchDevices(devs)) => {
                         let audio_changed = devs.audio_input != selected_devices.audio_input
@@ -2450,13 +2529,21 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         }
                         emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
                     }
-                    Some(CallCmd::LocalHangup { peer_hangup_type, sync_hangup_type, send_signaling }) => {
-                        // Stop local camera/screencast/mic capture IMMEDIATELY before any network
-                        // awaits so hardware capture never outlives hangup or account switching!
-                        video.stop();
+                    Some(CallCmd::LocalHangup {
+                        peer_hangup_type,
+                        sync_hangup_type,
+                        send_signaling,
+                        bounded_shutdown,
+                    }) => {
+                        // Abort any open screen picker and stop mic BEFORE video/screencast and
+                        // network awaits so hardware capture never outlives hangup or relinking!
+                        if let Some((_, h)) = pending_sc_picker.take() {
+                            h.abort();
+                        }
                         if let Some(mut io) = audio_io.take() {
                             io.stop();
                         }
+                        video.stop();
                         let peer_hangup_device_id = (peer_hangup_type != 0).then_some(args.creds.device_id);
                         for p in peers.values_mut().filter(|p| p.ice_connected) {
                             let _ = tokio::time::timeout(
@@ -2498,16 +2585,30 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 }),
                                 ..Default::default()
                             };
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(120),
-                                args.net.send_call_message(&args.creds, &args.peer_sid, h_peer, true),
-                            )
-                            .await;
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(120),
-                                args.net.send_call_message(&args.creds, &args.creds.aci, h_sync, true),
-                            )
-                            .await;
+                            if bounded_shutdown {
+                                // Shutdown / account relink: bounded best-effort send before socket teardown.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(120),
+                                    args.net.send_call_message(&args.creds, &args.peer_sid, h_peer, true),
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(120),
+                                    args.net.send_call_message(&args.creds, &args.creds.aci, h_sync, true),
+                                )
+                                .await;
+                            } else {
+                                // User hangup / decline: detach reliable signaling delivery so an
+                                // in-flight ICE candidate batch on `peer_send_lock` never causes a
+                                // 120ms timeout to drop Hangup while still exiting capture immediately!
+                                let net_c = Arc::clone(&args.net);
+                                let creds_c = args.creds.clone();
+                                let peer_c = args.peer_sid.clone();
+                                tokio::spawn(async move {
+                                    let _ = net_c.send_call_message(&creds_c, &peer_c, h_peer, true).await;
+                                    let _ = net_c.send_call_message(&creds_c, &creds_c.aci, h_sync, true).await;
+                                });
+                            }
                         }
                         break;
                     }
@@ -3461,10 +3562,13 @@ async fn run_call_session(mut args: CallSessionArgs) {
         }
     }
 
-    video.stop();
+    if let Some((_, h)) = pending_sc_picker.take() {
+        h.abort();
+    }
     if let Some(mut io) = audio_io {
         io.stop();
     }
+    video.stop();
     args.mgr.clear_if_matches(args.call_id);
 }
 

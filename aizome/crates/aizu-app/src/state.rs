@@ -221,6 +221,7 @@ pub enum Msg {
     ClipboardImageReady(Option<(PathBuf, String, u64)>),
     MessageSent {
         conversation_id: String,
+        failed_draft: Option<(String, Vec<StagedAttachment>, ComposerMode)>,
         result: Result<Option<WireMessage>, String>,
     },
     StartReply(String),

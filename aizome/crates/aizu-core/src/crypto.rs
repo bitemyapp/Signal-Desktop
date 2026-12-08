@@ -255,8 +255,11 @@ pub fn write_local_attachment(
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW);
     let mut f = opts.open(&abs)?;
-    f.write_all(&enc.ciphertext)?;
-    f.flush()?;
+    if let Err(e) = f.write_all(&enc.ciphertext).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = fs::remove_file(&abs);
+        return Err(CryptoError::Io(e));
+    }
     let rel = format!("{prefix}/{name_hex}");
     Ok((rel, B64.encode(enc.keys), enc.plaintext_hash_hex))
 }

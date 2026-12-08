@@ -233,6 +233,7 @@ pub struct SignalNet {
     socket_status: Arc<Mutex<SocketStatusSnapshot>>,
     on_event: EventCallback,
     calls: Arc<CallManager>,
+    voice_notes: Mutex<Option<Arc<crate::voice_note::VoiceNoteManager>>>,
     shutdown_tx: watch::Sender<bool>,
     creds_notify: tokio::sync::Notify,
     pending_notify: tokio::sync::Notify,
@@ -324,6 +325,7 @@ impl SignalNet {
             socket_status: Arc::new(Mutex::new(SocketStatusSnapshot::default())),
             on_event,
             calls,
+            voice_notes: Mutex::new(None),
             shutdown_tx,
             creds_notify: tokio::sync::Notify::new(),
             pending_notify: tokio::sync::Notify::new(),
@@ -340,6 +342,20 @@ impl SignalNet {
             initial_sync_lock: tokio::sync::Mutex::new(()),
             last_prekey_upload: Mutex::new(None),
         })
+    }
+
+    pub fn attach_voice_notes(&self, vn: Arc<crate::voice_note::VoiceNoteManager>) {
+        if let Ok(mut g) = self.voice_notes.lock() {
+            *g = Some(vn);
+        }
+    }
+
+    fn stop_voice_notes(&self) {
+        let vn_opt = self.voice_notes.lock().ok().and_then(|g| g.clone());
+        if let Some(vn) = vn_opt {
+            vn.cancel_recording();
+            vn.stop_playback();
+        }
     }
 
     pub(crate) fn current_account_epoch(&self) -> u64 {
@@ -1396,6 +1412,7 @@ impl SignalNet {
     /// Signal background tasks to stop, immediately invalidate `epoch_tx` (so in-flight async
     /// workers cannot write to SQLite after shutdown releases the profile lock!), and disconnect sockets.
     pub async fn stop(&self) {
+        self.stop_voice_notes();
         self.calls.stop_all_and_wait().await;
         // Invalidate epoch + creds FIRST so every in-flight worker (pending drainer, Contacts
         // CDN fetch, prekey fetch, etc.) fails its post-await epoch fence under `self.db.lock()`.
@@ -1455,7 +1472,8 @@ impl SignalNet {
             env.source_service_id_binary.as_deref(),
         );
         // Handle Envelope.Type.RECEIPT = 5 (legacy server delivery receipt) BEFORE checking `env.content`,
-        // because server receipts carry NO content bytes!
+        // because server receipts carry NO content bytes! Pass `was_sent_encrypted = false` so server
+        // delivery receipts NEVER prune `sendLogRecipients` before the peer decrypts (Desktop parity).
         if env_type == 5 {
             if let Some(sid) = source_sid.as_deref() {
                 self.apply_receipt(
@@ -1463,6 +1481,7 @@ impl SignalNet {
                     sid,
                     env.source_device_id.unwrap_or(0),
                     &[env_ts],
+                    0,
                     false,
                 );
             }
@@ -1509,12 +1528,10 @@ impl SignalNet {
             env.destination_service_id.as_deref(),
             env.destination_service_id_binary.as_deref(),
         );
-        let is_pni_dest = dest_sid.as_deref().is_some_and(|d| {
-            creds
-                .pni
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(d) || p.strip_prefix("PNI:").is_some_and(|u| u.eq_ignore_ascii_case(d)))
-        });
+        // Classify PNI destinations strictly by ServiceId kind (`PNI:...`), matching Signal-Desktop
+        // `MessageReceiver.preload.ts:1274`! Never fall back to ACI when `creds.pni` is absent or
+        // differs from `dest_sid` (e.g. new PNI arrived before `PniChangeNumber` sync!).
+        let is_pni_dest = dest_sid.as_deref().is_some_and(|d| d.starts_with("PNI:"));
 
         // Match Signal-Desktop `MessageReceiver.preload.ts:1395-1398, 1898-1904`:
         // Envelopes addressed to our PNI are ONLY permitted as PreKey messages (type=3);
@@ -1523,8 +1540,20 @@ impl SignalNet {
             log::warn!("Dropping non-PreKey envelope (type={env_type}) addressed to PNI");
             return true;
         }
+        if is_pni_dest {
+            let pni_matches = creds
+                .pni
+                .as_deref()
+                .is_some_and(|p| dest_sid.as_deref().is_some_and(|d| p.eq_ignore_ascii_case(d)));
+            if !pni_matches || creds.pni_identity_priv.is_none() || creds.pni_registration_id.is_none() {
+                log::warn!(
+                    "PNI-addressed PreKey envelope destination does not match local PNI keys yet (deferring ACK)"
+                );
+                return false;
+            }
+        }
 
-        let local_sid = if is_pni_dest && creds.pni.is_some() && creds.pni_identity_priv.is_some() {
+        let local_sid = if is_pni_dest {
             creds.pni.clone().unwrap_or_else(|| creds.aci.clone())
         } else {
             creds.aci.clone()
@@ -2152,8 +2181,8 @@ impl SignalNet {
             }
             Some(signalservice::content::Content::ReceiptMessage(receipt)) => {
                 if let Some(sid) = source_sid {
-                    let is_read = receipt.r#type == Some(1) || receipt.r#type == Some(2);
-                    self.apply_receipt(account_epoch, sid, source_device, &receipt.timestamp, is_read);
+                    let rtype = receipt.r#type.unwrap_or(0);
+                    self.apply_receipt(account_epoch, sid, source_device, &receipt.timestamp, rtype, true);
                 }
                 true
             }
@@ -2795,11 +2824,23 @@ impl SignalNet {
                         if !allow_update {
                             return Ok(None);
                         }
+                        let prev_timer = obj
+                            .get("expireTimer")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let timer_unchanged = prev_timer == new_timer;
                         obj.insert("expireTimer".into(), json!(new_timer));
-                        if let Some(iv) = incoming_ver {
+                        if let Some(iv) = incoming_ver
+                            && cur_ver.is_none_or(|cv| iv > cv)
+                        {
                             obj.insert("expireTimerVersion".into(), json!(iv));
                         }
                         db.upsert_conversation_raw(&conversation_id, &convo)?;
+                        // Match Signal-Desktop `conversations.preload.ts:5186-5188` (`timerMatchesLocalValue`):
+                        // do not insert a duplicate `timer-notification` when the timer value did not change!
+                        if timer_unchanged {
+                            return Ok(None);
+                        }
                     }
                     // Match Signal-Desktop `conversations.preload.ts:5240-5256`: include `flags: 2`
                     // (`EXPIRATION_TIMER_UPDATE`) and `expirationTimerUpdate.sourceServiceId`!
@@ -4487,23 +4528,21 @@ impl SignalNet {
         sender_sid: &str,
         source_device: u32,
         timestamps: &[u64],
-        is_read: bool,
+        receipt_type: i32,
+        was_sent_encrypted: bool,
     ) {
         let Ok(db) = self.db.lock() else { return };
         if self.current_account_epoch() != account_epoch {
             return;
         }
-        // Match Signal-Desktop (`Server.node.ts:1738` + `MessageReceipts.preload.ts:559`):
-        // clear the acknowledged `(sender_sid, source_device)` from `sendLogRecipients` and
-        // delete `sendLogPayloads` once no unacknowledged devices remain!
-        let cleared_ts = db.delete_send_log_recipient_for_receipt(sender_sid, source_device, timestamps);
-        if !cleared_ts.is_empty()
-            && let Ok(mut log) = self.sent_content_log.lock()
-        {
-            log.retain(|e| !cleared_ts.contains(&e.timestamp));
-        }
+        let is_read = receipt_type == 1 || receipt_type == 2;
+        let read_receipts_enabled = db.get_setting_bool("read-receipt-setting", false);
+        let sender_norm = normalize_service_id(sender_sid);
         let now = now_ms();
+        let mut prune_timestamps: Vec<u64> = Vec::new();
+
         for &ts in timestamps {
+            let mut matched_sealed_delivery = false;
             for (mid, cid) in db.find_outgoing_messages_by_sent_at(ts) {
                 let Some(msg) = db.get_message_raw(&mid) else {
                     continue;
@@ -4513,12 +4552,50 @@ impl SignalNet {
                 if !db.outgoing_message_includes_recipient(&cid, &msg, sender_sid) {
                     continue;
                 }
-                if let Ok(Some(updated)) = db.apply_delivery_or_read_receipt(&mid, sender_sid, is_read, now) {
+                if !is_read
+                    && was_sent_encrypted
+                    && msg
+                        .get("unidentifiedDeliveries")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .any(|s| normalize_service_id(s) == sender_norm)
+                        })
+                {
+                    matched_sealed_delivery = true;
+                }
+                // Match Signal-Desktop `MessageReceipts.preload.ts:402-409`: drop incoming
+                // Read/Viewed receipts when the user disabled read receipts!
+                if is_read && !read_receipts_enabled {
+                    continue;
+                }
+                if let Ok(Some(updated)) =
+                    db.apply_delivery_or_read_receipt(&mid, sender_sid, ts, is_read, now)
+                {
                     (self.on_event)(CoreEvent::MessageUpdated(updated));
                     if let Ok(c) = db.get_conversation(&cid, false) {
                         (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
                     }
                 }
+            }
+            // Match Signal-Desktop `MessageReceipts.preload.ts:548-553`:
+            // ONLY prune `sendLogRecipients` / `sendLogPayloads` for:
+            //  - an encrypted Read receipt (`receipt_type == 1`), OR
+            //  - an encrypted Delivery receipt (`receipt_type == 0`, `was_sent_encrypted`) for a
+            //    message delivered via Sealed Sender (`unidentifiedDeliveries` contains sender).
+            // Unencrypted type-5 server delivery receipts NEVER prove decryption and MUST NOT prune!
+            if was_sent_encrypted && (receipt_type == 1 || (receipt_type == 0 && matched_sealed_delivery)) {
+                prune_timestamps.push(ts);
+            }
+        }
+        if !prune_timestamps.is_empty() {
+            let cleared_ts =
+                db.delete_send_log_recipient_for_receipt(sender_sid, source_device, &prune_timestamps);
+            if !cleared_ts.is_empty()
+                && let Ok(mut log) = self.sent_content_log.lock()
+            {
+                log.retain(|e| !cleared_ts.contains(&e.timestamp));
             }
         }
     }
@@ -4798,18 +4875,27 @@ impl SignalNet {
 
         // Persist immediately as Sending (with locally staged attachments) BEFORE CDN upload,
         // fenced on `op_epoch` under `self.db.lock()` so a concurrent QR relink during file staging
-        // can NEVER insert Account A's message/attachment metadata into Account B's database!
+        // can NEVER insert Account A's message/attachment metadata into Account B's database, AND
+        // clean up staged blobs if `db.save_message` itself fails (e.g. disk full)!
         let pending_wire = {
-            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            if self.current_account_epoch() != op_epoch {
-                for s in &staged_atts {
-                    if let Some(full) = crate::crypto::safe_join_inside(&att_root, &s.rel_path) {
-                        let _ = fs::remove_file(full);
-                    }
+            let db = match self.db.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    cleanup_staged(&staged_atts);
+                    return Err(core_err("db poisoned".into()));
                 }
+            };
+            if self.current_account_epoch() != op_epoch {
+                cleanup_staged(&staged_atts);
                 return Err(core_err("Account changed before persisting outgoing message".into()));
             }
-            db.save_message(&msg_obj, false)?
+            match db.save_message(&msg_obj, false) {
+                Ok(w) => w,
+                Err(e) => {
+                    cleanup_staged(&staged_atts);
+                    return Err(e);
+                }
+            }
         };
         (self.on_event)(CoreEvent::MessageAdded(pending_wire.clone()));
 
@@ -5225,6 +5311,8 @@ impl SignalNet {
             .to_vec()
         });
         let mut delivered_for_send_log: Option<(Vec<String>, Content)> = None;
+        let mut partial_delivery_err: Option<CoreError> = None;
+        let mut deferred_sync_content: Option<Content> = None;
         if is_note_to_self {
             let sync_content = Content {
                 content: Some(signalservice::content::Content::SyncMessage(
@@ -5244,8 +5332,8 @@ impl SignalNet {
             };
             self.send_sync_content(&creds, &sync_content, now).await?;
         } else {
-            let delivered_outcomes = self
-                .send_content_to_conversation(
+            let delivered_outcomes = match self
+                .send_content_to_conversation_targeted(
                     &creds,
                     conversation_id,
                     &convo_raw,
@@ -5254,17 +5342,28 @@ impl SignalNet {
                     false,
                     true,
                     ContentHint::Resendable,
+                    None,
                 )
-                .await?;
+                .await
+            {
+                Ok(d) => d,
+                Err(ce) if !ce.delivered.is_empty() => {
+                    // Partial group delivery: at least one recipient accepted the edit, so we MUST
+                    // commit the local edit, record the resend payload for delivered recipients,
+                    // and sync linked devices before surfacing the partial error!
+                    partial_delivery_err = Some(ce.error);
+                    ce.delivered
+                }
+                Err(ce) => return Err(ce.error),
+            };
             if !delivered_outcomes.is_empty() {
                 delivered_for_send_log = Some((
                     delivered_outcomes.into_iter().map(|(s, _)| s).collect(),
                     content,
                 ));
             }
-            // Sync edit to our own linked devices (e.g. phone).
             let sync_dest = if !is_group { recipients.first().cloned() } else { None };
-            let sync_content = Content {
+            deferred_sync_content = Some(Content {
                 content: Some(signalservice::content::Content::SyncMessage(
                     signalservice::SyncMessage {
                         content: Some(signalservice::sync_message::Content::Sent(
@@ -5279,14 +5378,12 @@ impl SignalNet {
                     },
                 )),
                 ..Default::default()
-            };
-            let _ = self.send_sync_content(&creds, &sync_content, now).await;
+            });
         }
 
-        // Apply locally immediately with Desktop-shaped newest-first `editHistory`,
-        // `editMessageTimestamp`, and `edited_messages` row (in-place UPDATE preserves rowid),
-        // AND record in `sendLogPayloads` strictly under the SAME `self.db.lock()` AFTER confirming
-        // the original message was NOT expired, erased, or deleted while the edit was in flight!
+        // Apply locally AND record in `sendLogPayloads` + `edited_messages` IMMEDIATELY after peer
+        // delivery (BEFORE awaiting linked-device sync!) so any peer DEM retry or receipt arriving
+        // while sync is in flight finds BOTH `edited_messages` and `sendLogPayloads`!
         let mut mem_send_log_entry: Option<(Vec<String>, Content)> = None;
         if let Ok(db) = self.db.lock() {
             if self.current_account_epoch() != op_epoch {
@@ -5365,7 +5462,7 @@ impl SignalNet {
                 }
                 let updated = db.in_savepoint("aizu_local_edit_atomic", || {
                     db.shift_edit_history_attachment_indices(message_id)?;
-                    db.clear_root_preview_attachments(message_id)?;
+                    db.prepare_edit_preview_attachments(message_id, is_first_edit, false)?;
                     let u = db.update_message_json(message_id, &msg, false)?;
                     // Match Signal-Desktop: insert ONE row per edit using `conversationId`.
                     db.record_edited_message_row(message_id, conversation_id, now, 0)?;
@@ -5421,6 +5518,15 @@ impl SignalNet {
                 recipients: recips.into_iter().map(|s| normalize_service_id(&s)).collect(),
                 resend_counts: HashMap::new(),
             });
+        }
+        // Now sync the edit to our own linked devices (phone) after local DB & send log are live!
+        if let Some(sync_content) = deferred_sync_content
+            && self.current_account_epoch() == op_epoch
+        {
+            let _ = self.send_sync_content(&creds, &sync_content, now).await;
+        }
+        if let Some(err) = partial_delivery_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -6538,6 +6644,9 @@ impl SignalNet {
         let mut full_member_acis = vec![creds.aci.to_lowercase()];
         let mut pending_member_acis = Vec::new();
         for &(m_aci, m_pk) in &selected_members {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while creating group".into()));
+            }
             let m_uid_ct = zkgroup::serialize(&secret_params.encrypt_service_id(m_aci.into()));
             if let Some(pk_bytes) = m_pk
                 && let Ok(pres) = fetch_presentation(m_aci, pk_bytes).await
@@ -6561,6 +6670,11 @@ impl SignalNet {
                 });
                 pending_member_acis.push(m_aci.service_id_string().to_lowercase());
             }
+        }
+        // Re-verify `op_epoch` right BEFORE submitting `PUT /v2/groups` so an account switch
+        // during member presentation lookups NEVER creates a server-side group under Account A!
+        if self.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed while creating group".into()));
         }
 
         let title_blob = signalservice::GroupAttributeBlob {
@@ -11038,8 +11152,9 @@ impl SignalNet {
         // no-ops even with zero receivers!), clear active `creds`, tear down any pre-existing socket,
         // and clear per-account caches BEFORE wiping/persisting account B!
         let _prekey_guard = self.prekey_upload_lock.lock().await;
-        // Stop any active audio/video call AND wait for capture teardown BEFORE switching accounts
-        // so Account A's media loop can NEVER continue capturing mic/camera frames after B takes over!
+        // Stop any active voice-note recording/playback AND any active audio/video call BEFORE
+        // switching accounts so Account A's capture hardware can NEVER outlive Account B's load!
+        self.stop_voice_notes();
         self.calls.stop_all_and_wait().await;
         let prev_creds = self.creds.read().await.clone();
         {
@@ -11416,7 +11531,8 @@ fn apply_edit_to_existing_message(
         .and_then(Value::as_u64)
         .unwrap_or(orig_recv);
 
-    let mut history: Vec<Value> = if !existing_history.is_empty() {
+    let is_first_edit = existing_history.is_empty();
+    let mut history: Vec<Value> = if !is_first_edit {
         existing_history
     } else {
         let mut orig_entry = json!({
@@ -11439,7 +11555,60 @@ fn apply_edit_to_existing_message(
 
     let new_body = dm.body.unwrap_or_default();
     let new_ranges = Value::Array(proto_body_ranges_to_json(&dm.body_ranges));
-    let new_preview = Value::Array(proto_previews_to_json(dm.preview));
+    let mut new_preview_vec = proto_previews_to_json(dm.preview);
+    // Match Signal-Desktop `handleEditMessage.preload.ts:161-187`: determine whether the edited
+    // link previews keep the exact same URLs & image signatures as the current root message so
+    // same-URL edits preserve already-downloaded preview thumbnails on shared Desktop profiles!
+    let prev_preview_arr = msg.get("preview").and_then(Value::as_array);
+    let keep_root_preview = match prev_preview_arr {
+        Some(prev) if !prev.is_empty() && prev.len() == new_preview_vec.len() => {
+            prev.iter()
+                .enumerate()
+                .zip(new_preview_vec.iter_mut())
+                .all(|((idx, old_p), new_p)| {
+                    let same_url = old_p.get("url").and_then(Value::as_str)
+                        == new_p.get("url").and_then(Value::as_str);
+                    if !same_url {
+                        return false;
+                    }
+                    match (old_p.get("image"), new_p.get("image")) {
+                        (Some(old_img), Some(new_img)) => {
+                            let old_dig = old_img.get("digest").and_then(Value::as_str);
+                            let new_dig = new_img.get("digest").and_then(Value::as_str);
+                            let old_key = old_img.get("cdnKey").and_then(Value::as_str);
+                            let new_key = new_img.get("cdnKey").and_then(Value::as_str);
+                            let same_sig = (old_dig.is_some() && old_dig == new_dig)
+                                || (old_key.is_some() && old_key == new_key);
+                            if same_sig {
+                                if let Some(nobj) = new_p.as_object_mut() {
+                                    nobj.insert("image".into(), old_img.clone());
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        // Desktop strips `preview.image` from root JSON when normalized into
+                        // `message_attachments`; verify digest/cdnKey against the normalized row!
+                        (None, Some(new_img)) => {
+                            let new_dig = new_img.get("digest").and_then(Value::as_str);
+                            let new_key = new_img.get("cdnKey").and_then(Value::as_str);
+                            match db.root_preview_attachment_signature(mid, idx) {
+                                Some((old_dig, old_key)) => {
+                                    (old_dig.is_some() && old_dig.as_deref() == new_dig)
+                                        || (old_key.is_some() && old_key.as_deref() == new_key)
+                                }
+                                None => false,
+                            }
+                        }
+                        (None, None) => true,
+                        (Some(_), None) => false,
+                    }
+                })
+        }
+        _ => false,
+    };
+    let new_preview = Value::Array(new_preview_vec);
     // Match Signal-Desktop `handleEditMessage.preload.ts:202-203`: an edit can REMOVE an existing
     // quote (when `dm.quote.is_none()`) or KEEP the original message's quote (when `dm.quote.is_some()`),
     // but can NEVER alter the original quoted text or attribution!
@@ -11519,7 +11688,7 @@ fn apply_edit_to_existing_message(
 
     if prepended_as_latest {
         db.shift_edit_history_attachment_indices(mid)?;
-        db.clear_root_preview_attachments(mid)?;
+        db.prepare_edit_preview_attachments(mid, is_first_edit, keep_root_preview)?;
     }
     let updated = db.update_message_json(mid, &msg, false)?;
     // Match Signal-Desktop: insert ONE row per edit using `conversationId`, propagating errors!
@@ -13962,5 +14131,165 @@ mod tests {
                 "edited link preview must preserve URL B's image attachment pointer"
             );
         }
+
+        // Round 9 regressions:
+        // 1. Claude L4: no-op timer update (same timer value) MUST NOT emit a duplicate timer-notification!
+        let noop_timer_ts = now + 13_000;
+        assert!(
+            net.handle_data_message(
+                &creds,
+                epoch,
+                DataMessage {
+                    flags: Some(2),
+                    expire_timer: Some(300), // already 300!
+                    expire_timer_version: Some(4),
+                    timestamp: Some(noop_timer_ts),
+                    ..Default::default()
+                },
+                Some(alice),
+                1,
+                noop_timer_ts,
+                noop_timer_ts,
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .await
+        );
+        {
+            let db = db_arc.lock().unwrap();
+            assert!(
+                db.find_message_id_by_sent_at(&dm_cid, noop_timer_ts).is_none(),
+                "no-op timer update must not insert a redundant timer-notification"
+            );
+            assert_eq!(
+                db.get_conversation_raw(&dm_cid)
+                    .unwrap()
+                    .get("expireTimerVersion")
+                    .and_then(Value::as_u64),
+                Some(4),
+                "no-op timer update still advances expireTimerVersion"
+            );
+        }
+
+        // 2. GPT H2 + Claude M1 + GPT M5 + GPT M6:
+        //    - Type-5 server delivery receipt MUST NOT prune `sendLogPayloads`!
+        //    - Incoming Read receipt when `read-receipt-setting = false` MUST NOT mark message Read!
+        //    - Delayed Read receipt for revision 1 MUST NOT mark revision 2 (latest edit) Read!
+        //    - Encrypted Delivery receipt for a sealed send DOES prune `sendLogPayloads`!
+        let rev1_ts = now + 14_000;
+        let rev2_ts = now + 14_500;
+        {
+            let db = db_arc.lock().unwrap();
+            db.set_setting_bool("read-receipt-setting", false).unwrap();
+            db.save_message(
+                &json!({
+                    "id": "m-rcpt-test",
+                    "conversationId": dm_cid,
+                    "type": "outgoing",
+                    "sent_at": rev1_ts,
+                    "timestamp": rev1_ts,
+                    "received_at": rev1_ts,
+                    "received_at_ms": rev1_ts,
+                    "body": "v2",
+                    "sent": true,
+                    "sent_to": [alice],
+                    "unidentifiedDeliveries": [alice],
+                    "editMessageTimestamp": rev2_ts,
+                    "editHistory": [
+                        { "body": "v2", "timestamp": rev2_ts, "sendStateByConversationId": { &dm_cid: { "status": "Sent" } } },
+                        { "body": "v1", "timestamp": rev1_ts, "sendStateByConversationId": { &dm_cid: { "status": "Sent" } } },
+                    ],
+                    "sendStateByConversationId": { &dm_cid: { "status": "Sent" } },
+                }),
+                false,
+            )
+            .unwrap();
+            db.record_edited_message_row("m-rcpt-test", &dm_cid, rev2_ts, 0)
+                .unwrap();
+            db.store_send_log_entry(
+                our_aci,
+                "m-rcpt-test",
+                rev2_ts,
+                b"sealed-v2-payload",
+                1,
+                &[(alice.to_owned(), vec![1])],
+            );
+        }
+        // Type-5 unencrypted server receipt MUST NOT prune send log!
+        net.apply_receipt(epoch, alice, 1, &[rev2_ts], 0, false);
+        {
+            let db = db_arc.lock().unwrap();
+            assert!(
+                db.lookup_and_increment_send_log_entry(our_aci, rev2_ts, alice).is_some(),
+                "type-5 server delivery receipt MUST NOT prune sendLogPayloads"
+            );
+        }
+        // Incoming Read receipt with read-receipt-setting OFF MUST NOT mark root Read!
+        net.apply_receipt(epoch, alice, 1, &[rev2_ts], 1, true);
+        {
+            let db = db_arc.lock().unwrap();
+            let m = db.get_message_raw("m-rcpt-test").unwrap();
+            assert!(
+                m.get("read_by").and_then(Value::as_array).is_none_or(|a| a.is_empty()),
+                "read receipt must be ignored for message status when read-receipt-setting is disabled"
+            );
+        }
+        // Enable read receipts: delayed Read receipt for rev1 MUST NOT mark rev2 (root) Read!
+        {
+            let db = db_arc.lock().unwrap();
+            db.set_setting_bool("read-receipt-setting", true).unwrap();
+            db.store_send_log_entry(
+                our_aci,
+                "m-rcpt-test",
+                rev2_ts,
+                b"sealed-v2-payload-2",
+                1,
+                &[(alice.to_owned(), vec![1])],
+            );
+        }
+        net.apply_receipt(epoch, alice, 1, &[rev1_ts], 1, true);
+        {
+            let db = db_arc.lock().unwrap();
+            let m = db.get_message_raw("m-rcpt-test").unwrap();
+            assert!(
+                m.get("read_by").and_then(Value::as_array).is_none_or(|a| a.is_empty()),
+                "delayed Read receipt for rev1 MUST NOT mark rev2 root Read"
+            );
+            assert_eq!(
+                m["editHistory"][1]["sendStateByConversationId"][&dm_cid]["status"].as_str(),
+                Some("Read"),
+                "rev1 editHistory entry should advance to Read"
+            );
+        }
+        // Encrypted Delivery receipt for sealed-sent rev2 DOES prune sendLogPayloads!
+        net.apply_receipt(epoch, alice, 1, &[rev2_ts], 0, true);
+        {
+            let db = db_arc.lock().unwrap();
+            assert!(
+                db.lookup_and_increment_send_log_entry(our_aci, rev2_ts, alice).is_none(),
+                "encrypted Delivery receipt for sealed-sent message must prune sendLogPayloads"
+            );
+        }
+
+        // 3. GPT R9 H1: PreKey envelope addressed to a NEW PNI before PniChangeNumber sync
+        //    MUST defer HTTP 200 ACK (`return false`) instead of falling back to ACI store!
+        let new_pni_env = Envelope {
+            r#type: Some(3), // PREKEY_BUNDLE
+            destination_service_id: Some("PNI:77777777-7777-4777-8777-777777777777".into()),
+            source_service_id: Some(alice.into()),
+            source_device_id: Some(1),
+            client_timestamp: Some(now + 15_000),
+            server_timestamp: Some(now + 15_000),
+            content: Some(vec![0x33, 0x01, 0x02, 0x03]),
+            ..Default::default()
+        };
+        assert!(
+            !net.handle_incoming_envelope(&creds, epoch, Bytes::from(new_pni_env.encode_to_vec()), now + 15_000)
+                .await,
+            "unmatched PNI-addressed PreKey envelope MUST defer ACK (return false), never drop via ACI fallback"
+        );
     }
 }

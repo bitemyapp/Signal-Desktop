@@ -979,6 +979,27 @@ impl SignalDb {
                 log::warn!("PNI key normalization note: {err}");
             }
             ensure_group_send_endorsement_tables(&conn)?;
+            // Upgrade pre-Round-8 standalone profiles that lack Desktop's generated `expiresAt`
+            // column + `messages_expires_at` index so the 5-second sweeper is always O(log N)!
+            // (Desktop profiles already have `expiresAt`, so this is a no-op on shared profiles.)
+            let existing_mcols = table_columns(&conn, "messages");
+            if !table_has_column_including_generated(&conn, "messages", "expiresAt")
+                && existing_mcols.contains("expireTimer")
+                && existing_mcols.contains("expirationStartTimestamp")
+            {
+                let _ = conn.execute_batch(
+                    "ALTER TABLE messages ADD COLUMN expiresAt INT GENERATED ALWAYS AS (ifnull(expirationStartTimestamp + (expireTimer * 1000), 9007199254740991));
+                     CREATE INDEX IF NOT EXISTS messages_expires_at ON messages (expiresAt);",
+                );
+            }
+            if table_exists(&conn, "edited_messages")
+                && table_columns(&conn, "edited_messages").contains("sentAt")
+            {
+                let _ = conn.execute(
+                    "CREATE INDEX IF NOT EXISTS edited_messages_sent_at ON edited_messages (sentAt)",
+                    [],
+                );
+            }
         }
 
         let has_message_attachments = table_exists(&conn, "message_attachments");
@@ -1613,6 +1634,11 @@ impl SignalDb {
             && let Ok(entries) = fs::read_dir(td)
         {
             for entry in entries.flatten() {
+                // Keep `.aizu-media.lock` intact so this live process's flock marker survives
+                // relinking and a future startup can sweep decrypted media if this process crashes!
+                if entry.file_name() == ".aizu-media.lock" {
+                    continue;
+                }
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -1760,59 +1786,65 @@ impl SignalDb {
 
         // Migrate any live (<24h) rows from legacy `aizu_send_log` belonging to `active_owner`
         // into Desktop's canonical `sendLogPayloads` / `sendLogRecipients` / `sendLogMessageIds`
-        // BEFORE dropping `aizu_send_log`, so upgrading from `7c69390` preserves in-window resends!
+        // and DROP `aizu_send_log` inside ONE crash-atomic SQLite savepoint so a mid-migration
+        // crash can NEVER leave both tables present and create duplicate sendLogPayloads rows!
         if table_exists(&self.conn, "aizu_send_log") {
-            if let Some(ref aci) = active_owner {
-                let sl_cols = table_columns(&self.conn, "aizu_send_log");
-                let cutoff = now_ms().saturating_sub(24 * 3600 * 1000) as i64;
-                if sl_cols.contains("owner_aci")
-                    && sl_cols.contains("message_id")
-                    && sl_cols.contains("timestamp")
-                    && sl_cols.contains("content_bytes")
-                    && sl_cols.contains("content_hint")
-                    && sl_cols.contains("recipients_json")
-                {
-                    let legacy_rows: Vec<_> = self
-                        .conn
-                        .prepare(
-                            "SELECT message_id, timestamp, content_bytes, content_hint, recipients_json
-                             FROM aizu_send_log
-                             WHERE lower(owner_aci) = lower(?1) AND timestamp >= ?2 AND content_hint != 2",
-                        )
-                        .ok()
-                        .and_then(|mut stmt| {
-                            stmt.query_map(params![aci, cutoff], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, i64>(1)?,
-                                    r.get::<_, Vec<u8>>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                    r.get::<_, String>(4)?,
-                                ))
-                            })
+            let _ = self.in_savepoint("aizu_migrate_send_log_sp", || {
+                if let Some(ref aci) = active_owner {
+                    let sl_cols = table_columns(&self.conn, "aizu_send_log");
+                    let cutoff = now_ms().saturating_sub(24 * 3600 * 1000) as i64;
+                    if sl_cols.contains("owner_aci")
+                        && sl_cols.contains("message_id")
+                        && sl_cols.contains("timestamp")
+                        && sl_cols.contains("content_bytes")
+                        && sl_cols.contains("content_hint")
+                        && sl_cols.contains("recipients_json")
+                    {
+                        let legacy_rows: Vec<_> = self
+                            .conn
+                            .prepare(
+                                "SELECT message_id, timestamp, content_bytes, content_hint, recipients_json
+                                 FROM aizu_send_log
+                                 WHERE lower(owner_aci) = lower(?1) AND timestamp >= ?2 AND content_hint != 2",
+                            )
                             .ok()
-                            .map(|rows| rows.flatten().collect())
-                        })
-                        .unwrap_or_default();
-                    for (mid, ts, bytes, hint, recips_json) in legacy_rows {
-                        if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
-                            let pairs: Vec<(String, Vec<u32>)> =
-                                recips.into_iter().map(|s| (s, Vec::new())).collect();
-                            if !pairs.is_empty() && ts > 0 {
-                                self.store_send_log_entry(
-                                    aci,
-                                    &mid,
-                                    ts as u64,
-                                    &bytes,
-                                    hint as i32,
-                                    &pairs,
-                                );
+                            .and_then(|mut stmt| {
+                                stmt.query_map(params![aci, cutoff], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, Vec<u8>>(2)?,
+                                        r.get::<_, i64>(3)?,
+                                        r.get::<_, String>(4)?,
+                                    ))
+                                })
+                                .ok()
+                                .map(|rows| rows.flatten().collect())
+                            })
+                            .unwrap_or_default();
+                        for (mid, ts, bytes, hint, recips_json) in legacy_rows {
+                            if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
+                                let pairs: Vec<(String, Vec<u32>)> =
+                                    recips.into_iter().map(|s| (s, Vec::new())).collect();
+                                if !pairs.is_empty() && ts > 0 {
+                                    self.store_send_log_entry(
+                                        aci,
+                                        &mid,
+                                        ts as u64,
+                                        &bytes,
+                                        hint as i32,
+                                        &pairs,
+                                    );
+                                }
                             }
                         }
                     }
                 }
-            }
-            let _ = self.conn.execute("DROP TABLE IF EXISTS aizu_send_log", []);
+                self.conn
+                    .execute("DROP TABLE IF EXISTS aizu_send_log", [])
+                    .map_err(|e| core_err(format!("drop legacy aizu_send_log: {e}")))?;
+                Ok(())
+            });
         }
 
         let prev_meta_owner: Option<String> = self
@@ -1944,8 +1976,9 @@ impl SignalDb {
     }
 
     /// Check whether `active_aci` already had state in this profile at or before `ts_ms`
-    /// using ONLY true wall-clock epoch milliseconds (> 2017-07-14) — NEVER Desktop's small
-    /// incrementing `messages.received_at` counter!
+    /// using ONLY account-specific `signedPreKeys` keyed by `active_aci:%` with true wall-clock
+    /// epoch milliseconds (> 2017-07-14) — NEVER `messages` (Desktop link-and-sync history backup
+    /// imports historical `received_at_ms` for account B!) and NEVER `messages.received_at` counter!
     fn profile_predates_timestamp(&self, active_aci: &str, ts_ms: i64) -> bool {
         const MIN_WALL_CLOCK_MS: i64 = 1_500_000_000_000;
         if ts_ms < MIN_WALL_CLOCK_MS {
@@ -1968,24 +2001,6 @@ impl SignalDb {
                     }
                 }
             }
-        }
-        if table_exists(&self.conn, "messages")
-            && self.message_cols.contains("received_at_ms")
-            && self
-                .conn
-                .query_row(
-                    "SELECT 1 FROM messages
-                     WHERE received_at_ms >= ?1 AND received_at_ms <= ?2
-                     LIMIT 1",
-                    params![MIN_WALL_CLOCK_MS, ts_ms],
-                    |_| Ok(()),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            return true;
         }
         false
     }
@@ -2290,10 +2305,20 @@ impl SignalDb {
             "DELETE FROM aizu_early_read_syncs WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
             params![cutoff, &owner_norm],
         );
+        // Keep the EARLIEST non-zero `read_at` across multiple linked-device read syncs for the
+        // same message so a later read sync can NEVER extend a disappearing message's lifetime!
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO aizu_early_read_syncs (owner_aci, sender_sid, sent_at, read_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO aizu_early_read_syncs (owner_aci, sender_sid, sent_at, read_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(owner_aci, sender_sid, sent_at) DO UPDATE SET
+                   read_at = CASE
+                     WHEN excluded.read_at > 0
+                          AND (aizu_early_read_syncs.read_at = 0 OR excluded.read_at < aizu_early_read_syncs.read_at)
+                       THEN excluded.read_at
+                     ELSE aizu_early_read_syncs.read_at
+                   END,
+                   created_at = excluded.created_at",
                 params![&owner_norm, &norm, sent_at as i64, read_at as i64, now_ms() as i64],
             )
             .map_err(|e| core_err(format!("record_early_read_sync: {e}")))?;
@@ -4296,104 +4321,65 @@ impl SignalDb {
         before_timestamp: Option<u64>,
         limit: usize,
     ) -> Result<(Vec<WireMessage>, bool), CoreError> {
+        self.get_messages_before_cursor(conversation_id, before_timestamp, None, limit)
+    }
+
+    /// Paginate conversation history using a deterministic `(received_at, id)` cursor so two
+    /// messages sharing the same `received_at` millisecond across a page boundary are NEVER skipped!
+    pub fn get_messages_before_cursor(
+        &self,
+        conversation_id: &str,
+        before_timestamp: Option<u64>,
+        before_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<WireMessage>, bool), CoreError> {
         let our_aci = self.our_aci();
         let idx = ConvoIndex::load(&self.conn, our_aci.as_deref())?;
         let limit = limit.clamp(1, 200);
 
         let select_cols = self.message_select_columns();
         let now_i = now_ms() as i64;
-        let expiry_filter = if self.message_cols.contains("expires_at") {
-            "AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?3)"
-        } else {
-            ""
-        };
-        let (sql, has_before) = if before_timestamp.is_some() {
-            (
-                format!(
-                    "SELECT {select_cols} FROM messages
-                     WHERE conversationId = ?1 AND received_at < ?2 AND (storyId IS NULL OR storyId = '')
-                       {expiry_filter}
-                     ORDER BY received_at DESC LIMIT ?4"
-                ),
-                true,
-            )
-        } else {
-            let ef = if self.message_cols.contains("expires_at") {
-                "AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?2)"
+        let has_expires_col = self.message_cols.contains("expires_at");
+
+        let mut sql = format!(
+            "SELECT {select_cols} FROM messages WHERE conversationId = ?1 AND (storyId IS NULL OR storyId = '')"
+        );
+        let mut vals: Vec<rusqlite::types::Value> = vec![conversation_id.to_owned().into()];
+        if let Some(before) = before_timestamp {
+            vals.push((before as i64).into());
+            let ts_param = vals.len();
+            if let Some(bid) = before_id.filter(|s| !s.is_empty()) {
+                vals.push(bid.to_owned().into());
+                let id_param = vals.len();
+                sql.push_str(&format!(
+                    " AND (received_at < ?{ts_param} OR (received_at = ?{ts_param} AND id < ?{id_param}))"
+                ));
             } else {
-                ""
-            };
-            (
-                format!(
-                    "SELECT {select_cols} FROM messages
-                     WHERE conversationId = ?1 AND (storyId IS NULL OR storyId = '')
-                       {ef}
-                     ORDER BY received_at DESC LIMIT ?3"
-                ),
-                false,
-            )
-        };
+                sql.push_str(&format!(" AND received_at < ?{ts_param}"));
+            }
+        }
+        if has_expires_col {
+            vals.push(now_i.into());
+            let exp_param = vals.len();
+            sql.push_str(&format!(
+                " AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?{exp_param})"
+            ));
+        }
+        vals.push((limit as i64).into());
+        let lim_param = vals.len();
+        sql.push_str(&format!(" ORDER BY received_at DESC, id DESC LIMIT ?{lim_param}"));
 
         let mut stmt = self
             .conn
             .prepare(&sql)
             .map_err(|e| core_err(format!("prepare get_messages: {e}")))?;
-
-        let raw_rows: Vec<Value> = if has_before {
-            let before = before_timestamp.unwrap_or(0) as i64;
-            if self.message_cols.contains("expires_at") {
-                stmt.query_map(params![conversation_id, before, now_i, limit as i64], |r| {
-                    Ok(self.hydrate_message_row(r))
-                })
-                .map_err(|e| core_err(format!("query get_messages: {e}")))?
-                .flatten()
-                .collect()
-            } else {
-                // Rebind without ?3 when expires_at column absent
-                drop(stmt);
-                let sql2 = format!(
-                    "SELECT {select_cols} FROM messages
-                     WHERE conversationId = ?1 AND received_at < ?2 AND (storyId IS NULL OR storyId = '')
-                     ORDER BY received_at DESC LIMIT ?3"
-                );
-                let mut stmt2 = self
-                    .conn
-                    .prepare(&sql2)
-                    .map_err(|e| core_err(format!("prepare get_messages: {e}")))?;
-                stmt2
-                    .query_map(params![conversation_id, before, limit as i64], |r| {
-                        Ok(self.hydrate_message_row(r))
-                    })
-                    .map_err(|e| core_err(format!("query get_messages: {e}")))?
-                    .flatten()
-                    .collect()
-            }
-        } else if self.message_cols.contains("expires_at") {
-            stmt.query_map(params![conversation_id, now_i, limit as i64], |r| {
+        let raw_rows: Vec<Value> = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
                 Ok(self.hydrate_message_row(r))
             })
             .map_err(|e| core_err(format!("query get_messages: {e}")))?
             .flatten()
-            .collect()
-        } else {
-            drop(stmt);
-            let sql2 = format!(
-                "SELECT {select_cols} FROM messages
-                 WHERE conversationId = ?1 AND (storyId IS NULL OR storyId = '')
-                 ORDER BY received_at DESC LIMIT ?2"
-            );
-            let mut stmt2 = self
-                .conn
-                .prepare(&sql2)
-                .map_err(|e| core_err(format!("prepare get_messages: {e}")))?;
-            stmt2
-                .query_map(params![conversation_id, limit as i64], |r| {
-                    Ok(self.hydrate_message_row(r))
-                })
-                .map_err(|e| core_err(format!("query get_messages: {e}")))?
-                .flatten()
-                .collect()
-        };
+            .collect();
 
         let has_more = raw_rows.len() >= limit;
         let ids: Vec<String> = raw_rows
@@ -4416,7 +4402,7 @@ impl SignalDb {
             })
             .collect();
 
-        messages.sort_by_key(|m| (m.received_at, m.timestamp));
+        messages.sort_by(|a, b| a.received_at.cmp(&b.received_at).then_with(|| a.id.cmp(&b.id)));
         Ok((messages, has_more))
     }
 
@@ -4675,15 +4661,99 @@ impl SignalDb {
         Ok(())
     }
 
-    /// Clear normalized root (`editHistoryIndex = -1`) link-preview attachment rows when an edit
-    /// replaces or removes a message's link preview so Desktop never hydrates URL A's old thumbnail
-    /// onto URL B (`ts/sql/hydration.std.ts:306`)!
-    pub fn clear_root_preview_attachments(&self, message_id: &str) -> Result<(), CoreError> {
+    /// Return `(digest_b64, transit_cdn_key)` for normalized root (`editHistoryIndex = -1`) link
+    /// preview attachment at `order_in_message` so `apply_edit_to_existing_message` matches
+    /// Desktop's `cacheAttachmentBySignature` (`handleEditMessage.preload.ts:161-187`) even when
+    /// Desktop stripped `preview.image` from `messages.json`!
+    pub fn root_preview_attachment_signature(
+        &self,
+        message_id: &str,
+        order_in_message: usize,
+    ) -> Option<(Option<String>, Option<String>)> {
+        if !table_exists(&self.conn, "message_attachments") {
+            return None;
+        }
+        let cols = table_columns(&self.conn, "message_attachments");
+        if !(cols.contains("editHistoryIndex")
+            && cols.contains("attachmentType")
+            && cols.contains("orderInMessage"))
+        {
+            return None;
+        }
+        let has_dig = cols.contains("digest");
+        let has_cdn = cols.contains("transitCdnKey");
+        let dig_expr = if has_dig { "digest" } else { "NULL" };
+        let cdn_expr = if has_cdn { "transitCdnKey" } else { "NULL" };
+        let sql = format!(
+            "SELECT {dig_expr}, {cdn_expr} FROM message_attachments
+             WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'preview' AND orderInMessage = ?2
+             LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![message_id, order_in_message as i64], |r| {
+                let dig = match r.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(b) => {
+                        std::str::from_utf8(b).ok().filter(|s| !s.is_empty()).map(ToOwned::to_owned)
+                    }
+                    rusqlite::types::ValueRef::Blob(b) if !b.is_empty() => Some(B64.encode(b)),
+                    _ => None,
+                };
+                let cdn = r
+                    .get::<_, Option<String>>(1)?
+                    .filter(|s| !s.is_empty());
+                Ok((dig, cdn))
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Maintain normalized `message_attachments` link-preview rows across message edits:
+    /// - On the FIRST edit (`is_first_edit`), copy the original root (`editHistoryIndex = -1`)
+    ///   preview thumbnail rows to `editHistoryIndex = 1` (the original revision's new index in
+    ///   `editHistory = [edited (0), original (1)]`) so Desktop preserves the original revision's
+    ///   thumbnail in history!
+    /// - When `!keep_root_preview` (preview URL changed or removed), clear stale root `-1`
+    ///   preview rows so Desktop never hydrates URL A's old thumbnail onto URL B (`hydration.std.ts:306`).
+    /// - When `keep_root_preview` (same-URL edit), retain the downloaded root `-1` thumbnail!
+    pub fn prepare_edit_preview_attachments(
+        &self,
+        message_id: &str,
+        is_first_edit: bool,
+        keep_root_preview: bool,
+    ) -> Result<(), CoreError> {
         if self.read_only || !table_exists(&self.conn, "message_attachments") {
             return Ok(());
         }
         let cols = table_columns(&self.conn, "message_attachments");
-        if cols.contains("editHistoryIndex") && cols.contains("attachmentType") {
+        if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
+            return Ok(());
+        }
+        if is_first_edit {
+            let mut col_names: Vec<String> = cols.into_iter().collect();
+            col_names.sort();
+            let select_exprs: Vec<String> = col_names
+                .iter()
+                .map(|c| {
+                    if c == "editHistoryIndex" {
+                        "1".to_owned()
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect();
+            let copy_sql = format!(
+                "INSERT OR IGNORE INTO message_attachments ({})
+                 SELECT {} FROM message_attachments
+                 WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'preview'",
+                col_names.join(", "),
+                select_exprs.join(", "),
+            );
+            self.conn
+                .execute(&copy_sql, [message_id])
+                .map_err(|e| core_err(format!("preserve original edit preview attachments: {e}")))?;
+        }
+        if !keep_root_preview {
             self.conn
                 .execute(
                     "DELETE FROM message_attachments
@@ -4946,13 +5016,17 @@ impl SignalDb {
         false
     }
 
-    /// Apply a delivery or read receipt from `sender_sid` to outgoing message `msg_id`, updating
-    /// BOTH legacy `delivered_to`/`read_by` arrays AND Signal-Desktop's `sendStateByConversationId`
-    /// (never downgrading `Read`/`Viewed` -> `Delivered`).
+    /// Apply a delivery or read receipt from `sender_sid` for specific `receipt_sent_at` revision
+    /// timestamp to outgoing message `msg_id`, matching Signal-Desktop (`MessageReceipts.preload.ts:492-533`):
+    /// - Updates the matching `editHistory` revision entry's `sendStateByConversationId`.
+    /// - Updates the root `delivered_to` / `read_by` / `sendStateByConversationId` ONLY when
+    ///   `receipt_sent_at` matches the latest revision (`editMessageTimestamp`, or `sent_at` when unedited),
+    ///   so a delayed read receipt for revision 1 NEVER marks revision 2 as `Read`!
     pub fn apply_delivery_or_read_receipt(
         &self,
         msg_id: &str,
         sender_sid: &str,
+        receipt_sent_at: u64,
         is_read: bool,
         now: u64,
     ) -> Result<Option<WireMessage>, CoreError> {
@@ -4966,35 +5040,21 @@ impl SignalDb {
         };
         let mut changed = false;
 
-        let mut delivered_to: Vec<String> = obj
-            .get("delivered_to")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
-            .unwrap_or_default();
-        if !delivered_to.iter().any(|x| normalize_service_id(x) == norm) {
-            delivered_to.push(norm.clone());
-            obj.insert("delivered_to".into(), json!(delivered_to));
-            obj.insert("delivered".into(), json!(delivered_to.len()));
-            changed = true;
-        }
-        if is_read {
-            let mut read_by: Vec<String> = obj
-                .get("read_by")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
-                .unwrap_or_default();
-            if !read_by.iter().any(|x| normalize_service_id(x) == norm) {
-                read_by.push(norm.clone());
-                obj.insert("read_by".into(), json!(read_by));
-                changed = true;
-            }
-        }
+        let msg_sent_at = obj
+            .get("sent_at")
+            .or_else(|| obj.get("timestamp"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let edit_ts = obj
+            .get("editMessageTimestamp")
+            .and_then(Value::as_u64)
+            .filter(|&t| t > 0);
+        let targets_root = match edit_ts {
+            Some(ets) => receipt_sent_at == 0 || receipt_sent_at == ets,
+            None => receipt_sent_at == 0 || receipt_sent_at == msg_sent_at,
+        };
 
-        // Keep Signal-Desktop's `sendStateByConversationId` consistent when present!
-        if let Some(send_states) = obj
-            .get_mut("sendStateByConversationId")
-            .and_then(Value::as_object_mut)
-        {
+        let update_send_states = |send_states: &mut serde_json::Map<String, Value>| -> bool {
             let target_key = sender_cid
                 .as_deref()
                 .filter(|k| send_states.contains_key(*k))
@@ -5015,8 +5075,71 @@ impl SignalDb {
                     eobj.insert("status".into(), json!(st));
                     eobj.insert("updatedAt".into(), json!(now));
                     eobj.remove("error");
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Update matching revision inside `editHistory` (matches Desktop `MessageReceipts.preload.ts:500`).
+        if receipt_sent_at > 0
+            && let Some(hist) = obj.get_mut("editHistory").and_then(Value::as_array_mut)
+        {
+            for rev in hist.iter_mut() {
+                if rev.get("timestamp").and_then(Value::as_u64) != Some(receipt_sent_at) {
+                    continue;
+                }
+                if let Some(rev_obj) = rev.as_object_mut() {
+                    if let Some(rev_states) = rev_obj
+                        .get_mut("sendStateByConversationId")
+                        .and_then(Value::as_object_mut)
+                    {
+                        if update_send_states(rev_states) {
+                            changed = true;
+                        }
+                    } else if let Some(key) = sender_cid.as_deref().or(Some(norm.as_str())) {
+                        let st = if is_read { "Read" } else { "Delivered" };
+                        rev_obj.insert(
+                            "sendStateByConversationId".into(),
+                            json!({ key: { "status": st, "updatedAt": now } }),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Update ROOT arrays & `sendStateByConversationId` ONLY when receipt targets the latest revision!
+        if targets_root {
+            let mut delivered_to: Vec<String> = obj
+                .get("delivered_to")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+                .unwrap_or_default();
+            if !delivered_to.iter().any(|x| normalize_service_id(x) == norm) {
+                delivered_to.push(norm.clone());
+                obj.insert("delivered_to".into(), json!(delivered_to));
+                obj.insert("delivered".into(), json!(delivered_to.len()));
+                changed = true;
+            }
+            if is_read {
+                let mut read_by: Vec<String> = obj
+                    .get("read_by")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+                    .unwrap_or_default();
+                if !read_by.iter().any(|x| normalize_service_id(x) == norm) {
+                    read_by.push(norm.clone());
+                    obj.insert("read_by".into(), json!(read_by));
                     changed = true;
                 }
+            }
+            if let Some(send_states) = obj
+                .get_mut("sendStateByConversationId")
+                .and_then(Value::as_object_mut)
+                && update_send_states(send_states)
+            {
+                changed = true;
             }
         }
 
@@ -7109,26 +7232,31 @@ impl SignalDb {
     }
 
     /// Mark an already-saved signed EC prekey `confirmed: true` AFTER Signal accepts its upload
-    /// (`ts/textsecure/AccountManager.preload.ts:621`).
+    /// (`ts/textsecure/AccountManager.preload.ts:621`) using an in-place `UPDATE` (never `REPLACE`).
     pub fn confirm_signed_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
         let our_norm = normalize_service_id(our_sid);
         let id = format!("{our_norm}:{key_id}");
-        let raw_opt: Option<String> = self
+        let row_opt: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
+                "SELECT id, json FROM signedPreKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
                 [&id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| core_err(format!("confirm_signed_pre_key load: {e}")))?;
-        if let Some(raw) = raw_opt
+        if let Some((stored_id, raw)) = row_opt
             && let Ok(mut v) = serde_json::from_str::<Value>(&raw)
             && let Some(obj) = v.as_object_mut()
         {
             obj.insert("confirmed".into(), json!(true));
             let updated = serde_json::to_string(&v).map_err(|e| core_err(e.to_string()))?;
-            self.upsert_key_json_dedup("signedPreKeys", &id, &updated)?;
+            self.conn
+                .execute(
+                    "UPDATE signedPreKeys SET json = ?2 WHERE id = ?1",
+                    params![stored_id, updated],
+                )
+                .map_err(|e| core_err(format!("confirm_signed_pre_key update: {e}")))?;
         }
         Ok(())
     }
@@ -7209,26 +7337,33 @@ impl SignalDb {
     }
 
     /// Mark an already-saved Kyber prekey `isConfirmed: true` AFTER Signal accepts its upload
-    /// (`ts/textsecure/AccountManager.preload.ts:621`).
+    /// (`ts/textsecure/AccountManager.preload.ts:621`) using an in-place `UPDATE` — NEVER
+    /// `INSERT OR REPLACE`, which triggers `ON DELETE CASCADE` on `kyberPreKey_triples` and
+    /// would erase replay-detection triples recorded between upload and confirmation!
     pub fn confirm_kyber_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
         let our_norm = normalize_service_id(our_sid);
         let id = format!("{our_norm}:{key_id}");
-        let raw_opt: Option<String> = self
+        let row_opt: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT json FROM kyberPreKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
+                "SELECT id, json FROM kyberPreKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
                 [&id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| core_err(format!("confirm_kyber_pre_key load: {e}")))?;
-        if let Some(raw) = raw_opt
+        if let Some((stored_id, raw)) = row_opt
             && let Ok(mut v) = serde_json::from_str::<Value>(&raw)
             && let Some(obj) = v.as_object_mut()
         {
             obj.insert("isConfirmed".into(), json!(true));
             let updated = serde_json::to_string(&v).map_err(|e| core_err(e.to_string()))?;
-            self.upsert_key_json_dedup("kyberPreKeys", &id, &updated)?;
+            self.conn
+                .execute(
+                    "UPDATE kyberPreKeys SET json = ?2 WHERE id = ?1",
+                    params![stored_id, updated],
+                )
+                .map_err(|e| core_err(format!("confirm_kyber_pre_key update: {e}")))?;
         }
         Ok(())
     }
@@ -9987,8 +10122,9 @@ mod tests {
         assert_eq!(sql_sid.as_deref(), Some(alice));
         assert_eq!(sql_e164.as_deref(), Some("+15551234567"));
 
-        // 3. GPT R8 C1: `profile_predates_timestamp` MUST NOT be fooled by Desktop's small
-        //    monotonic `messages.received_at` counter (`5`), and MUST only trust true wall-clock ms!
+        // 3. GPT R8 C1 + GPT R9 C1 / Claude L1: `profile_predates_timestamp` MUST ONLY trust
+        //    account-specific `signedPreKeys` (NEVER Desktop monotonic `received_at` counter AND
+        //    NEVER `messages.received_at_ms` which Desktop history transfer restores for account B!).
         db.save_message(
             &json!({
                 "id": "m-desktop-counter",
@@ -10009,21 +10145,21 @@ mod tests {
         );
         db.save_message(
             &json!({
-                "id": "m-earlier-wall",
+                "id": "m-restored-backup",
                 "conversationId": cid,
                 "type": "incoming",
                 "sourceServiceId": alice,
                 "sent_at": now - 10_000,
                 "received_at": 4,
                 "received_at_ms": now - 10_000,
-                "body": "earlier same-account message",
+                "body": "restored history transfer message for account B",
             }),
             false,
         )
         .unwrap();
         assert!(
-            db.profile_predates_timestamp(our_aci, now as i64),
-            "true wall-clock received_at_ms <= ts_ms must prove same-account ownership"
+            !db.profile_predates_timestamp(our_aci, now as i64),
+            "historical messages.received_at_ms from backup transfer MUST NOT prove profile ownership"
         );
 
         // 4. GPT R8 H2 & M3: late linked-device `SyncMessage::Read` MUST pull `expirationStartTimestamp`
@@ -10140,6 +10276,9 @@ mod tests {
 
         db.save_kyber_pre_key_with_confirmed(our_aci, 10, b"lr-unconfirmed", true, false)
             .unwrap();
+        // GPT R9 H3: record a replay-detection triple BEFORE confirmation — confirming the
+        // last-resort Kyber prekey via in-place UPDATE MUST NOT cascade-delete the triple!
+        db.mark_kyber_pre_key_used(our_aci, 10, 1, b"base-key-r9").unwrap();
         assert_eq!(
             db.latest_last_resort_kyber_created_at(our_aci),
             None,
@@ -10147,6 +10286,20 @@ mod tests {
         );
         db.confirm_kyber_pre_key(our_aci, 10).unwrap();
         assert!(db.latest_last_resort_kyber_created_at(our_aci).is_some());
+        let triple_cnt: i64 = db
+            .conn
+            .query_row(
+                "SELECT count(*) FROM kyberPreKey_triples WHERE baseKey = ?1",
+                [b"base-key-r9".as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            triple_cnt, 1,
+            "confirm_kyber_pre_key MUST use in-place UPDATE so kyberPreKey_triples survives!"
+        );
+        // And now `signedPreKeys` for `our_aci` created at `old_ts` DOES prove `our_aci` predates `now`!
+        assert!(db.profile_predates_timestamp(our_aci, now as i64));
 
         // 7. GPT R8 M5 / Claude R8 L1: early adminDelete preserves `admin_sid`!
         db.record_early_delete(our_aci, &cid, alice, 55555, now, Some(admin_aci))
@@ -10156,7 +10309,8 @@ mod tests {
             Some((now, Some(admin_aci.to_owned())))
         );
 
-        // 8. GPT R8 M4: `clear_root_preview_attachments` removes stale root preview thumbnail row.
+        // 8. GPT R8 M4 + GPT R9 M7 / Claude R9 L2: first edit moves original root preview
+        //    thumbnail to `editHistoryIndex = 1` AND clears `-1` when URL changed (or keeps `-1` on same URL)!
         db.save_message(
             &json!({
                 "id": "m-prev",
@@ -10173,13 +10327,13 @@ mod tests {
         .unwrap();
         db.conn
             .execute(
-                "INSERT INTO message_attachments (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType)
-                 VALUES ('m-prev', -1, 'preview', 0, ?1, ?2, 100, 'image/jpeg'),
-                        ('m-prev', 1, 'preview', 0, ?1, ?2, 100, 'image/jpeg')",
+                "INSERT INTO message_attachments (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType, digest)
+                 VALUES ('m-prev', -1, 'preview', 0, ?1, ?2, 100, 'image/jpeg', 'dig-a')",
                 params![&cid, (now - 1000) as i64],
             )
             .unwrap();
-        db.clear_root_preview_attachments("m-prev").unwrap();
+        db.prepare_edit_preview_attachments("m-prev", true, false)
+            .unwrap();
         let root_prev_cnt: i64 = db
             .conn
             .query_row(
@@ -10197,7 +10351,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(root_prev_cnt, 0);
-        assert_eq!(hist_prev_cnt, 1, "historical revision preview row must remain intact");
+        assert_eq!(hist_prev_cnt, 1, "first edit must preserve original root preview at editHistoryIndex=1");
 
         // 9. GPT R8 H4: upgrading from `7c69390` migrates live `<24h` `aizu_send_log` rows for
         //    `active_owner` into canonical `sendLogPayloads` and drops `aizu_send_log`!
@@ -10237,5 +10391,78 @@ mod tests {
             .lookup_and_increment_send_log_entry(our_aci, mig_ts, alice)
             .expect("live <24h aizu_send_log row for active account must migrate to sendLogPayloads");
         assert_eq!(migrated.content_bytes, b"migrated-live-payload");
+
+        // 10. GPT R9 M4: buffered early read sync keeps EARLIEST `read_at` across linked devices!
+        db.record_early_read_sync(our_aci, alice, 88888, now - 600_000)
+            .unwrap();
+        db.record_early_read_sync(our_aci, alice, 88888, now - 60_000)
+            .unwrap();
+        assert_eq!(
+            db.consume_early_read_sync(our_aci, alice, 88888),
+            Some(now - 600_000),
+            "later early read sync must NEVER overwrite an earlier buffered read_at"
+        );
+
+        // 11. GPT R9 M10: `(received_at, id)` pagination cursor MUST NOT skip messages sharing
+        //     the exact same `received_at` millisecond across page boundaries!
+        let page_cid = db.ensure_direct_conversation("44444444-4444-4444-8444-444444444444", None).unwrap();
+        let same_ms = now + 50_000;
+        for id in ["m-pg-1", "m-pg-2", "m-pg-3", "m-pg-4"] {
+            db.save_message(
+                &json!({
+                    "id": id,
+                    "conversationId": page_cid,
+                    "type": "incoming",
+                    "sourceServiceId": "44444444-4444-4444-8444-444444444444",
+                    "sent_at": same_ms,
+                    "received_at": same_ms,
+                    "received_at_ms": same_ms,
+                    "body": id,
+                }),
+                false,
+            )
+            .unwrap();
+        }
+        let (p1, more1) = db.get_messages_before_cursor(&page_cid, None, None, 2).unwrap();
+        assert!(more1);
+        assert_eq!(p1.len(), 2);
+        let (p2, _) = db
+            .get_messages_before_cursor(&page_cid, Some(p1[0].received_at), Some(&p1[0].id), 2)
+            .unwrap();
+        let mut seen_ids: Vec<String> = p1.iter().chain(p2.iter()).map(|m| m.id.clone()).collect();
+        seen_ids.sort();
+        assert_eq!(seen_ids, vec!["m-pg-1", "m-pg-2", "m-pg-3", "m-pg-4"]);
+
+        // 12. GPT R9 M8: `remove_account_media_dirs` deletes decrypted media while preserving `.aizu-media.lock`!
+        let td = tempfile::tempdir().unwrap();
+        let lock_f = td.path().join(".aizu-media.lock");
+        let photo_f = td.path().join("att-secret-0-full.jpg");
+        fs::write(&lock_f, b"").unwrap();
+        fs::write(&photo_f, b"secret-jpg").unwrap();
+        let mut db_mut = db;
+        db_mut.set_temp_attachment_dir(td.path().to_path_buf());
+        db_mut.remove_account_media_dirs();
+        assert!(lock_f.exists(), ".aizu-media.lock must survive relink media cleanup");
+        assert!(!photo_f.exists(), "decrypted temp photo must be deleted on relink");
+
+        // 13. GPT R9 M3: pre-Round-8 standalone profile lacking `expiresAt` is upgraded on `open`!
+        drop(db_mut);
+        let upg_tmp = tempfile::tempdir().unwrap();
+        {
+            let db_pre = SignalDb::open(upg_tmp.path(), &key).unwrap();
+            db_pre
+                .conn
+                .execute_batch(
+                    "DROP INDEX IF EXISTS messages_expires_at;
+                     ALTER TABLE messages DROP COLUMN expiresAt;",
+                )
+                .unwrap();
+            assert!(!table_has_column_including_generated(&db_pre.conn, "messages", "expiresAt"));
+        }
+        let db_post = SignalDb::open(upg_tmp.path(), &key).unwrap();
+        assert!(
+            db_post.has_expires_at,
+            "reopening pre-Round-8 standalone profile must add generated expiresAt + index"
+        );
     }
 }

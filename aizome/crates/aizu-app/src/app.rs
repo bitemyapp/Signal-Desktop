@@ -131,7 +131,13 @@ impl AizuApp {
         cx.spawn(move || Msg::ConversationsLoaded(core.list_conversations().map_err(|e| e.to_string())));
     }
 
-    fn load_messages(&mut self, conversation_id: String, before: Option<u64>, prepend: bool, cx: &mut Cx<Msg>) {
+    fn load_messages(
+        &mut self,
+        conversation_id: String,
+        before: Option<(u64, String)>,
+        prepend: bool,
+        cx: &mut Cx<Msg>,
+    ) {
         if self.state.options.demo {
             return;
         }
@@ -142,7 +148,14 @@ impl AizuApp {
             self.state.loading_older = true;
         }
         cx.spawn(move || {
-            let res = core.get_messages(&conversation_id, before, 60).map_err(|e| e.to_string());
+            let res = core
+                .get_messages_before_cursor(
+                    &conversation_id,
+                    before.as_ref().map(|(ts, _)| *ts),
+                    before.as_ref().map(|(_, id)| id.as_str()),
+                    60,
+                )
+                .map_err(|e| e.to_string());
             Msg::MessagesLoaded { conversation_id, prepend, result: res }
         });
     }
@@ -918,7 +931,7 @@ impl Program for AizuApp {
                             if !msgs.is_empty() {
                                 msgs.append(entry);
                                 *entry = msgs;
-                                entry.sort_by_key(|m| (m.received_at, m.timestamp));
+                                entry.sort_by(|a, b| a.received_at.cmp(&b.received_at).then_with(|| a.id.cmp(&b.id)));
                                 self.state.prepend_token += 1;
                             }
                         } else {
@@ -944,7 +957,12 @@ impl Program for AizuApp {
                 if !self.state.has_more_older.get(&cid).copied().unwrap_or(false) {
                     return;
                 }
-                let oldest = self.state.messages.get(&cid).and_then(|v| v.first()).map(|m| m.received_at);
+                let oldest = self
+                    .state
+                    .messages
+                    .get(&cid)
+                    .and_then(|v| v.first())
+                    .map(|m| (m.received_at, m.id.clone()));
                 self.load_messages(cid, oldest, true, cx);
             }
             Msg::TimelineEdgesChanged(edges) => {
@@ -1246,7 +1264,9 @@ impl Program for AizuApp {
                         } else if let Some(core) = self.state.core.clone() {
                             let paths: Vec<PathBuf> = staged.iter().map(|s| s.path.clone()).collect();
                             let temp_paths: Vec<PathBuf> =
-                                staged.into_iter().filter(|s| s.is_temp).map(|s| s.path).collect();
+                                staged.iter().filter(|s| s.is_temp).map(|s| s.path.clone()).collect();
+                            let staged_backup = staged;
+                            let mode_backup = mode;
                             let mentions = std::mem::take(&mut self.state.active_mentions);
                             let cid_clone = cid.clone();
                             cx.spawn(move || {
@@ -1259,24 +1279,50 @@ impl Program for AizuApp {
                                         &mentions,
                                     )
                                     .map_err(|e| e.to_string());
-                                if res.is_ok() {
+                                let failed_draft = if res.is_ok() {
                                     for tp in temp_paths {
                                         let _ = fs::remove_file(tp);
                                     }
+                                    None
+                                } else {
+                                    Some((trimmed, staged_backup, mode_backup))
+                                };
+                                Msg::MessageSent {
+                                    conversation_id: cid_clone,
+                                    failed_draft,
+                                    result: res,
                                 }
-                                Msg::MessageSent { conversation_id: cid_clone, result: res }
                             });
                         }
                     }
                 }
             }
-            Msg::MessageSent { result, .. } => match result {
+            Msg::MessageSent { conversation_id, failed_draft, result } => match result {
                 Ok(Some(msg)) => {
                     self.upsert_message(msg, cx);
                     self.state.snap_bottom_token += 1;
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    // Restore unsent draft text, attachments, and reply mode when sending failed
+                    // before persisting a retryable message row (e.g. disk full or blocked chat)!
+                    if let Some((draft_text, staged_atts, prev_mode)) = failed_draft {
+                        if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str()) {
+                            if self.state.composer.text().trim().is_empty() && !draft_text.is_empty() {
+                                self.state.composer = EditorContent::new(&draft_text);
+                            }
+                            if self.state.staged_attachments.is_empty() && !staged_atts.is_empty() {
+                                self.state.staged_attachments = staged_atts;
+                            }
+                            if matches!(self.state.composer_mode, ComposerMode::Normal)
+                                && !matches!(prev_mode, ComposerMode::Normal)
+                            {
+                                self.state.composer_mode = prev_mode;
+                            }
+                        } else if !draft_text.is_empty() {
+                            self.state.drafts.entry(conversation_id).or_insert(draft_text);
+                        }
+                    }
                     self.state.status_banner = Some((format!("Failed to send message: {e}"), true));
                 }
             },
@@ -2253,7 +2299,7 @@ impl Program for AizuApp {
                         let res = core
                             .forward_message(&message_id, &target)
                             .map_err(|e| e.to_string());
-                        Msg::MessageSent { conversation_id: target, result: res }
+                        Msg::MessageSent { conversation_id: target, failed_draft: None, result: res }
                     });
                     self.select_conversation(target_conversation_id, cx);
                 }
@@ -2416,7 +2462,7 @@ impl Program for AizuApp {
                         let res = core
                             .finish_voice_recording_and_send(&cid)
                             .map_err(|e| e.to_string());
-                        Msg::MessageSent { conversation_id: cid, result: res }
+                        Msg::MessageSent { conversation_id: cid, failed_draft: None, result: res }
                     });
                 }
             }

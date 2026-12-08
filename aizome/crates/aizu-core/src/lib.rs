@@ -164,6 +164,8 @@ impl NativeCore {
 
         let db_arc = Arc::new(Mutex::new(db));
         let net = SignalNet::new(Arc::clone(&db_arc), creds.clone(), Arc::clone(&self.on_event));
+        let voice_notes = Arc::new(VoiceNoteManager::new(Arc::clone(&self.on_event)));
+        net.attach_voice_notes(Arc::clone(&voice_notes));
 
         // Always start local disappearing-message & 30-day view-once sweepers on writable opens
         // (even in `--offline` mode!), and start the network receive loop when online.
@@ -175,7 +177,6 @@ impl NativeCore {
         }
 
         let socket_status = net.current_socket_status();
-        let voice_notes = Arc::new(VoiceNoteManager::new(Arc::clone(&self.on_event)));
         let mut guard = self.session.lock().map_err(|_| core_err("session lock poisoned".into()))?;
         *guard = Some(ActiveSession {
             db: db_arc,
@@ -225,6 +226,16 @@ impl NativeCore {
         limit: usize,
     ) -> Result<(Vec<WireMessage>, bool), CoreError> {
         self.with_db(|db| db.get_messages(conversation_id, before_timestamp, limit))
+    }
+
+    pub fn get_messages_before_cursor(
+        &self,
+        conversation_id: &str,
+        before_timestamp: Option<u64>,
+        before_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<WireMessage>, bool), CoreError> {
+        self.with_db(|db| db.get_messages_before_cursor(conversation_id, before_timestamp, before_id, limit))
     }
 
     pub fn send_message(
@@ -831,6 +842,12 @@ impl NativeCore {
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {
+        if let Ok(guard) = self.session.lock()
+            && let Some(sess) = guard.as_ref()
+        {
+            sess.voice_notes.cancel_recording();
+            sess.voice_notes.stop_playback();
+        }
         let net = self.net()?;
         Ok(net.start_qr_linking(self.rt.handle()))
     }

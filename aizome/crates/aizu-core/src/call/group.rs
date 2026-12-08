@@ -776,10 +776,55 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(1));
     let mut buf4 = vec![0u8; 4096];
     let mut buf6 = vec![0u8; 4096];
+    let mut pending_sc_picker: Option<(
+        tokio::sync::oneshot::Receiver<Result<ScreenCastCapture, String>>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
 
     loop {
         let mut incoming_pkt: Option<(usize, SocketAddr, bool)> = None;
         tokio::select! {
+            sc_res = async {
+                match pending_sc_picker.as_mut() {
+                    Some((rx, _)) => rx.await.unwrap_or_else(|_| Err("Screen sharing cancelled".into())),
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending_sc_picker = None;
+                let detail = match sc_res {
+                    Ok(sc) => {
+                        if let Some(mut cam) = camera.take() {
+                            cam.stop();
+                        }
+                        if let Some(mut old) = screencast.take() {
+                            old.stop();
+                        }
+                        if vp8_enc.as_ref().is_none_or(|e| e.dimensions() != (sc.width, sc.height)) {
+                            vp8_enc = Vp8Encoder::new(sc.width, sc.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                        }
+                        screencast = Some(sc);
+                        screen_sharing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        local_video_enabled = true;
+                        force_keyframe = true;
+                        Some("Sharing screen".into())
+                    }
+                    Err(e) => {
+                        screen_sharing_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                        Some(e)
+                    }
+                };
+                if let Some(addr) = sfu_addr {
+                    send_d2d_heartbeat(
+                        &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
+                        local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                        screen_sharing_flag.load(std::sync::atomic::Ordering::Relaxed),
+                    ).await;
+                }
+                emit_snapshot(
+                    phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
+                    Some(&era_id), local_demux_id, &remotes, detail,
+                );
+            }
             r4 = sock4.recv_from(&mut buf4) => {
                 if let Ok((n, from)) = r4 {
                     incoming_pkt = Some((n, from, false));
@@ -806,6 +851,9 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                 }
                 Some(GroupCallCmd::SetVideoEnabled(enabled)) => {
+                    if let Some((_, h)) = pending_sc_picker.take() {
+                        h.abort();
+                    }
                     if let Some(mut sc) = screencast.take() {
                         sc.stop();
                     }
@@ -853,29 +901,29 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     );
                 }
                 Some(GroupCallCmd::SetScreenSharing(enabled)) => {
-                    let detail = if enabled {
+                    if let Some((_, h)) = pending_sc_picker.take() {
+                        h.abort();
+                    }
+                    if enabled {
                         if let Some(mut cam) = camera.take() {
                             cam.stop();
                         }
                         if let Some(mut sc) = screencast.take() {
                             sc.stop();
                         }
-                        match ScreenCastCapture::start(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS).await {
-                            Ok(sc) => {
-                                if vp8_enc.as_ref().is_none_or(|e| e.dimensions() != (sc.width, sc.height)) {
-                                    vp8_enc = Vp8Encoder::new(sc.width, sc.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
-                                }
-                                screencast = Some(sc);
-                                screen_sharing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                local_video_enabled = true;
-                                force_keyframe = true;
-                                Some("Sharing screen".into())
-                            }
-                            Err(e) => {
-                                screen_sharing_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-                                Some(e)
-                            }
-                        }
+                        // Run the compositor picker off the select loop so `Leave`/hangup/media
+                        // are NEVER blocked for 120s while the user chooses a screen!
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let h = tokio::spawn(async move {
+                            let res = ScreenCastCapture::start(
+                                DEFAULT_VIDEO_WIDTH,
+                                DEFAULT_VIDEO_HEIGHT,
+                                DEFAULT_VIDEO_FPS,
+                            )
+                            .await;
+                            let _ = tx.send(res);
+                        });
+                        pending_sc_picker = Some((rx, h));
                     } else {
                         if let Some(mut sc) = screencast.take() {
                             sc.stop();
@@ -884,19 +932,18 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         if camera.is_none() {
                             local_video_enabled = false;
                         }
-                        None
-                    };
-                    if let Some(addr) = sfu_addr {
-                        send_d2d_heartbeat(
-                            &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
-                            local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
-                            screen_sharing_flag.load(std::sync::atomic::Ordering::Relaxed),
-                        ).await;
+                        if let Some(addr) = sfu_addr {
+                            send_d2d_heartbeat(
+                                &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
+                                local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                                false,
+                            ).await;
+                        }
+                        emit_snapshot(
+                            phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
+                            Some(&era_id), local_demux_id, &remotes, None,
+                        );
                     }
-                    emit_snapshot(
-                        phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
-                        Some(&era_id), local_demux_id, &remotes, detail,
-                    );
                 }
                 Some(GroupCallCmd::SwitchDevices(devs)) => {
                     let audio_changed = devs.audio_input != selected_devices.audio_input
@@ -973,16 +1020,19 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     }
                 }
                 Some(GroupCallCmd::Leave) | None => {
-                    // Stop capture devices IMMEDIATELY before any network awaits so mic/camera/
-                    // screencast never outlive hangup, shutdown, or account relinking!
-                    if let Some(mut sc) = screencast.take() {
-                        sc.stop();
+                    // Abort any open screen picker and stop mic + camera BEFORE screencast/network
+                    // awaits so hardware capture never outlives hangup, shutdown, or relinking!
+                    if let Some((_, h)) = pending_sc_picker.take() {
+                        h.abort();
+                    }
+                    if let Some(mut io) = audio_io.take() {
+                        io.stop();
                     }
                     if let Some(mut cam) = camera.take() {
                         cam.stop();
                     }
-                    if let Some(mut io) = audio_io.take() {
-                        io.stop();
+                    if let Some(mut sc) = screencast.take() {
+                        sc.stop();
                     }
                     if let Some(addr) = sfu_addr {
                         // Notify SFU & remote participants cleanly.
@@ -1465,14 +1515,17 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
         }
     }
 
-    if let Some(mut sc) = screencast {
-        sc.stop();
+    if let Some((_, h)) = pending_sc_picker.take() {
+        h.abort();
+    }
+    if let Some(mut io) = audio_io {
+        io.stop();
     }
     if let Some(mut cam) = camera {
         cam.stop();
     }
-    if let Some(mut io) = audio_io {
-        io.stop();
+    if let Some(mut sc) = screencast {
+        sc.stop();
     }
     args.mgr.clear_if_matches(args.call_id);
 }

@@ -26,26 +26,40 @@ use crate::call::video::{CapturedFrame, I420Frame, RgbaFrame};
 /// Keep the portal D-Bus connection and session path alive while streaming;
 /// closing `conn` prematurely tells `xdg-desktop-portal` to destroy the stream!
 struct PortalSessionGuard {
-    conn: zbus::blocking::Connection,
-    session_path: OwnedObjectPath,
+    inner: Option<(zbus::blocking::Connection, OwnedObjectPath)>,
 }
 
 impl PortalSessionGuard {
-    fn close(&self) {
-        if let Ok(proxy) = zbus::blocking::Proxy::new(
-            &self.conn,
-            "org.freedesktop.portal.Desktop",
-            self.session_path.as_str(),
-            "org.freedesktop.portal.Session",
-        ) {
-            let _: Result<(), _> = proxy.call("Close", &());
+    fn new(conn: zbus::blocking::Connection, session_path: OwnedObjectPath) -> Self {
+        Self {
+            inner: Some((conn, session_path)),
+        }
+    }
+
+    /// Close the portal session on a detached background thread so a stalled `xdg-desktop-portal`
+    /// D-Bus call can NEVER block call hangup, mic/camera teardown, or account relinking!
+    fn close_detached(&mut self) {
+        if let Some((conn, session_path)) = self.inner.take() {
+            let _ = std::thread::Builder::new()
+                .name("aizu-portal-close".into())
+                .spawn(move || {
+                    if let Ok(proxy) = zbus::blocking::Proxy::new(
+                        &conn,
+                        "org.freedesktop.portal.Desktop",
+                        session_path.as_str(),
+                        "org.freedesktop.portal.Session",
+                    ) {
+                        let _: Result<(), _> = proxy.call("Close", &());
+                    }
+                    drop(conn);
+                });
         }
     }
 }
 
 impl Drop for PortalSessionGuard {
     fn drop(&mut self) {
-        self.close();
+        self.close_detached();
     }
 }
 
@@ -166,8 +180,8 @@ impl ScreenCastCapture {
         if let Some(t) = self.conv_thread.take() {
             let _ = t.join();
         }
-        if let Some(guard) = self.portal_guard.take() {
-            guard.close();
+        if let Some(mut guard) = self.portal_guard.take() {
+            guard.close_detached();
         }
     }
 }
@@ -345,7 +359,7 @@ fn request_portal_screencast_blocking() -> Result<(PortalSessionGuard, OwnedFd, 
         .call("OpenPipeWireRemote", &(&session_path, empty_opts))
         .map_err(|e| format!("ScreenCast OpenPipeWireRemote: {e}"))?;
 
-    let guard = PortalSessionGuard { conn, session_path };
+    let guard = PortalSessionGuard::new(conn, session_path);
     Ok((guard, fd.into(), node_id))
 }
 
