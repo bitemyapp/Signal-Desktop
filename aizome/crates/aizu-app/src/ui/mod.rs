@@ -792,7 +792,7 @@ fn view_settings(state: &AizuState, tab: SettingsTab) -> Element<Msg> {
                     })
                     .icon(Icon::KeyRound)
                     .primary()
-                    .enabled(!p.native_binding_saved && state.active_key_for_save.is_some())
+                    .enabled(!p.native_binding_saved && state.core.is_some() && state.active_key_for_save.is_some())
                     .on_press(Msg::SaveNativeKeyringBinding),
                     button("Switch Profile / Keyring…").on_press(Msg::OpenKeyringChooser),
                 ]

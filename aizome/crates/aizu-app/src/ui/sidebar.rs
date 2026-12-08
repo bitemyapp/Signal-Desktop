@@ -8,9 +8,18 @@ use aizu_protocol::{ConversationKind, WireConversation};
 use crate::format::{format_sidebar_time, signal_accent_color};
 use crate::state::{AizuState, ChatFilter, Msg, SettingsTab};
 
+pub fn avatar_cache_key(convo: &WireConversation) -> Option<String> {
+    let path = convo.avatar_path.as_deref().filter(|p| !p.is_empty())?;
+    let key_part = convo.avatar_key.as_deref().unwrap_or("");
+    let size_part = convo.avatar_size.unwrap_or(0);
+    let ver_part = convo.avatar_version.unwrap_or(0);
+    Some(format!("avatar:{}:{path}:{key_part}:{size_part}:{ver_part}", convo.id))
+}
+
 pub fn avatar_tile(state: &AizuState, convo: &WireConversation, size_pt: f64) -> Element<Msg> {
-    let key = format!("avatar:{}", convo.id);
-    if let Some(img) = state.media_cache.get(&key) {
+    if let Some(key) = avatar_cache_key(convo)
+        && let Some(img) = state.media_cache.get(&key)
+    {
         return container(image(img.clone()).fit(Fit::Cover).width(size_pt).height(size_pt))
             .border(Edge::Line)
             .clip()

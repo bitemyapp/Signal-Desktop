@@ -196,6 +196,75 @@ pub struct StoredIdentityRow {
     pub first_use: bool,
     pub timestamp: i64,
     pub nonblocking_approval: bool,
+    pub prior_public_keys: Vec<Vec<u8>>,
+}
+
+/// SQL predicate matching Signal-Desktop `ts/sql/migrations/1030-unblock-event.std.ts:10-29`
+/// + `ts/sql/Server.node.ts:4532` (`shouldAffectPreview = 1 AND isGroupLeaveEventFromOther = 0`)
+/// so `profile-change`, `keychange`, `verified-change`, `change-number-notification`, etc.
+/// NEVER shadow a real conversation preview during edit/erase/expiration refresh (Round 23 H6).
+const SHOULD_AFFECT_PREVIEW_SQL: &str = "(
+    COALESCE(type, json_extract(json, '$.type'), '') NOT IN (
+        'change-number-notification',
+        'contact-removed-notification',
+        'conversation-merge',
+        'group-v1-migration',
+        'keychange',
+        'message-history-unsynced',
+        'profile-change',
+        'story',
+        'universal-timer-notification',
+        'verified-change'
+    )
+    AND NOT (
+        COALESCE(type, json_extract(json, '$.type'), '') = 'message-request-response-event'
+        AND COALESCE(json_extract(json, '$.messageRequestResponseEvent'), '') IN ('ACCEPT', 'BLOCK', 'UNBLOCK')
+    )
+    AND COALESCE(json_extract(json, '$.group_update.isGroupLeaveEventFromOther'), 0) = 0
+    AND json_extract(json, '$.storyId') IS NULL
+)";
+
+fn message_affects_preview_json(msg: &Value) -> bool {
+    let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        msg_type,
+        "change-number-notification"
+            | "contact-removed-notification"
+            | "conversation-merge"
+            | "group-v1-migration"
+            | "keychange"
+            | "message-history-unsynced"
+            | "profile-change"
+            | "story"
+            | "universal-timer-notification"
+            | "verified-change"
+    ) {
+        return false;
+    }
+    if msg_type == "message-request-response-event"
+        && matches!(
+            msg.get("messageRequestResponseEvent").and_then(Value::as_str),
+            Some("ACCEPT" | "BLOCK" | "UNBLOCK")
+        )
+    {
+        return false;
+    }
+    if msg
+        .get("group_update")
+        .and_then(|g| g.get("isGroupLeaveEventFromOther"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if msg
+        .get("storyId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    true
 }
 
 /// Durably persisted decrypted Signal envelope awaiting completion after a transient error.
@@ -912,6 +981,48 @@ fn acquire_profile_writer_lock_inner(
             .open(&lock_path)
             .map_err(|e| core_err(format!("open profile lock {}: {e}", lock_path.display())))?;
         Ok(ProfileWriterLock { _flock_file: file })
+    }
+}
+
+/// Exclusive non-blocking lock acquired around brand-new standalone profile creation
+/// (`fresh:` Secret Service write + initial SQLCipher DB open) so two `--isolated` instances
+/// can NEVER race and overwrite the winning database's Secret Service key (Round 23 C2).
+pub fn acquire_fresh_profile_init_lock(profile_dir: &Path) -> Result<fs::File, CoreError> {
+    fs::create_dir_all(profile_dir)
+        .map_err(|e| core_err(format!("create profile dir {}: {e}", profile_dir.display())))?;
+    let lock_path = profile_dir.join(".aizu-fresh-init.lock");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW);
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| core_err(format!("open fresh-profile init lock {}: {e}", lock_path.display())))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(core_err(format!(
+                "Another Aizu instance is already initializing the standalone profile at {}.",
+                profile_dir.display()
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| core_err(format!("open fresh-profile init lock {}: {e}", lock_path.display())))
     }
 }
 
@@ -3614,7 +3725,7 @@ impl SignalDb {
         let mut changed = false;
         self.in_savepoint("aizu_apply_storage_contact_verify", || {
             if prev_verified != Some(remote_verified as i64) {
-                let val = json!({
+                let mut val = json!({
                     "id": sid,
                     "publicKey": B64.encode(remote_pk),
                     "firstUse": first_use,
@@ -3622,6 +3733,16 @@ impl SignalDb {
                     "verified": remote_verified,
                     "nonblockingApproval": true,
                 });
+                if let Some(ref ex) = existing_id
+                    && !ex.prior_public_keys.is_empty()
+                {
+                    let priors: Vec<Value> = ex
+                        .prior_public_keys
+                        .iter()
+                        .map(|k| Value::String(B64.encode(k)))
+                        .collect();
+                    val["aizuPriorPublicKeys"] = Value::Array(priors);
+                }
                 let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
                 self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
                 changed = true;
@@ -3765,9 +3886,13 @@ impl SignalDb {
                     }
                     let mut merged_bodies: Vec<String> = Vec::with_capacity(parts.len());
                     let mut merged_mentions: Vec<(String, String)> = Vec::new();
-                    for (mut body_part, mut part_mentions) in parts {
-                        // Rewrite longest display names first so `@Alex Smith` is not clobbered by `@Alex`.
+                    for (body_part, mut part_mentions) in parts {
+                        // Rewrite ALL mentions in `body_part` in ONE single longest-label-first
+                        // pass (Round 23 M7) so disambiguating `@Alex` -> `@Alex (2222)` can NEVER
+                        // clobber the prefix of a sibling `@Alex Smith` mention in the same part!
                         part_mentions.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+                        let mut label_map: Vec<(String, String)> =
+                            Vec::with_capacity(part_mentions.len());
                         for (name, aci) in part_mentions {
                             let effective_name = match acis_by_name.get(&name) {
                                 Some(acis) if acis.len() > 1 => {
@@ -3782,18 +3907,20 @@ impl SignalDb {
                                     } else {
                                         short4
                                     };
-                                    let disambig = format!("{name} ({tag})");
-                                    body_part = replace_mention_label_in_text(&body_part, &name, &disambig);
-                                    disambig
+                                    format!("{name} ({tag})")
                                 }
-                                _ => name,
+                                _ => name.clone(),
                             };
+                            if !label_map.iter().any(|(orig, _)| orig == &name) {
+                                label_map.push((name, effective_name.clone()));
+                            }
                             let pair = (effective_name, aci);
                             if !merged_mentions.contains(&pair) {
                                 merged_mentions.push(pair);
                             }
                         }
-                        merged_bodies.push(body_part);
+                        let rewritten = replace_mention_labels_single_pass(&body_part, &label_map);
+                        merged_bodies.push(rewritten);
                     }
                     let merged = merged_bodies.join("\n");
                     let _ = self.set_conversation_draft_with_mentions(&cid, &merged, &merged_mentions)?;
@@ -3877,6 +4004,44 @@ impl SignalDb {
                  WHERE lower(owner_aci) = lower(?1)
                    AND message_id NOT LIKE 'verified:%'
                    AND message_id NOT LIKE 'delete_remote:%'
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT ?2",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![&owner_norm, limit as i64], |r| {
+                    Ok(PendingSyncTranscript {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        timestamp: r.get::<_, i64>(2)?.max(0) as u64,
+                        is_edit: r.get::<_, i64>(3)? != 0,
+                        content_bytes: r.get(4)?,
+                    })
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// List pending `delete_remote:%` rows independently of `verified:%` rows so >=16 deferred
+    /// Storage Service verification jobs can NEVER starve remote Delete-for-Everyone delivery
+    /// behind `LIMIT` (Round 23 H2)!
+    pub fn list_pending_remote_delete_transcripts(
+        &self,
+        owner_aci: &str,
+        limit: usize,
+    ) -> Vec<PendingSyncTranscript> {
+        if self.read_only || !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            return Vec::new();
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        self.conn
+            .prepare(
+                "SELECT id, message_id, timestamp, is_edit, content_bytes
+                 FROM aizu_pending_sync_transcripts
+                 WHERE lower(owner_aci) = lower(?1)
+                   AND message_id LIKE 'delete_remote:%'
                  ORDER BY created_at ASC, rowid ASC
                  LIMIT ?2",
             )
@@ -6172,16 +6337,15 @@ impl SignalDb {
         let Some(obj) = convo.as_object_mut() else {
             return;
         };
+        let latest_sql = format!(
+            "SELECT id FROM messages
+             WHERE conversationId = ?1
+               AND {SHOULD_AFFECT_PREVIEW_SQL}
+             ORDER BY received_at DESC, rowid DESC LIMIT 1"
+        );
         let latest_id: Option<String> = self
             .conn
-            .query_row(
-                "SELECT id FROM messages
-                 WHERE conversationId = ?1
-                   AND COALESCE(type, json_extract(json, '$.type'), '') NOT IN ('keychange', 'verified-change')
-                 ORDER BY received_at DESC LIMIT 1",
-                [cid],
-                |r| r.get(0),
-            )
+            .query_row(&latest_sql, [cid], |r| r.get(0))
             .optional()
             .ok()
             .flatten();
@@ -6363,7 +6527,9 @@ impl SignalDb {
                 {
                     obj.insert("attachments".into(), Value::Array(atts.clone()));
                 }
-                serialize_message(&msg, &idx)
+                let mut w = serialize_message(&msg, &idx);
+                w.body_incomplete = self.is_message_root_body_incomplete(&w.id, Some(&msg));
+                w
             })
             .collect();
 
@@ -6384,7 +6550,9 @@ impl SignalDb {
         {
             obj.insert("attachments".into(), Value::Array(atts.clone()));
         }
-        Ok(Some(serialize_message(&msg, &idx)))
+        let mut w = serialize_message(&msg, &idx);
+        w.body_incomplete = self.is_message_root_body_incomplete(message_id, Some(&msg));
+        Ok(Some(w))
     }
 
     pub fn get_message_raw(&self, message_id: &str) -> Option<Value> {
@@ -6992,6 +7160,93 @@ impl SignalDb {
             .is_ok()
     }
 
+    /// Explicitly mark a message's current root revision as permanently truncated (Round 23 M1).
+    pub fn mark_root_long_message_truncated(&self, message_id: &str, owner_aci: &str) {
+        if self.read_only || !table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            return;
+        }
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO aizu_unfetchable_long_messages
+             (message_id, att_sig, owner_aci)
+             VALUES (?1, '__root_truncated__', ?2)",
+            params![message_id, normalize_service_id(owner_aci)],
+        );
+    }
+
+    /// Clear `__root_truncated__` when a newer complete edit replaces the root revision (Round 23 M2).
+    pub fn clear_root_long_message_truncated(&self, message_id: &str) {
+        if self.read_only || !table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            return;
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_unfetchable_long_messages
+             WHERE message_id = ?1 AND att_sig = '__root_truncated__'",
+            [message_id],
+        );
+    }
+
+    /// Returns true if the message's current root text is still an incomplete/truncated long-message
+    /// prefix (pending download or permanently unfetchable) so Edit MUST NOT open or overwrite it
+    /// (Round 23 H4).
+    pub fn is_message_root_body_incomplete(&self, message_id: &str, msg_opt: Option<&Value>) -> bool {
+        if self.is_root_long_message_truncated(message_id) {
+            return true;
+        }
+        let loaded_msg;
+        let msg = match msg_opt {
+            Some(m) => Some(m),
+            None => {
+                loaded_msg = self.get_message_raw(message_id);
+                loaded_msg.as_ref()
+            }
+        };
+        if let Some(ba) = msg.and_then(|m| m.get("bodyAttachment")).filter(|v| v.is_object()) {
+            let pending = ba.get("pending").and_then(Value::as_bool) == Some(true);
+            let perm_fail = ba.get("aizuPermanentFailure").and_then(Value::as_bool) == Some(true);
+            let has_path = ba
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_cdn = ba
+                .get("cdnKey")
+                .or_else(|| ba.get("transitCdnKey"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || ba
+                    .get("cdnId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                || ba.get("id").and_then(Value::as_u64).is_some_and(|id| id > 0);
+            if pending || perm_fail || (!has_path && has_cdn && ba.get("pending").is_none()) {
+                return true;
+            }
+        }
+        if let Some((ba, unfetchable)) = self.load_root_long_message_attachment_for_forward(message_id) {
+            let pending = ba.get("pending").and_then(Value::as_bool) == Some(true);
+            let has_path = ba
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_backup = ba
+                .get("localBackupPath")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_cdn = ba
+                .get("cdnKey")
+                .or_else(|| ba.get("transitCdnKey"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || ba
+                    .get("cdnId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+            if unfetchable || pending || (!has_path && !has_backup && has_cdn) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Load a normalized Signal-Desktop root `long-message` (`bodyAttachment`) row from
     /// `message_attachments` (which Desktop strips from `messages.json` per `Server.node.ts:2792`
     /// and hydrates back at `hydration.std.ts:289`) as JSON so edits preserve the original pointer!
@@ -7228,19 +7483,17 @@ impl SignalDb {
         );
         self.delete_send_log_for_message(message_id);
         // Refresh cached sidebar preview if this erased row is the conversation's latest visible
-        // message (excluding quiet `keychange`/`verified-change` notices so a newer safety-number
-        // banner never prevents clearing the erased message's preview, Round 22 H7!).
+        // preview-eligible message (matching Desktop `shouldAffectPreview = 1`, Round 23 H6!).
         if let Some(cid) = orig.get("conversationId").and_then(Value::as_str) {
+            let latest_sql = format!(
+                "SELECT id FROM messages
+                 WHERE conversationId = ?1
+                   AND {SHOULD_AFFECT_PREVIEW_SQL}
+                 ORDER BY received_at DESC, rowid DESC LIMIT 1"
+            );
             let latest_id: Option<String> = self
                 .conn
-                .query_row(
-                    "SELECT id FROM messages
-                     WHERE conversationId = ?1
-                       AND COALESCE(type, json_extract(json, '$.type'), '') NOT IN ('keychange', 'verified-change')
-                     ORDER BY received_at DESC, rowid DESC LIMIT 1",
-                    [cid],
-                    |r| r.get(0),
-                )
+                .query_row(&latest_sql, [cid], |r| r.get(0))
                 .optional()
                 .ok()
                 .flatten();
@@ -7883,25 +8136,22 @@ impl SignalDb {
         }
 
         // Keep sidebar `lastMessage`, `lastMessageBodyRanges`, and `lastMessageStatus` in sync
-        // whenever the conversation's latest visible message is updated (e.g. edited to wrap text
-        // in a spoiler, Round 22 H7, or delivery/read status changed)!
+        // whenever the conversation's latest preview-eligible message is updated (matching Desktop
+        // `shouldAffectPreview = 1`, Round 22 H7 / Round 23 H6)!
         let self_cid = self.our_conversation_id();
         let self_aci = self.our_aci();
-        let msg_type = msg.get("type").and_then(Value::as_str);
-        let is_quiet_notice = matches!(msg_type, Some("keychange" | "verified-change"));
-        if !is_quiet_notice
+        if message_affects_preview_json(msg)
             && let Some(cid) = msg.get("conversationId").and_then(Value::as_str)
         {
+            let latest_sql = format!(
+                "SELECT id FROM messages
+                 WHERE conversationId = ?1
+                   AND {SHOULD_AFFECT_PREVIEW_SQL}
+                 ORDER BY received_at DESC, rowid DESC LIMIT 1"
+            );
             let latest_id: Option<String> = self
                 .conn
-                .query_row(
-                    "SELECT id FROM messages
-                     WHERE conversationId = ?1
-                       AND COALESCE(type, json_extract(json, '$.type'), '') NOT IN ('keychange', 'verified-change')
-                     ORDER BY received_at DESC, rowid DESC LIMIT 1",
-                    [cid],
-                    |r| r.get(0),
-                )
+                .query_row(&latest_sql, [cid], |r| r.get(0))
                 .optional()
                 .ok()
                 .flatten();
@@ -7952,7 +8202,7 @@ impl SignalDb {
                     }
                     convo_changed = true;
                 }
-                if msg_type == Some("outgoing")
+                if msg.get("type").and_then(Value::as_str) == Some("outgoing")
                     && let Some(new_status) = compute_message_status_for_self(
                         msg,
                         self_cid.as_deref(),
@@ -8153,6 +8403,7 @@ impl SignalDb {
             if expire_timer > 0 && !already_started && (sent_ok || !delivered_outcomes.is_empty()) {
                 obj.insert("expirationStartTimestamp".into(), json!(now));
             }
+            obj.remove("aizuPendingViewOnceSync");
             if sent_ok {
                 obj.insert("sent".into(), json!(true));
                 obj.remove("errors");
@@ -8214,28 +8465,63 @@ impl SignalDb {
                 let ts = msg.get("received_at").and_then(Value::as_i64).unwrap_or(0);
                 cursor_ts = ts;
                 cursor_id = id.clone();
-                if id.is_empty()
-                    || compute_message_status_for_self(
-                        &msg,
-                        self.our_conversation_id().as_deref(),
-                        self.our_aci().as_deref(),
-                    ) != Some(MessageStatus::Sending)
-                {
+                if id.is_empty() {
                     continue;
                 }
-                // Do not flag Signal-Desktop's own queued `sendStateByConversationId` pending rows.
-                if msg
+                let has_errors = msg
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let is_pending_vo_sync = msg
+                    .get("aizuPendingViewOnceSync")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_desktop_pending_send_state = msg
                     .get("sendStateByConversationId")
                     .and_then(Value::as_object)
-                    .is_some_and(|m| !m.is_empty())
+                    .is_some_and(|m| {
+                        m.values()
+                            .any(|v| v.get("status").and_then(Value::as_str) == Some("Pending"))
+                    });
+                // Also recover unerased outgoing view-once rows whose sync-only retry crashed
+                // while awaiting linked-device delivery (Round 23 H3): their `sent_to` /
+                // `sendStateByConversationId` already mark the peer `"Sent"`, so
+                // `compute_message_status_for_self` would otherwise skip them and strand Retry!
+                let is_interrupted_view_once_sync = is_view_once_message_json(&msg)
+                    && !msg.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                    && !msg
+                        .get("deletedForEveryone")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    && !msg.get("sent").and_then(Value::as_bool).unwrap_or(false)
+                    && !has_errors
+                    && (is_pending_vo_sync || !has_desktop_pending_send_state);
+                let is_sending = compute_message_status_for_self(
+                    &msg,
+                    self.our_conversation_id().as_deref(),
+                    self.our_aci().as_deref(),
+                ) == Some(MessageStatus::Sending);
+                if !is_sending && !is_interrupted_view_once_sync {
+                    continue;
+                }
+                // Do not flag Signal-Desktop's own queued `sendStateByConversationId` pending rows
+                // (unless Aizu explicitly marked this row with `aizuPendingViewOnceSync`).
+                if !is_interrupted_view_once_sync
+                    && msg
+                        .get("sendStateByConversationId")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty())
                 {
                     continue;
                 }
                 if let Some(obj) = msg.as_object_mut() {
-                    obj.insert(
-                        "errors".into(),
-                        json!([{ "message": "Send was interrupted before completion — click Retry to resend" }]),
-                    );
+                    obj.remove("aizuPendingViewOnceSync");
+                    let err_msg = if is_interrupted_view_once_sync {
+                        "Delivered to recipient, but sync to linked devices was interrupted — click Retry to finish"
+                    } else {
+                        "Send was interrupted before completion — click Retry to resend"
+                    };
+                    obj.insert("errors".into(), json!([{ "message": err_msg }]));
                 }
                 if self.update_message_json(&id, &msg, false).is_ok() {
                     recovered += 1;
@@ -8434,9 +8720,8 @@ impl SignalDb {
         self.sync_message_attachments(id, cid, msg);
 
         // Update parent conversation summary (skip bumping `active_at` or blanking `lastMessage`
-        // for quiet system notices like `keychange` / `verified-change`).
-        let is_quiet_notice = matches!(msg_type, Some("keychange" | "verified-change"));
-        if !is_quiet_notice
+        // for preview-excluded system notices matching Desktop `shouldAffectPreview = 1`, R23 H6).
+        if message_affects_preview_json(msg)
             && let Some(mut convo) = self.get_conversation_raw(cid)
             && let Some(obj) = convo.as_object_mut()
         {
@@ -9042,6 +9327,96 @@ impl SignalDb {
             .collect()
     }
 
+    /// Load normalized Signal-Desktop `message_attachments` rows of a specific `attachmentType`
+    /// (e.g. `'sticker'` or `'contact'`) keyed by `orderInMessage` (`editHistoryIndex = -1`) so
+    /// forwarding Desktop-normalized stickers and shared contacts preserves their blobs (Round 23 M3).
+    pub fn load_typed_attachment_records(
+        &self,
+        message_id: &str,
+        att_type: &str,
+    ) -> HashMap<usize, AttachmentRecord> {
+        let mut out = HashMap::new();
+        if !self.has_message_attachments || !table_exists(&self.conn, "message_attachments") {
+            return out;
+        }
+        let cols = table_columns(&self.conn, "message_attachments");
+        if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
+            return out;
+        }
+        let cid = self
+            .get_message_raw(message_id)
+            .and_then(|m| m.get("conversationId").and_then(Value::as_str).map(ToOwned::to_owned))
+            .unwrap_or_default();
+        let col_or_null = |name: &'static str| -> &'static str {
+            if cols.contains(name) { name } else { "NULL" }
+        };
+        let sql = format!(
+            "SELECT orderInMessage, size, contentType, {path}, {local_key}, {file_name}, {version}, {digest}, {key}, {cdn_key}, {cdn_num}, {flags}
+             FROM message_attachments
+             WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = ?2
+             ORDER BY orderInMessage ASC",
+            path = col_or_null("path"),
+            local_key = col_or_null("localKey"),
+            file_name = col_or_null("fileName"),
+            version = col_or_null("version"),
+            digest = col_or_null("digest"),
+            key = col_or_null("key"),
+            cdn_key = col_or_null("transitCdnKey"),
+            cdn_num = col_or_null("transitCdnNumber"),
+            flags = col_or_null("flags"),
+        );
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map(params![message_id, att_type], |r| {
+            let order: i64 = r.get(0).unwrap_or(0);
+            let raw_sz: Option<u64> = r.get::<_, Option<i64>>(1).ok().flatten().filter(|&s| s >= 0).map(|s| s as u64);
+            let ct: String = r.get::<_, Option<String>>(2).ok().flatten().unwrap_or_else(|| "application/octet-stream".into());
+            let path: Option<String> = r.get(3).ok().flatten();
+            let local_key: Option<String> = r.get(4).ok().flatten();
+            let file_name: Option<String> = r.get(5).ok().flatten();
+            let version: Option<u32> = r.get::<_, Option<i64>>(6).ok().flatten().filter(|&v| v >= 0).map(|v| v as u32);
+            let digest_b64: Option<String> = r.get(7).ok().flatten();
+            let key_b64: Option<String> = r.get(8).ok().flatten();
+            let cdn_key: Option<String> = r.get(9).ok().flatten();
+            let cdn_number: Option<u32> = r.get::<_, Option<i64>>(10).ok().flatten().filter(|&v| v >= 0).map(|v| v as u32);
+            let flags: u32 = r.get::<_, Option<i64>>(11).ok().flatten().filter(|&v| v >= 0).map(|v| v as u32).unwrap_or(0);
+            let pending = path.is_none() && cdn_key.is_some();
+            Ok((
+                order.max(0) as usize,
+                AttachmentRecord {
+                    message_id: message_id.to_owned(),
+                    conversation_id: cid.clone(),
+                    index: order.max(0) as usize,
+                    order_in_message: order,
+                    content_type: ct,
+                    file_name,
+                    size: raw_sz.unwrap_or(0),
+                    declared_size: raw_sz.filter(|&s| s > 0),
+                    flags,
+                    path,
+                    local_key,
+                    version,
+                    thumbnail_path: None,
+                    thumbnail_local_key: None,
+                    thumbnail_version: None,
+                    thumbnail_size: None,
+                    cdn_key,
+                    cdn_number,
+                    key_b64,
+                    digest_b64,
+                    pending,
+                },
+            ))
+        }) else {
+            return out;
+        };
+        for (idx, rec) in rows.flatten() {
+            out.insert(idx, rec);
+        }
+        out
+    }
+
     pub fn update_attachment_local(
         &self,
         message_id: &str,
@@ -9343,6 +9718,11 @@ impl SignalDb {
                 .ok_or_else(|| {
                     core_err(format!("corrupt identityKeys publicKey for {canonical_id}"))
                 })?;
+            let prior_public_keys: Vec<Vec<u8>> = val
+                .get("aizuPriorPublicKeys")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(decode_bytes_value).collect())
+                .unwrap_or_default();
             Ok(StoredIdentityRow {
                 id: canonical_id.to_owned(),
                 public_key: pub_key,
@@ -9350,6 +9730,7 @@ impl SignalDb {
                 first_use: val.get("firstUse").and_then(Value::as_bool).unwrap_or(true),
                 timestamp: val.get("timestamp").and_then(Value::as_i64).unwrap_or(1),
                 nonblocking_approval: val.get("nonblockingApproval").and_then(Value::as_bool).unwrap_or(false),
+                prior_public_keys,
             })
         };
 
@@ -9483,7 +9864,28 @@ impl SignalDb {
             prev_verified
         };
         let now = now_ms() as i64;
-        let row = json!({
+        // Record superseded identity keys in `aizuPriorPublicKeys` (bounded to last 8 unique keys)
+        // so Storage Service verification upload can prove OUR local key is a newer rotation when
+        // Storage Service still holds an older key (Round 23 M6)!
+        let mut prior_keys: Vec<Vec<u8>> = Vec::new();
+        if let Some(ref ex) = existing {
+            if ex.public_key.as_slice() != public_key {
+                prior_keys.push(ex.public_key.clone());
+            }
+            for old in &ex.prior_public_keys {
+                if old.as_slice() != public_key && !prior_keys.iter().any(|k| k == old) {
+                    prior_keys.push(old.clone());
+                }
+            }
+        }
+        if let Some(ref prev_pk) = prev_convo_key
+            && prev_pk.as_slice() != public_key
+            && !prior_keys.iter().any(|k| k == prev_pk)
+        {
+            prior_keys.push(prev_pk.clone());
+        }
+        prior_keys.truncate(8);
+        let mut row = json!({
             "id": sid,
             "publicKey": B64.encode(public_key),
             "firstUse": !replaced,
@@ -9491,6 +9893,14 @@ impl SignalDb {
             "verified": next_verified,
             "nonblockingApproval": false,
         });
+        if !prior_keys.is_empty() {
+            row["aizuPriorPublicKeys"] = Value::Array(
+                prior_keys
+                    .iter()
+                    .map(|k| Value::String(B64.encode(k)))
+                    .collect(),
+            );
+        }
         let raw = serde_json::to_string(&row).map_err(|e| core_err(e.to_string()))?;
         self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
         if (replaced || prev_convo_key.is_some())
@@ -9664,7 +10074,7 @@ impl SignalDb {
             ));
         }
         row.verified = if desired_verified { 1 } else { 0 };
-        let val = json!({
+        let mut val = json!({
             "id": sid,
             "publicKey": B64.encode(&row.public_key),
             "firstUse": row.first_use,
@@ -9672,6 +10082,14 @@ impl SignalDb {
             "verified": row.verified,
             "nonblockingApproval": true,
         });
+        if !row.prior_public_keys.is_empty() {
+            val["aizuPriorPublicKeys"] = Value::Array(
+                row.prior_public_keys
+                    .iter()
+                    .map(|k| Value::String(B64.encode(k)))
+                    .collect(),
+            );
+        }
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
         self.in_savepoint("aizu_set_verified_explicit", || {
             let seq_key = format!("aizuVerifySeq:{sid}");
@@ -9770,7 +10188,7 @@ impl SignalDb {
             2 => 2, // Unverified
             _ => 0, // Default
         };
-        let val = json!({
+        let mut val = json!({
             "id": sid,
             "publicKey": B64.encode(&pub_bytes),
             "firstUse": existing.as_ref().is_some_and(|r| r.first_use),
@@ -9778,6 +10196,16 @@ impl SignalDb {
             "verified": verified_num,
             "nonblockingApproval": verified_num != 2,
         });
+        if let Some(ref ex) = existing
+            && !ex.prior_public_keys.is_empty()
+        {
+            val["aizuPriorPublicKeys"] = Value::Array(
+                ex.prior_public_keys
+                    .iter()
+                    .map(|k| Value::String(B64.encode(k)))
+                    .collect(),
+            );
+        }
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
         self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
         let cid = self.find_conversation_id_by_service_id(&sid);
@@ -11681,6 +12109,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         author_name,
         author_color,
         body,
+        body_incomplete: false,
         body_ranges,
         is_edited: msg.get("editHistory").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
         edit_timestamp: to_u64(msg.get("editMessageTimestamp")).filter(|&t| t > 0),
@@ -11702,8 +12131,11 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         link_previews,
         sticker_emoji: msg
             .get("sticker")
-            .and_then(|s| s.get("data"))
-            .and_then(|d| d.get("emoji"))
+            .and_then(|s| {
+                s.get("data")
+                    .and_then(|d| d.get("emoji"))
+                    .or_else(|| s.get("emoji"))
+            })
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
         is_sticker: msg.get("sticker").is_some_and(|s| !s.is_null()),
@@ -11721,6 +12153,13 @@ fn compute_message_status_for_self(
     }
     if msg.get("errors").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
         return Some(MessageStatus::Error);
+    }
+    if msg
+        .get("aizuPendingViewOnceSync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some(MessageStatus::Sending);
     }
     if let Some(map) = msg.get("sendStateByConversationId").and_then(Value::as_object) {
         let msg_cid = msg.get("conversationId").and_then(Value::as_str);
@@ -11952,12 +12391,20 @@ pub fn decode_fixed_bytes<const N: usize>(v: &Value) -> Option<[u8; N]> {
     None
 }
 
-/// Replace exact `@old_label` mention tokens (followed by a non-alphanumeric/non-underscore boundary)
-/// with `@new_label` when disambiguating colliding display names across crash-recovered drafts (R22 M4).
-fn replace_mention_label_in_text(text: &str, old_label: &str, new_label: &str) -> String {
-    if old_label.is_empty() || old_label == new_label {
+/// Rewrite `@label` mention tokens in ONE single left-to-right pass matching longest `orig_label`
+/// first (Round 23 M7), so disambiguating `@Alex` -> `@Alex (2222)` can NEVER clobber the prefix
+/// of a sibling `@Alex Smith` mention in the same draft part!
+fn replace_mention_labels_single_pass(text: &str, label_map: &[(String, String)]) -> String {
+    if !label_map.iter().any(|(orig, eff)| !orig.is_empty() && orig != eff) {
         return text.to_owned();
     }
+    let mut sorted: Vec<(&str, &str)> = label_map
+        .iter()
+        .filter(|(orig, _)| !orig.is_empty())
+        .map(|(orig, eff)| (orig.as_str(), eff.as_str()))
+        .collect();
+    sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
     let mut out = String::with_capacity(text.len() + 16);
     let mut i = 0usize;
     let bytes = text.as_bytes();
@@ -11965,14 +12412,17 @@ fn replace_mention_label_in_text(text: &str, old_label: &str, new_label: &str) -
         let rest = &text[i..];
         if rest.starts_with('@') {
             let after_at = &rest[1..];
-            if after_at.starts_with(old_label) {
-                let next_ch = after_at[old_label.len()..].chars().next();
-                if next_ch.is_none_or(|c| !c.is_alphanumeric() && c != '_') {
-                    out.push('@');
-                    out.push_str(new_label);
-                    i += 1 + old_label.len();
-                    continue;
+            if let Some(&(orig_label, eff_label)) = sorted.iter().find(|(orig, _)| {
+                if !after_at.starts_with(*orig) {
+                    return false;
                 }
+                let next_ch = after_at[orig.len()..].chars().next();
+                next_ch.is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            }) {
+                out.push('@');
+                out.push_str(eff_label);
+                i += 1 + orig_label.len();
+                continue;
             }
         }
         let ch = rest.chars().next().unwrap();

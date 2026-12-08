@@ -189,6 +189,17 @@ fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
             }
             return Some(j);
         }
+        if delim == "**"
+            && j + 2 < bytes.len()
+            && bytes[j] == b'*'
+            && bytes[j + 1] == b'*'
+            && bytes[j + 2] == b'*'
+            && s.starts_with('*')
+            && !s.starts_with("**")
+        {
+            j += 1;
+            continue;
+        }
         if &bytes[j..j + dbytes.len()] == dbytes {
             return Some(j);
         }
@@ -780,11 +791,51 @@ pub fn decode_rich_text_for_editing(
         }
     }
     trim_ws(&mut nested_styles);
-    // Order outer spans first (`start ASC, end DESC`, monospace innermost when bounds match).
+    // Drop `*` (Italic) spans whose opening or closing boundary would sit adjacent to an
+    // alphanumeric character without an outer non-star delimiter separating them, because
+    // `encode_rich_text_into` rejects intra-word `*` to preserve arithmetic like `2*3`
+    // (Round 23 L1). Dropping un-representable intra-word italic markers prevents unrelated
+    // edits from publishing literal `*` characters into the message body.
+    {
+        let outer_delims: Vec<(u32, u32)> = nested_styles
+            .iter()
+            .filter(|&&(_, _, d)| matches!(d, "||" | "~~"))
+            .map(|&(s, e, _)| (s, e))
+            .collect();
+        nested_styles.retain(|&(s, e, delim)| {
+            if delim != "*" {
+                return true;
+            }
+            let has_outer_start = outer_delims.iter().any(|&(as_, ae)| as_ == s && ae >= e);
+            let has_outer_end = outer_delims.iter().any(|&(as_, ae)| as_ <= s && ae == e);
+            let prev_alnum = !has_outer_start
+                && u16_chars.iter().find(|&&(_, end, _)| end == s).is_some_and(|&(ps, _, ch)| {
+                    if ch == MENTION_PLACEHOLDER
+                        && let Some((display, _)) = mention_at_u16.get(&ps)
+                    {
+                        display.chars().next_back().is_some_and(char::is_alphanumeric)
+                    } else {
+                        ch.is_alphanumeric()
+                    }
+                });
+            let next_alnum = !has_outer_end
+                && u16_chars.iter().find(|&&(pos, _, _)| pos == e).is_some_and(|&(ns, _, ch)| {
+                    if ch == MENTION_PLACEHOLDER && mention_at_u16.contains_key(&ns) {
+                        false
+                    } else {
+                        ch.is_alphanumeric()
+                    }
+                });
+            !prev_alnum && !next_alnum
+        });
+    }
+    // Order outer spans first (`start ASC, end DESC`, longer delimiter before shorter so `**`
+    // wraps `*` as `***word***`, monospace innermost when bounds match).
     nested_styles.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| (a.2 == "`").cmp(&(b.2 == "`")))
+            .then_with(|| b.2.len().cmp(&a.2.len()))
     });
 
     let mut out = String::with_capacity(body.len() + nested_styles.len() * 4);
@@ -1334,5 +1385,49 @@ mod tests {
         // Plain arithmetic like `2*3 + 4*5` stays clean without unnecessary backslashes!
         let (ed_math, _) = decode_rich_text_for_editing("2*3 + 4*5", &[]);
         assert_eq!(ed_math, "2*3 + 4*5");
+    }
+
+    #[test]
+    fn round23_intra_word_italic_and_bold_italic_edit_roundtrip() {
+        // Round 23 L1: Editing a Desktop message with italics starting/ending inside a word
+        // (e.g. `preview` with `view` italicized) MUST NOT emit literal `*` characters!
+        let body = "check preview tail";
+        let ranges = vec![WireBodyRange {
+            start: 9,  // "view" inside "preview"
+            length: 4,
+            kind: BodyRangeKind::Italic,
+            mention_aci: None,
+            mention_name: None,
+        }];
+        let (editable, edit_mentions) = decode_rich_text_for_editing(body, &ranges);
+        assert_eq!(editable, "check preview tail");
+        let edited = editable.replace("tail", "end");
+        let (re_body, _, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+        assert_eq!(re_body, "check preview end");
+        assert!(!re_body.contains('*'), "intra-word italic must not publish literal asterisks");
+
+        // Bold + Italic on the same whole word (`***word***`) round-trips both styles cleanly!
+        let bi_body = "hi word!";
+        let bi_ranges = vec![
+            WireBodyRange {
+                start: 3,
+                length: 4,
+                kind: BodyRangeKind::Bold,
+                mention_aci: None,
+                mention_name: None,
+            },
+            WireBodyRange {
+                start: 3,
+                length: 4,
+                kind: BodyRangeKind::Italic,
+                mention_aci: None,
+                mention_name: None,
+            },
+        ];
+        let (bi_ed, bi_m) = decode_rich_text_for_editing(bi_body, &bi_ranges);
+        assert_eq!(bi_ed, "hi ***word***!");
+        let (bi_re, bi_re_ranges, _) = encode_outbound_rich_text(&bi_ed, &bi_m);
+        assert_eq!(bi_re, "hi word!");
+        assert_eq!(bi_re_ranges.len(), 2);
     }
 }

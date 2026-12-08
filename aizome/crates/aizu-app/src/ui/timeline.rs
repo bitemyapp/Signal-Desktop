@@ -458,20 +458,31 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
         } else {
             q.text.clone()
         };
-        content.push(
-            container(
-                column![
-                    text(q.author_name.clone()).size(11.5).semibold().role(Role::Accent),
-                    text(quote_preview).size(12.0).role(Role::Text2).wrap().max_lines(2),
+        let mut quote_lines: Vec<Element<Msg>> = vec![
+            text(q.author_name.clone()).size(11.5).semibold().role(Role::Accent).into(),
+            text(quote_preview).size(12.0).role(Role::Text2).wrap().max_lines(2).into(),
+        ];
+        if q.referenced_message_not_found {
+            // Match Signal-Desktop `Quote.dom.tsx:492` (Round 23 M5): clearly warn readers when
+            // the quoted original is missing from local history so sender-supplied excerpts are
+            // never mistaken for locally verified history.
+            quote_lines.push(
+                row![
+                    icon(Icon::Info).size(11.0).role(Role::Warning),
+                    text("Original message not found").size(11.0).italic().role(Role::Text3),
                 ]
-                .spacing(2.0),
-            )
-            .padding([5.0, 8.0, 5.0, 10.0])
-            .fill(Tone::Sunk)
-            .border(Edge::Line)
-            .left_bar(Edge::Focus, 3.0)
-            .width(Fill)
-            .into(),
+                .spacing(4.0)
+                .into(),
+            );
+        }
+        content.push(
+            container(column(quote_lines).spacing(2.0))
+                .padding([5.0, 8.0, 5.0, 10.0])
+                .fill(Tone::Sunk)
+                .border(Edge::Line)
+                .left_bar(Edge::Focus, 3.0)
+                .width(Fill)
+                .into(),
         );
     }
 
@@ -995,6 +1006,7 @@ fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<
         && !msg.is_deleted
         && !msg.is_view_once
         && !msg.body.is_empty()
+        && !msg.body_incomplete
         && !matches!(msg.status, Some(MessageStatus::Error | MessageStatus::Sending))
         && msg.error_text.is_none()
         && (is_note_to_self || within_24h)
@@ -1047,6 +1059,7 @@ mod tests {
             author_name: "Bob".into(),
             author_color: "blue".into(),
             body: "\u{FFFC}".into(),
+            body_incomplete: false,
             body_ranges: vec![
                 WireBodyRange {
                     start: 0,

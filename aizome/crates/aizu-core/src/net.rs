@@ -276,6 +276,37 @@ struct StagedLocalAttachment {
     is_voice_note: bool,
 }
 
+struct OutboundSticker {
+    pack_id: Vec<u8>,
+    pack_key: Vec<u8>,
+    sticker_id: u32,
+    emoji: Option<String>,
+    content_type: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    bytes: Vec<u8>,
+}
+
+struct StagedLocalSticker {
+    pack_id: Vec<u8>,
+    pack_key: Vec<u8>,
+    sticker_id: u32,
+    emoji: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    data: StagedLocalAttachment,
+}
+
+struct OutboundContact {
+    contact_json: Value,
+    avatar: Option<(Vec<u8>, String, bool)>,
+}
+
+struct StagedLocalContact {
+    contact_json: Value,
+    avatar: Option<(StagedLocalAttachment, bool)>,
+}
+
 /// Locally staged and persisted outgoing message from Pass 1 (`persist_outgoing_message_locally`)
 /// ready for Pass 2 network CDN upload and WebSocket transmission (`transmit_persisted_outgoing_message`).
 pub struct PersistedOutgoingMessage {
@@ -296,6 +327,8 @@ pub struct PersistedOutgoingMessage {
     msg_id: String,
     msg_obj: Value,
     staged_atts: Vec<StagedLocalAttachment>,
+    staged_sticker: Option<StagedLocalSticker>,
+    staged_contacts: Vec<StagedLocalContact>,
     pending_wire: WireMessage,
 }
 
@@ -1102,6 +1135,50 @@ impl SignalNet {
     ///   is stored yet (callers MUST keep the queued verification row until `SyncMessage::Keys` arrives!)
     /// - `Ok(StorageVerifyUpload::NoManifest)` if `/v1/storage/manifest` returned 404
     /// - `Err` on transient network/conflict/notification failure!
+    /// Query Signal's authoritative profile endpoint (`GET /v1/profile/{aci}`) over our
+    /// authenticated chat connection to read the contact's live curve25519 `identityKey` without
+    /// consuming any one-time prekeys (Round 23 M6).
+    async fn fetch_live_server_identity_key(
+        &self,
+        conn: &Arc<AuthenticatedChatConnection>,
+        aci_norm: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let path_str = format!("/v1/profile/{aci_norm}");
+        let path: http::uri::PathAndQuery = path_str
+            .parse()
+            .map_err(|e| core_err(format!("invalid profile path {path_str}: {e}")))?;
+        let resp = conn
+            .send(
+                chat::Request {
+                    method: Method::GET,
+                    path,
+                    headers: http::HeaderMap::new(),
+                    body: None,
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| core_err(format!("GET {path_str} failed: {e}")))?;
+        if resp.status == http::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status.is_success() {
+            return Err(core_err(format!(
+                "GET {path_str} HTTP {}",
+                resp.status.as_u16()
+            )));
+        }
+        let body = resp.body.unwrap_or_default();
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| core_err(format!("invalid profile JSON from {path_str}: {e}")))?;
+        let pk_opt = val
+            .get("identityKey")
+            .and_then(Value::as_str)
+            .and_then(|s| B64.decode(s.trim()).ok())
+            .filter(|b| !b.is_empty());
+        Ok(pk_opt)
+    }
+
     async fn upload_contact_verification_to_storage_service(
         &self,
         creds: &AccountCredentials,
@@ -1132,10 +1209,19 @@ impl SignalNet {
                             .and_then(Value::as_str)
                     })
                     .and_then(|s| B64.decode(s.trim()).ok());
-                (storage_key, local_sid, convo_raw)
+                let mut prior_pks = db
+                    .load_identity_key(&aci_norm)
+                    .map(|r| r.prior_public_keys)
+                    .unwrap_or_default();
+                if let Some(prev) = db.load_conversation_previous_identity_key(&aci_norm)
+                    && !prior_pks.iter().any(|k| k == &prev)
+                {
+                    prior_pks.push(prev);
+                }
+                (storage_key, local_sid, convo_raw, prior_pks)
             })
         };
-        let Some((storage_key, local_storage_id_opt, local_convo_raw)) = key_lookup else {
+        let Some((storage_key, local_storage_id_opt, local_convo_raw, local_prior_pks)) = key_lookup else {
             self.maybe_request_keys_sync(creds, op_epoch).await;
             return Ok(StorageVerifyUpload::MissingKey);
         };
@@ -1275,15 +1361,35 @@ impl SignalNet {
                 }
             }
 
+            // Reconcile identity key mismatch (Round 22 H2 + Round 23 M6):
+            // - If Storage Service holds an OLDER key that Aizu already rotated away from locally
+            //   (`local_prior_pks` contains `c.identity_key`), our local key IS the newer rotation!
+            // - Otherwise, query the Signal server's authoritative `/v1/profile/{aci}` endpoint
+            //   (read-only, zero prekey consumption) to determine whether our `expected_pk` is the
+            //   contact's live server identity key or a stale offline-queued key!
+            let remote_key_is_superseded = if let Some((_, ref c)) = existing_match
+                && !c.identity_key.is_empty()
+                && c.identity_key.as_slice() != expected_pk
+            {
+                let locally_known_older = local_prior_pks
+                    .iter()
+                    .any(|old| old.as_slice() == c.identity_key.as_slice());
+                if locally_known_older {
+                    false
+                } else {
+                    match self.fetch_live_server_identity_key(&conn, &aci_norm).await? {
+                        Some(live_pk) if live_pk.as_slice() == expected_pk => false,
+                        _ => true,
+                    }
+                }
+            } else {
+                false
+            };
+
             let (final_key_b64, final_version) = match existing_match {
-                Some((_, c))
-                    if !c.identity_key.is_empty() && c.identity_key.as_slice() != expected_pk =>
-                {
-                    // CRITICAL (Round 22 H2): Remote Storage Service already records a DIFFERENT
-                    // (rotated) identity key for this contact! NEVER overwrite a newer remote
-                    // identity key with a stale offline-queued verification!
+                Some((_, _)) if remote_key_is_superseded => {
                     log::warn!(
-                        "Storage Service ContactRecord for {aci_norm} holds a different identity key than queued verification — dropping stale upload"
+                        "Storage Service ContactRecord for {aci_norm} holds a newer rotated identity key than queued verification — dropping stale upload"
                     );
                     return Ok(StorageVerifyUpload::SupersededKey);
                 }
@@ -4853,11 +4959,25 @@ impl SignalNet {
                 .lock()
                 .ok()
                 .is_some_and(|db| db.is_conversation_accepted_for_receipt(&cid, &creds.aci));
-        let (_, pending_body_ptr) = self
+        let (resolved_body_att_json, pending_body_ptr) = self
             .resolve_incoming_long_body(&mut dm, allow_long_body_download)
             .await;
         if let Some(ptr) = pending_body_ptr {
             dm.attachments.insert(0, ptr);
+        } else if resolved_body_att_json
+            .as_ref()
+            .is_some_and(|ba| ba.get("aizuPermanentFailure").and_then(Value::as_bool) == Some(true))
+        {
+            // Preserve permanent long-body failure across BOTH immediate edit application AND
+            // `aizu_early_edits` protobuf buffering so Forward/Edit never mistake a truncated
+            // inline prefix for a complete edit body (Round 23 M1)!
+            let mut sentinel = resolved_body_att_json
+                .as_ref()
+                .and_then(json_to_attachment_pointer)
+                .unwrap_or_default();
+            sentinel.content_type = Some("text/x-signal-plain".into());
+            sentinel.caption = Some("__aizu_perm_failed__".into());
+            dm.attachments.insert(0, sentinel);
         }
 
         let mut enqueue_delivery_receipt: Option<(String, Vec<u64>)> = None;
@@ -7033,7 +7153,9 @@ impl SignalNet {
         if has_deferred_verified {
             self.maybe_request_keys_sync(&creds, op_epoch).await;
         }
-        let mut saw_deferred_non_self = false;
+        let mut saw_deferred_verified = false;
+        let mut saw_deferred_remote_delete = false;
+        let mut drained_remote_delete = false;
         let mut drained_self_sync = false;
         let mut failed_self_sync = false;
         for row in rows {
@@ -7043,9 +7165,9 @@ impl SignalNet {
             let is_verified = row.message_id.starts_with("verified:");
             let is_remote_delete = row.message_id.starts_with("delete_remote:");
             // Skip queued `verified:*` rows without deleting them (and without head-of-line
-            // blocking regular Sent transcripts!) while waiting for `SyncMessage::Keys` (R19 M2).
+            // blocking regular Sent transcripts or remote deletes!) while waiting for `SyncMessage::Keys`.
             if is_verified && !has_storage_key {
-                saw_deferred_non_self = true;
+                saw_deferred_verified = true;
                 continue;
             }
             let Ok(content) = Content::decode(row.content_bytes.as_slice()) else {
@@ -7068,22 +7190,67 @@ impl SignalNet {
                 )
                 .await
             {
-                if is_verified || is_remote_delete {
-                    // NEVER let a deferred verification or one failing remote Delete stall
-                    // unrelated linked-device Sent/Delete transcripts (Round 21 H9 / Round 22 H4)!
-                    saw_deferred_non_self = true;
+                if is_verified {
+                    saw_deferred_verified = true;
+                    continue;
+                }
+                if is_remote_delete {
+                    // NEVER let one failing remote Delete stall unrelated remote deletes or
+                    // linked-device Sent/Delete transcripts (Round 22 H4 / Round 23 H2)!
+                    saw_deferred_remote_delete = true;
                     continue;
                 }
                 failed_self_sync = true;
                 break;
             }
-            if !is_verified && !is_remote_delete {
+            if is_remote_delete {
+                drained_remote_delete = true;
+            } else if !is_verified {
                 drained_self_sync = true;
             }
         }
-        // If `verified:*` or `delete_remote:*` rows were deferred and filled the 16-row window,
-        // still drain linked-device self-sync Sent/Delete transcripts so they are never starved!
-        if saw_deferred_non_self && !drained_self_sync && !failed_self_sync {
+        // Pass 2 (Round 23 H2): if >=16 deferred `verified:*` jobs (e.g., `NoManifest`) filled the
+        // Pass 1 window, explicitly drain `delete_remote:*` rows so remote deletes are NEVER starved!
+        if saw_deferred_verified && !drained_remote_delete && !saw_deferred_remote_delete {
+            let remote_del_rows = {
+                let Ok(db) = self.db.lock() else { return };
+                if self.current_account_epoch() != op_epoch {
+                    return;
+                }
+                db.list_pending_remote_delete_transcripts(&creds.aci, 16)
+            };
+            for row in remote_del_rows {
+                if self.current_account_epoch() != op_epoch {
+                    break;
+                }
+                let Ok(content) = Content::decode(row.content_bytes.as_slice()) else {
+                    if let Ok(db) = self.db.lock()
+                        && self.current_account_epoch() == op_epoch
+                    {
+                        db.delete_pending_sync_transcript(&row.id);
+                    }
+                    continue;
+                };
+                if !self
+                    .deliver_queued_sync_transcript(
+                        &creds,
+                        op_epoch,
+                        Some(&row.id),
+                        &row.message_id,
+                        row.timestamp,
+                        row.is_edit,
+                        &content,
+                    )
+                    .await
+                {
+                    saw_deferred_remote_delete = true;
+                    continue;
+                }
+            }
+        }
+        // Pass 3: if `verified:*` or `delete_remote:*` rows were deferred and filled the 16-row
+        // window, still drain linked-device self-sync Sent/Delete transcripts so they are never starved!
+        if (saw_deferred_verified || saw_deferred_remote_delete) && !drained_self_sync && !failed_self_sync {
             let self_rows = {
                 let Ok(db) = self.db.lock() else { return };
                 if self.current_account_epoch() != op_epoch {
@@ -7356,6 +7523,8 @@ impl SignalNet {
             {
                 let norm_long_atts = db.load_all_long_message_attachments_json(&mid);
                 let mut cleared_norm_indices: Vec<(i64, bool)> = Vec::new();
+                let mut root_json_hydrated = false;
+                let mut root_json_perm_failed = false;
                 let latest_ts = obj
                     .get("editMessageTimestamp")
                     .or_else(|| obj.get("sent_at"))
@@ -7384,6 +7553,11 @@ impl SignalNet {
                                     .and_then(Value::as_object_mut)
                                 {
                                     ba.insert("pending".into(), json!(false));
+                                    if !hydrated {
+                                        ba.insert("aizuPermanentFailure".into(), json!(true));
+                                    } else {
+                                        ba.remove("aizuPermanentFailure");
+                                    }
                                 }
                                 if norm_matches {
                                     cleared_norm_indices.push((idx_i64, hydrated));
@@ -7404,11 +7578,19 @@ impl SignalNet {
                         if let Some(ref full_text) = text_opt {
                             obj.insert("body".into(), json!(full_text));
                         }
-                        if let Some(ba) = obj
-                            .get_mut("bodyAttachment")
-                            .and_then(Value::as_object_mut)
-                        {
-                            ba.insert("pending".into(), json!(false));
+                        if root_json_matches {
+                            if hydrated {
+                                // Full text is now hydrated into root `body`: drop stale CDN pointer!
+                                obj.remove("bodyAttachment");
+                                root_json_hydrated = true;
+                            } else if let Some(ba) = obj
+                                .get_mut("bodyAttachment")
+                                .and_then(Value::as_object_mut)
+                            {
+                                ba.insert("pending".into(), json!(false));
+                                ba.insert("aizuPermanentFailure".into(), json!(true));
+                                root_json_perm_failed = true;
+                            }
                         }
                         if root_norm_matches {
                             cleared_norm_indices.push((-1, hydrated));
@@ -7426,6 +7608,11 @@ impl SignalNet {
                     let updated = db.update_message_json(&mid, &raw, false)?;
                     for &(idx, hydrated) in &cleared_norm_indices {
                         db.clear_long_message_attachment_row(&mid, idx, hydrated, &creds.aci);
+                    }
+                    if root_json_hydrated {
+                        db.clear_root_long_message_truncated(&mid);
+                    } else if root_json_perm_failed {
+                        db.mark_root_long_message_truncated(&mid, &creds.aci);
                     }
                     let is_ba_pending = |ba: &Value| -> bool {
                         match ba.get("pending").and_then(Value::as_bool) {
@@ -7536,6 +7723,39 @@ impl SignalNet {
         voice_duration_ms: Option<u64>,
         expected_epoch: Option<u64>,
         submission_id: Option<&str>,
+    ) -> Result<PersistedOutgoingMessage, CoreError> {
+        self.persist_outgoing_message_locally_with_rich(
+            conversation_id,
+            body,
+            quote_message_id,
+            attachments,
+            mentions,
+            pre_encoded_body_ranges,
+            is_voice_note,
+            voice_duration_ms,
+            expected_epoch,
+            submission_id,
+            None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_outgoing_message_locally_with_rich(
+        &self,
+        conversation_id: &str,
+        body: &str,
+        quote_message_id: Option<&str>,
+        attachments: &[OutboundAttachment],
+        mentions: &[(String, String)],
+        pre_encoded_body_ranges: Option<Vec<signalservice::BodyRange>>,
+        is_voice_note: bool,
+        voice_duration_ms: Option<u64>,
+        expected_epoch: Option<u64>,
+        submission_id: Option<&str>,
+        outbound_sticker: Option<OutboundSticker>,
+        outbound_contacts: Vec<OutboundContact>,
     ) -> Result<PersistedOutgoingMessage, CoreError> {
         let op_epoch = expected_epoch.unwrap_or_else(|| self.current_account_epoch());
         if self.current_account_epoch() != op_epoch {
@@ -7712,8 +7932,19 @@ impl SignalNet {
         let mut proto_quote = None;
         let mut db_quote = None;
         if let Some(qmid) = quote_message_id {
-            let qraw = self.db.lock().ok().and_then(|db| db.get_message_raw(qmid));
-            if let Some(q) = qraw {
+            let quoted_bundle = self.db.lock().ok().and_then(|db| {
+                let q = db.get_message_raw(qmid)?;
+                let q_atts = if crate::db::is_view_once_message_json(&q)
+                    || q.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
+                    || q.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    Vec::new()
+                } else {
+                    extract_quoted_attachments_from_local(&db, qmid, &q)
+                };
+                Some((q, q_atts))
+            });
+            if let Some((q, q_atts)) = quoted_bundle {
                 // Match Signal-Desktop `getQuoteBodyText.std.ts:22` (Round 22 M2): quote the
                 // latest revision's `editMessageTimestamp` when replying to an edited message so
                 // Desktop renders the latest edited text instead of an older revision!
@@ -7735,10 +7966,12 @@ impl SignalNet {
                 let qtext = q.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
                 let q_proto_ranges = parse_body_ranges_json(q.get("bodyRanges"));
                 let q_db_ranges = proto_body_ranges_to_json(&q_proto_ranges);
+                let (proto_q_atts, db_q_atts) = build_quote_attachment_descriptors(&q_atts);
                 proto_quote = Some(signalservice::data_message::Quote {
                     id: Some(qid),
                     author_aci: Some(qauthor.clone()),
                     text: Some(qtext.clone()),
+                    attachments: proto_q_atts,
                     body_ranges: q_proto_ranges,
                     ..Default::default()
                 });
@@ -7746,7 +7979,7 @@ impl SignalNet {
                     "id": qid,
                     "authorAci": qauthor,
                     "text": qtext,
-                    "attachments": [],
+                    "attachments": Value::Array(db_q_atts),
                 });
                 if !q_db_ranges.is_empty() {
                     qv["bodyRanges"] = Value::Array(q_db_ranges);
@@ -7799,6 +8032,125 @@ impl SignalNet {
             None
         };
 
+        // Stage optional forwarded sticker and shared-contact avatar blobs into
+        // `attachments.noindex` so local copies remain valid even if the source message is deleted
+        // (Round 23 M3, matching Signal-Desktop `maybeForwardMessages.preload.ts:120-163`).
+        let mut extra_staged_rel_paths: Vec<String> = Vec::new();
+        let cleanup_all_staged = |staged: &[StagedLocalAttachment], extras: &[String]| {
+            cleanup_staged(staged);
+            for rel in extras {
+                if let Some(full) = crate::crypto::safe_join_inside(&att_root, rel) {
+                    let _ = fs::remove_file(full);
+                }
+            }
+        };
+        let mut db_sticker: Option<Value> = None;
+        let staged_sticker = if let Some(st) = outbound_sticker {
+            let (rel_path, local_key, pt_hash) = match write_local_attachment(&att_root, &st.bytes) {
+                Ok(res) => res,
+                Err(e) => {
+                    cleanup_all_staged(&staged_atts, &extra_staged_rel_paths);
+                    return Err(core_err(format!("stage sticker attachment: {e}")));
+                }
+            };
+            extra_staged_rel_paths.push(rel_path.clone());
+            let mut data_obj = json!({
+                "contentType": st.content_type,
+                "size": st.bytes.len(),
+                "path": rel_path,
+                "localKey": local_key,
+                "plaintextHash": pt_hash,
+                "version": 2,
+                "pending": false,
+            });
+            if let Some(w) = st.width {
+                data_obj["width"] = json!(w);
+            }
+            if let Some(h) = st.height {
+                data_obj["height"] = json!(h);
+            }
+            db_sticker = Some(json!({
+                "packId": hex::encode(&st.pack_id),
+                "packKey": B64.encode(&st.pack_key),
+                "stickerId": st.sticker_id,
+                "emoji": st.emoji,
+                "data": data_obj,
+            }));
+            Some(StagedLocalSticker {
+                pack_id: st.pack_id,
+                pack_key: st.pack_key,
+                sticker_id: st.sticker_id,
+                emoji: st.emoji,
+                width: st.width,
+                height: st.height,
+                data: StagedLocalAttachment {
+                    plaintext: st.bytes,
+                    rel_path,
+                    local_key,
+                    pt_hash,
+                    file_name: None,
+                    content_type: st.content_type,
+                    is_voice_note: false,
+                },
+            })
+        } else {
+            None
+        };
+        let mut db_contacts: Vec<Value> = Vec::with_capacity(outbound_contacts.len());
+        let mut staged_contacts: Vec<StagedLocalContact> = Vec::with_capacity(outbound_contacts.len());
+        for oc in outbound_contacts {
+            let mut cjson = oc.contact_json;
+            let staged_av = if let Some((av_bytes, av_ct, is_profile)) = oc.avatar {
+                let (rel_path, local_key, pt_hash) = match write_local_attachment(&att_root, &av_bytes) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        cleanup_all_staged(&staged_atts, &extra_staged_rel_paths);
+                        return Err(core_err(format!("stage contact avatar: {e}")));
+                    }
+                };
+                extra_staged_rel_paths.push(rel_path.clone());
+                if let Some(obj) = cjson.as_object_mut() {
+                    obj.insert(
+                        "avatar".into(),
+                        json!({
+                            "isProfile": is_profile,
+                            "avatar": {
+                                "contentType": av_ct,
+                                "size": av_bytes.len(),
+                                "path": rel_path,
+                                "localKey": local_key,
+                                "plaintextHash": pt_hash,
+                                "version": 2,
+                                "pending": false,
+                            }
+                        }),
+                    );
+                }
+                Some((
+                    StagedLocalAttachment {
+                        plaintext: av_bytes,
+                        rel_path,
+                        local_key,
+                        pt_hash,
+                        file_name: None,
+                        content_type: av_ct,
+                        is_voice_note: false,
+                    },
+                    is_profile,
+                ))
+            } else {
+                if let Some(obj) = cjson.as_object_mut() {
+                    obj.remove("avatar");
+                }
+                None
+            };
+            db_contacts.push(cjson.clone());
+            staged_contacts.push(StagedLocalContact {
+                contact_json: cjson,
+                avatar: staged_av,
+            });
+        }
+
         let msg_id = uuid::Uuid::new_v4().to_string();
         let mut msg_obj = json!({
             "id": msg_id,
@@ -7816,6 +8168,12 @@ impl SignalNet {
             "attachments": db_atts,
             "sent": false,
         });
+        if let Some(st) = db_sticker {
+            msg_obj["sticker"] = st;
+        }
+        if !db_contacts.is_empty() {
+            msg_obj["contact"] = Value::Array(db_contacts);
+        }
         if !initial_audience.is_empty() {
             msg_obj["aizuRetryAudience"] = json!(initial_audience);
         }
@@ -7833,12 +8191,12 @@ impl SignalNet {
             let db = match self.db.lock() {
                 Ok(g) => g,
                 Err(_) => {
-                    cleanup_staged(&staged_atts);
+                    cleanup_all_staged(&staged_atts, &extra_staged_rel_paths);
                     return Err(core_err("db poisoned".into()));
                 }
             };
             if self.current_account_epoch() != op_epoch {
-                cleanup_staged(&staged_atts);
+                cleanup_all_staged(&staged_atts, &extra_staged_rel_paths);
                 return Err(core_err("Account changed before persisting outgoing message".into()));
             }
             match db.in_savepoint("aizu_persist_outgoing_atomic", || {
@@ -7856,7 +8214,7 @@ impl SignalNet {
             }) {
                 Ok(res) => res,
                 Err(e) => {
-                    cleanup_staged(&staged_atts);
+                    cleanup_all_staged(&staged_atts, &extra_staged_rel_paths);
                     return Err(e);
                 }
             }
@@ -7881,6 +8239,8 @@ impl SignalNet {
             msg_id,
             msg_obj,
             staged_atts,
+            staged_sticker,
+            staged_contacts,
             pending_wire,
         })
     }
@@ -7945,6 +8305,8 @@ impl SignalNet {
             msg_id,
             mut msg_obj,
             staged_atts,
+            staged_sticker,
+            staged_contacts,
             pending_wire,
         } = persisted;
         let conversation_id = conversation_id.as_str();
@@ -8009,7 +8371,106 @@ impl SignalNet {
                 }
             }
         }
-        if upload_err.is_none() && !proto_atts.is_empty() {
+        // Upload optional forwarded sticker and shared-contact avatars to CDN (Round 23 M3).
+        let mut proto_sticker: Option<signalservice::data_message::Sticker> = None;
+        if upload_err.is_none()
+            && let Some(st) = staged_sticker
+        {
+            if !is_msg_still_sendable() {
+                return Ok(None);
+            }
+            let enc = encrypt_attachment_v2(&st.data.plaintext);
+            match self.upload_attachment_to_cdn(&creds, &enc.ciphertext).await {
+                Ok((cdn_num, cdn_key)) => {
+                    let ptr = AttachmentPointer {
+                        content_type: Some(st.data.content_type.clone()),
+                        key: Some(enc.keys.to_vec()),
+                        size: Some(st.data.plaintext.len() as u32),
+                        digest: Some(enc.digest.to_vec()),
+                        width: st.width,
+                        height: st.height,
+                        cdn_number: Some(cdn_num),
+                        attachment_identifier: Some(
+                            signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key.clone()),
+                        ),
+                        ..Default::default()
+                    };
+                    if let Some(dobj) = msg_obj
+                        .get_mut("sticker")
+                        .and_then(|v| v.get_mut("data"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        dobj.insert("cdnKey".into(), json!(cdn_key));
+                        dobj.insert("cdnNumber".into(), json!(cdn_num));
+                        dobj.insert("key".into(), json!(B64.encode(enc.keys)));
+                        dobj.insert("digest".into(), json!(B64.encode(enc.digest)));
+                    }
+                    proto_sticker = Some(signalservice::data_message::Sticker {
+                        pack_id: Some(st.pack_id),
+                        pack_key: Some(st.pack_key),
+                        sticker_id: Some(st.sticker_id),
+                        data: Some(ptr),
+                        emoji: st.emoji,
+                    });
+                }
+                Err(e) => {
+                    upload_err = Some(e);
+                }
+            }
+        }
+        let mut proto_contacts: Vec<signalservice::data_message::Contact> =
+            Vec::with_capacity(staged_contacts.len());
+        if upload_err.is_none() && !staged_contacts.is_empty() {
+            for (idx, sc) in staged_contacts.into_iter().enumerate() {
+                if !is_msg_still_sendable() {
+                    return Ok(None);
+                }
+                let uploaded_avatar = if let Some((av_staged, is_profile)) = sc.avatar {
+                    let enc = encrypt_attachment_v2(&av_staged.plaintext);
+                    match self.upload_attachment_to_cdn(&creds, &enc.ciphertext).await {
+                        Ok((cdn_num, cdn_key)) => {
+                            if let Some(aobj) = msg_obj
+                                .get_mut("contact")
+                                .and_then(Value::as_array_mut)
+                                .and_then(|a| a.get_mut(idx))
+                                .and_then(|c| c.get_mut("avatar"))
+                                .and_then(|av| av.get_mut("avatar"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                aobj.insert("cdnKey".into(), json!(cdn_key));
+                                aobj.insert("cdnNumber".into(), json!(cdn_num));
+                                aobj.insert("key".into(), json!(B64.encode(enc.keys)));
+                                aobj.insert("digest".into(), json!(B64.encode(enc.digest)));
+                            }
+                            Some(signalservice::data_message::contact::Avatar {
+                                avatar: Some(AttachmentPointer {
+                                    content_type: Some(av_staged.content_type),
+                                    key: Some(enc.keys.to_vec()),
+                                    size: Some(av_staged.plaintext.len() as u32),
+                                    digest: Some(enc.digest.to_vec()),
+                                    cdn_number: Some(cdn_num),
+                                    attachment_identifier: Some(
+                                        signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key),
+                                    ),
+                                    ..Default::default()
+                                }),
+                                is_profile: Some(is_profile),
+                            })
+                        }
+                        Err(e) => {
+                            upload_err = Some(e);
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
+                proto_contacts.push(json_contact_to_proto(&sc.contact_json, uploaded_avatar));
+            }
+        }
+        if upload_err.is_none()
+            && (!proto_atts.is_empty() || proto_sticker.is_some() || !proto_contacts.is_empty())
+        {
             // Persist CDN upload metadata ONLY IF the message was NOT deleted/erased while
             // uploading (prevents resurrecting a deleted/erased row — Round 18 H5)!
             if let Ok(db) = self.db.lock() {
@@ -8062,6 +8523,8 @@ impl SignalNet {
             profile_key: share_profile.then(|| creds.profile_key.clone()).flatten(),
             timestamp: Some(timestamp),
             quote: proto_quote,
+            contact: proto_contacts,
+            sticker: proto_sticker,
             ..Default::default()
         };
 
@@ -8468,6 +8931,14 @@ impl SignalNet {
             if crate::db::is_view_once_message_json(&m) {
                 return Err(core_err("View-once messages cannot be edited".into()));
             }
+            // Refuse to edit a partially downloaded or permanently truncated long message so we
+            // NEVER drop trailing spoilers or discard the rest of the body (Round 23 H4)!
+            if db.is_message_root_body_incomplete(message_id, Some(&m)) {
+                return Err(core_err(
+                    "Cannot edit this message until its full long-message text has finished downloading"
+                        .into(),
+                ));
+            }
             if m.get("contact")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty())
@@ -8533,23 +9004,7 @@ impl SignalNet {
                     .filter(|sid| !db.is_service_id_blocked(sid) && !db.is_service_id_unregistered(sid))
                     .collect()
             };
-            let quote = m.get("quote").and_then(|q| {
-                let qid = q.get("id").and_then(Value::as_u64)?;
-                let qa = q
-                    .get("authorAci")
-                    .or_else(|| q.get("authorUuid"))
-                    .and_then(Value::as_str)
-                    .map(normalize_service_id);
-                let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
-                let qranges = parse_body_ranges_json(q.get("bodyRanges"));
-                Some(signalservice::data_message::Quote {
-                    id: Some(qid),
-                    author_aci: qa,
-                    text: qtext,
-                    body_ranges: qranges,
-                    ..Default::default()
-                })
-            });
+            let quote = m.get("quote").and_then(json_quote_to_proto);
             let orig_exp = m
                 .get("expireTimer")
                 .and_then(Value::as_u64)
@@ -8782,6 +9237,7 @@ impl SignalNet {
                 db.shift_edit_history_attachment_indices(message_id)?;
                 db.prepare_edit_preview_attachments(message_id, is_first_edit, false)?;
                 db.prepare_edit_long_message_attachments(message_id, is_first_edit)?;
+                db.clear_root_long_message_truncated(message_id);
                 let u = db.update_message_json(message_id, &msg, false)?;
                 // Match Signal-Desktop: insert ONE row per edit using `conversationId`.
                 db.record_edited_message_row(message_id, conversation_id, now, 0)?;
@@ -9332,6 +9788,23 @@ impl SignalNet {
         let _ = self.require_auth_conn_for_creds(&creds).await?;
         if let Some((_, _, first_remote, _)) = delete_jobs.first() {
             if is_group {
+                let is_blocked_group = {
+                    let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                    let gid_opt = convo_raw
+                        .get("groupId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            decode_group_v2_master_key(&convo_raw)
+                                .and_then(|mk| derive_group_v2_id_b64(&mk).ok())
+                        });
+                    gid_opt
+                        .as_deref()
+                        .is_some_and(|gid| db.is_group_blocked(gid, Some(&cid)))
+                };
+                if is_blocked_group {
+                    return Err(core_err("Cannot send messages to a blocked group".into()));
+                }
                 check_group_v2_send_permission(&convo_raw, &creds.aci, first_remote)?;
             } else {
                 let has_eligible = {
@@ -9357,6 +9830,29 @@ impl SignalNet {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed while deleting message".into()));
+            }
+            // Re-verify Desktop `blocked-groups` / group send policy under the commit lock so a
+            // concurrent block synced across the `require_auth_conn_for_creds` await can NEVER
+            // erase locally while failing remote delivery (Round 23 H1)!
+            if is_group {
+                let fresh_convo = db.get_conversation_raw(&cid).unwrap_or_else(|| convo_raw.clone());
+                let gid_opt = fresh_convo
+                    .get("groupId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        decode_group_v2_master_key(&fresh_convo)
+                            .and_then(|mk| derive_group_v2_id_b64(&mk).ok())
+                    });
+                if gid_opt
+                    .as_deref()
+                    .is_some_and(|gid| db.is_group_blocked(gid, Some(&cid)))
+                {
+                    return Err(core_err("Cannot send messages to a blocked group".into()));
+                }
+                if let Some((_, _, first_remote, _)) = delete_jobs.first() {
+                    check_group_v2_send_permission(&fresh_convo, &creds.aci, first_remote)?;
+                }
             }
             let (updated_opt, erased_paths) = db.in_savepoint("aizu_delete_for_everyone_atomic", || {
                 self.purge_sent_content_with_db(&db, message_id);
@@ -10798,14 +11294,77 @@ impl SignalNet {
         Ok(updated)
     }
 
-    /// Forward an existing message (preserving body, BodyRanges/mentions, and original attachment filenames)
-    /// to `target_conversation_id`. Rejects view-once messages and validates attachment paths inside `attachments.noindex`.
+    /// Read a sticker or shared-contact avatar media blob from a normalized `AttachmentRecord`
+    /// or embedded JSON descriptor, decrypting local `attachments.noindex` files with `localKey`
+    /// or falling back to Signal CDN download when not yet cached locally (Round 23 M3).
+    async fn load_media_blob_from_rec_or_json(
+        &self,
+        att_root: &Path,
+        rec_opt: Option<&crate::db::AttachmentRecord>,
+        json_opt: Option<&Value>,
+    ) -> Result<Vec<u8>, CoreError> {
+        if let Some(rec) = rec_opt {
+            if let Some(ref rel) = rec.path
+                && let Some(full) = crate::crypto::safe_join_inside(att_root, rel)
+                && full.is_file()
+            {
+                return crate::crypto::read_local_attachment(
+                    &full,
+                    rec.local_key.as_deref(),
+                    rec.version,
+                    rec.declared_size.map(|s| s as usize),
+                )
+                .map_err(|e| core_err(format!("read local media blob: {e}")));
+            }
+            if rec.cdn_key.is_some() && rec.key_b64.is_some() {
+                return self.download_attachment(rec).await;
+            }
+        }
+        if let Some(v) = json_opt.filter(|v| v.is_object()) {
+            if let Some(rel) = v.get("path").and_then(Value::as_str).filter(|s| !s.is_empty())
+                && let Some(full) = crate::crypto::safe_join_inside(att_root, rel)
+                && full.is_file()
+            {
+                let local_key = v.get("localKey").and_then(Value::as_str);
+                let version = v.get("version").and_then(Value::as_u64).map(|x| x as u32);
+                let size = v
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| s > 0)
+                    .map(|s| s as usize);
+                return crate::crypto::read_local_attachment(&full, local_key, version, size)
+                    .map_err(|e| core_err(format!("read local media blob: {e}")));
+            }
+            if let Some(ptr) = json_to_attachment_pointer(v) {
+                return self
+                    .download_attachment_pointer_bounded(&ptr, 10 * 1024 * 1024)
+                    .await;
+            }
+        }
+        Err(core_err("Media blob missing both local path and CDN pointer".into()))
+    }
+
+    /// Forward an existing message (preserving body, BodyRanges/mentions, stickers, shared contacts,
+    /// and original attachment filenames) to `target_conversation_id`. Rejects view-once messages
+    /// and validates attachment paths inside `attachments.noindex`.
     pub async fn forward_message(
         &self,
         source_message_id: &str,
         target_conversation_id: &str,
     ) -> Result<Option<WireMessage>, CoreError> {
-        let (mut body, proto_body_ranges, att_records, att_root, profile_dir, temp_media_dir, long_body_info) = {
+        let (
+            mut body,
+            proto_body_ranges,
+            att_records,
+            att_root,
+            profile_dir,
+            temp_media_dir,
+            long_body_info,
+            sticker_val,
+            sticker_norm_rec,
+            contacts_val,
+            contact_norm_recs,
+        ) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             let msg = db
                 .get_message_raw(source_message_id)
@@ -10826,6 +11385,20 @@ impl SignalNet {
             }
             let body = msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
             let proto_ranges = parse_body_ranges_json(msg.get("bodyRanges"));
+            let sticker_val = msg.get("sticker").filter(|v| v.is_object()).cloned();
+            let sticker_norm_rec = sticker_val
+                .as_ref()
+                .and_then(|_| db.load_typed_attachment_records(source_message_id, "sticker").remove(&0));
+            let contacts_val = msg
+                .get("contact")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .cloned();
+            let contact_norm_recs = if contacts_val.is_some() {
+                db.load_typed_attachment_records(source_message_id, "contact")
+            } else {
+                HashMap::new()
+            };
             // Read ALL attachments from normalized `message_attachments` first (with JSON fallback)
             // so Signal-Desktop-normalized messages never silently lose attachments on forward!
             let recs = db.get_all_attachment_records(source_message_id);
@@ -10864,8 +11437,144 @@ impl SignalNet {
                 db.profile_dir().to_path_buf(),
                 db.temp_attachment_dir(),
                 long_info,
+                sticker_val,
+                sticker_norm_rec,
+                contacts_val,
+                contact_norm_recs,
             )
         };
+
+        // Match Signal-Desktop `maybeForwardMessages.preload.ts:120-163` (Round 23 M3):
+        // explicitly preserve stickers and shared contacts instead of dropping them into an empty DM!
+        if let Some(st_val) = sticker_val {
+            let pack_id = st_val
+                .get("packId")
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| hex::decode(s.trim()).ok())
+                        .or_else(|| decode_bytes_value(v))
+                })
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| core_err("Sticker is missing packId and cannot be forwarded".into()))?;
+            let pack_key = st_val
+                .get("packKey")
+                .and_then(|v| {
+                    decode_bytes_value(v).or_else(|| v.as_str().and_then(|s| hex::decode(s.trim()).ok()))
+                })
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| core_err("Sticker is missing packKey and cannot be forwarded".into()))?;
+            let sticker_id = st_val
+                .get("stickerId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| core_err("Sticker is missing stickerId and cannot be forwarded".into()))?
+                as u32;
+            let emoji = st_val
+                .get("emoji")
+                .or_else(|| st_val.get("data").and_then(|d| d.get("emoji")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let data_val = st_val.get("data");
+            let width = data_val
+                .and_then(|d| d.get("width"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let height = data_val
+                .and_then(|d| d.get("height"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let content_type = sticker_norm_rec
+                .as_ref()
+                .map(|r| r.content_type.clone())
+                .or_else(|| {
+                    data_val
+                        .and_then(|d| d.get("contentType"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "image/webp".into());
+            let bytes = self
+                .load_media_blob_from_rec_or_json(&att_root, sticker_norm_rec.as_ref(), data_val)
+                .await
+                .map_err(|e| core_err(format!("Sticker data unavailable for forwarding: {e}")))?;
+            let outbound_sticker = OutboundSticker {
+                pack_id,
+                pack_key,
+                sticker_id,
+                emoji,
+                content_type,
+                width,
+                height,
+                bytes,
+            };
+            let persisted = self
+                .persist_outgoing_message_locally_with_rich(
+                    target_conversation_id,
+                    "",
+                    None,
+                    &[],
+                    &[],
+                    Some(Vec::new()),
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(outbound_sticker),
+                    Vec::new(),
+                )
+                .await?;
+            return self.transmit_persisted_outgoing_message(persisted).await;
+        }
+
+        if let Some(contacts) = contacts_val {
+            let mut outbound_contacts: Vec<OutboundContact> = Vec::with_capacity(contacts.len());
+            for (idx, c) in contacts.into_iter().enumerate() {
+                let norm_rec = contact_norm_recs.get(&idx);
+                let av_wrapper = c.get("avatar");
+                let is_profile = av_wrapper
+                    .and_then(|a| a.get("isProfile"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let av_json = av_wrapper.and_then(|a| a.get("avatar"));
+                let av_ct = norm_rec
+                    .map(|r| r.content_type.clone())
+                    .or_else(|| {
+                        av_json
+                            .and_then(|a| a.get("contentType"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| "image/jpeg".into());
+                let avatar = if norm_rec.is_some() || av_json.is_some_and(|v| v.is_object()) {
+                    self.load_media_blob_from_rec_or_json(&att_root, norm_rec, av_json)
+                        .await
+                        .ok()
+                        .map(|bytes| (bytes, av_ct, is_profile))
+                } else {
+                    None
+                };
+                outbound_contacts.push(OutboundContact {
+                    contact_json: c,
+                    avatar,
+                });
+            }
+            let persisted = self
+                .persist_outgoing_message_locally_with_rich(
+                    target_conversation_id,
+                    "",
+                    None,
+                    &[],
+                    &[],
+                    Some(Vec::new()),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    outbound_contacts,
+                )
+                .await?;
+            return self.transmit_persisted_outgoing_message(persisted).await;
+        }
 
         if let Some((lb, is_unfetchable)) = long_body_info {
             let local_key = lb.get("localKey").and_then(Value::as_str);
@@ -10973,6 +11682,10 @@ impl SignalNet {
                 draft_attachment_id: None,
             });
             temp_files.push(tf);
+        }
+
+        if body.is_empty() && outbound_atts.is_empty() {
+            return Err(core_err("This message has no forwardable content".into()));
         }
 
         // Persist & encrypt into `attachments.noindex` FIRST, immediately dropping plaintext
@@ -11101,6 +11814,10 @@ impl SignalNet {
             live_eligible_sids,
             already_sent_to,
             already_delivered_outcomes,
+            retry_sticker_val,
+            retry_sticker_norm,
+            retry_contacts_val,
+            retry_contact_norms,
         ) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
@@ -11141,25 +11858,8 @@ impl SignalNet {
             let body = msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
             let proto_ranges = parse_body_ranges_json(msg.get("bodyRanges"));
             // Reconstruct Quote directly from the stored quote JSON so edited/expired quoted
-            // targets never alter or drop the original quote!
-            let proto_quote = msg.get("quote").and_then(|q| {
-                let qid = q.get("id").and_then(Value::as_u64)?;
-                let qauthor = q
-                    .get("authorAci")
-                    .or_else(|| q.get("authorUuid"))
-                    .or_else(|| q.get("author"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
-                let qranges = parse_body_ranges_json(q.get("bodyRanges"));
-                Some(signalservice::data_message::Quote {
-                    id: Some(qid),
-                    author_aci: qauthor,
-                    text: qtext,
-                    body_ranges: qranges,
-                    ..Default::default()
-                })
-            });
+            // targets never alter or drop the original quote (preserving attachment descriptors, R23 M4)!
+            let proto_quote = msg.get("quote").and_then(json_quote_to_proto);
             let orig_ts = msg
                 .get("sent_at")
                 .or_else(|| msg.get("timestamp"))
@@ -11333,6 +12033,20 @@ impl SignalNet {
                     (sid, is_unid)
                 })
                 .collect();
+            let retry_sticker_val = msg.get("sticker").filter(|v| v.is_object()).cloned();
+            let retry_sticker_norm = retry_sticker_val
+                .as_ref()
+                .and_then(|_| db.load_typed_attachment_records(message_id, "sticker").remove(&0));
+            let retry_contacts_val = msg
+                .get("contact")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .cloned();
+            let retry_contact_norms = if retry_contacts_val.is_some() {
+                db.load_typed_attachment_records(message_id, "contact")
+            } else {
+                HashMap::new()
+            };
             (
                 cid,
                 convo_raw,
@@ -11351,6 +12065,10 @@ impl SignalNet {
                 live_eligible_sids,
                 already_sent_to,
                 already_delivered_outcomes,
+                retry_sticker_val,
+                retry_sticker_norm,
+                retry_contacts_val,
+                retry_contact_norms,
             )
         };
 
@@ -11363,6 +12081,11 @@ impl SignalNet {
                 if let Some(obj) = raw.as_object_mut() {
                     obj.remove("errors");
                     obj.insert("sent".into(), json!(false));
+                    if is_view_once {
+                        // Mark view-once retry explicitly so a crash while awaiting linked-device
+                        // sync on a sync-only retry ALWAYS recovers to Retry on restart (R23 H3)!
+                        obj.insert("aizuPendingViewOnceSync".into(), json!(true));
+                    }
                 }
                 if let Ok(w) = db.update_message_json(message_id, &raw, false) {
                     self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(w));
@@ -11536,6 +12259,148 @@ impl SignalNet {
             return Ok(None);
         }
 
+        // Also recover & upload sticker or shared-contact payloads on retry (Round 23 M3) so
+        // retrying a failed forwarded sticker or shared contact never sends an empty DataMessage!
+        let mut retry_proto_sticker: Option<signalservice::data_message::Sticker> = None;
+        if prep_err.is_none()
+            && let Some(ref st_val) = retry_sticker_val
+        {
+            if !is_still_retryable()? {
+                if let Ok(db) = self.db.lock() {
+                    self.purge_sent_content_with_db(&db, message_id);
+                }
+                return Ok(None);
+            }
+            let pack_id = st_val.get("packId").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| hex::decode(s.trim()).ok())
+                    .or_else(|| decode_bytes_value(v))
+            });
+            let pack_key = st_val.get("packKey").and_then(|v| {
+                decode_bytes_value(v).or_else(|| v.as_str().and_then(|s| hex::decode(s.trim()).ok()))
+            });
+            let sticker_id = st_val.get("stickerId").and_then(Value::as_u64).map(|v| v as u32);
+            let emoji = st_val
+                .get("emoji")
+                .or_else(|| st_val.get("data").and_then(|d| d.get("emoji")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let data_val = st_val.get("data");
+            let ct = retry_sticker_norm
+                .as_ref()
+                .map(|r| r.content_type.clone())
+                .or_else(|| {
+                    data_val
+                        .and_then(|d| d.get("contentType"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "image/webp".into());
+            match (pack_id, pack_key, sticker_id) {
+                (Some(pid), Some(pkey), Some(sid)) => {
+                    match self
+                        .load_media_blob_from_rec_or_json(&att_root, retry_sticker_norm.as_ref(), data_val)
+                        .await
+                    {
+                        Ok(bytes) => {
+                            let enc = encrypt_attachment_v2(&bytes);
+                            match self.upload_attachment_to_cdn(&creds, &enc.ciphertext).await {
+                                Ok((cdn_num, cdn_key)) => {
+                                    retry_proto_sticker = Some(signalservice::data_message::Sticker {
+                                        pack_id: Some(pid),
+                                        pack_key: Some(pkey),
+                                        sticker_id: Some(sid),
+                                        data: Some(AttachmentPointer {
+                                            content_type: Some(ct),
+                                            key: Some(enc.keys.to_vec()),
+                                            size: Some(bytes.len() as u32),
+                                            digest: Some(enc.digest.to_vec()),
+                                            width: data_val.and_then(|d| d.get("width")).and_then(Value::as_u64).map(|v| v as u32),
+                                            height: data_val.and_then(|d| d.get("height")).and_then(Value::as_u64).map(|v| v as u32),
+                                            cdn_number: Some(cdn_num),
+                                            attachment_identifier: Some(
+                                                signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key),
+                                            ),
+                                            ..Default::default()
+                                        }),
+                                        emoji,
+                                    });
+                                }
+                                Err(e) => prep_err = Some(e),
+                            }
+                        }
+                        Err(e) => prep_err = Some(e),
+                    }
+                }
+                _ => {
+                    prep_err = Some(core_err("Sticker metadata incomplete for retry".into()));
+                }
+            }
+        }
+        let mut retry_proto_contacts: Vec<signalservice::data_message::Contact> = Vec::new();
+        if prep_err.is_none()
+            && let Some(ref contacts) = retry_contacts_val
+        {
+            for (idx, c) in contacts.iter().enumerate() {
+                if !is_still_retryable()? {
+                    if let Ok(db) = self.db.lock() {
+                        self.purge_sent_content_with_db(&db, message_id);
+                    }
+                    return Ok(None);
+                }
+                let norm_rec = retry_contact_norms.get(&idx);
+                let av_wrapper = c.get("avatar");
+                let is_profile = av_wrapper
+                    .and_then(|a| a.get("isProfile"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let av_json = av_wrapper.and_then(|a| a.get("avatar"));
+                let av_ct = norm_rec
+                    .map(|r| r.content_type.clone())
+                    .or_else(|| {
+                        av_json
+                            .and_then(|a| a.get("contentType"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| "image/jpeg".into());
+                let uploaded_av = if norm_rec.is_some() || av_json.is_some_and(|v| v.is_object()) {
+                    match self
+                        .load_media_blob_from_rec_or_json(&att_root, norm_rec, av_json)
+                        .await
+                    {
+                        Ok(bytes) => {
+                            let enc = encrypt_attachment_v2(&bytes);
+                            match self.upload_attachment_to_cdn(&creds, &enc.ciphertext).await {
+                                Ok((cdn_num, cdn_key)) => Some(signalservice::data_message::contact::Avatar {
+                                    avatar: Some(AttachmentPointer {
+                                        content_type: Some(av_ct),
+                                        key: Some(enc.keys.to_vec()),
+                                        size: Some(bytes.len() as u32),
+                                        digest: Some(enc.digest.to_vec()),
+                                        cdn_number: Some(cdn_num),
+                                        attachment_identifier: Some(
+                                            signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key),
+                                        ),
+                                        ..Default::default()
+                                    }),
+                                    is_profile: Some(is_profile),
+                                }),
+                                Err(e) => {
+                                    prep_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                retry_proto_contacts.push(json_contact_to_proto(c, uploaded_av));
+            }
+        }
+
         let share_profile = convo_raw
             .get("profileSharing")
             .and_then(Value::as_bool)
@@ -11549,6 +12414,8 @@ impl SignalNet {
             profile_key: share_profile.then(|| creds.profile_key.clone()).flatten(),
             timestamp: Some(orig_timestamp),
             quote: proto_quote,
+            contact: retry_proto_contacts,
+            sticker: retry_proto_sticker,
             is_view_once: is_view_once.then_some(true),
             ..Default::default()
         };
@@ -11966,24 +12833,7 @@ impl SignalNet {
             }
             let body = msg.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
             let proto_ranges = parse_body_ranges_json(msg.get("bodyRanges"));
-            let proto_quote = msg.get("quote").and_then(|q| {
-                let qid = q.get("id").and_then(Value::as_u64)?;
-                let qauthor = q
-                    .get("authorAci")
-                    .or_else(|| q.get("authorUuid"))
-                    .or_else(|| q.get("author"))
-                    .and_then(Value::as_str)
-                    .map(normalize_service_id);
-                let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
-                let qranges = parse_body_ranges_json(q.get("bodyRanges"));
-                Some(signalservice::data_message::Quote {
-                    id: Some(qid),
-                    author_aci: qauthor,
-                    text: qtext,
-                    body_ranges: qranges,
-                    ..Default::default()
-                })
-            });
+            let proto_quote = msg.get("quote").and_then(json_quote_to_proto);
             let expire_timer = msg
                 .get("expireTimer")
                 .and_then(Value::as_u64)
@@ -16853,10 +17703,23 @@ fn apply_edit_to_existing_message(
     // is preserved in `edited_rev["bodyAttachment"]` (and root `msg["bodyAttachment"]` when latest)
     // rather than lost!
     let (edit_body_att_ptr, _) = partition_body_and_normal_attachments(dm.attachments);
+    let mut edit_body_perm_failed = false;
     let edit_body_att_json = edit_body_att_ptr
         .filter(|p| p.size.is_none_or(|s| (s as usize) <= SignalNet::MAX_LONG_BODY_BYTES))
-        .map(|p| attachment_pointer_to_json(&p));
-    let edit_has_pending_body_att = edit_body_att_json.is_some();
+        .map(|p| {
+            let is_perm = p.caption.as_deref() == Some("__aizu_perm_failed__");
+            let mut j = attachment_pointer_to_json(&p);
+            if is_perm {
+                edit_body_perm_failed = true;
+                if let Some(obj) = j.as_object_mut() {
+                    obj.insert("pending".into(), json!(false));
+                    obj.insert("aizuPermanentFailure".into(), json!(true));
+                    obj.remove("caption");
+                }
+            }
+            j
+        });
+    let edit_has_pending_body_att = edit_body_att_json.is_some() && !edit_body_perm_failed;
 
     let new_body = dm.body.unwrap_or_default();
     let new_ranges = Value::Array(proto_body_ranges_to_json(&dm.body_ranges));
@@ -17079,6 +17942,13 @@ fn apply_edit_to_existing_message(
         db.shift_edit_history_attachment_indices_from(mid, 0)?;
         db.prepare_edit_preview_attachments(mid, is_first_edit, keep_root_preview)?;
         db.prepare_edit_long_message_attachments(mid, is_first_edit)?;
+        // A newer edit replaced the root revision: clear any stale `__root_truncated__` marker
+        // from an earlier truncated revision (Round 23 M2), and mark `__root_truncated__` ONLY
+        // if THIS new root revision itself suffered permanent long-body failure (Round 23 M1)!
+        db.clear_root_long_message_truncated(mid);
+        if edit_body_perm_failed {
+            db.mark_root_long_message_truncated(mid, &creds.aci);
+        }
     } else {
         // Delayed middle-revision edit reordered `editHistory`: shift normalized rows at
         // `editHistoryIndex >= inserted_idx` up by +1 so older revisions stay aligned!
@@ -17797,10 +18667,224 @@ fn decode_group_v2_master_key(convo_raw: &Value) -> Option<[u8; 32]> {
     crate::db::decode_fixed_bytes::<32>(mk_val)
 }
 
-/// Match Signal-Desktop `copyQuote.preload.ts:69-150` + `getQuoteBodyText.std.ts:22` (Round 22 H10):
-/// when an incoming reply quotes a message stored locally in `conversation_id`, copy the local
-/// original revision's authoritative `body` & `bodyRanges` (and respect view-once / erased state)
-/// instead of trusting sender-supplied quote text or omitted spoiler ranges!
+fn json_contact_to_proto(
+    c: &Value,
+    avatar: Option<signalservice::data_message::contact::Avatar>,
+) -> signalservice::data_message::Contact {
+    let str_opt = |obj: &Value, key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let phone_or_email_type = |v: Option<&Value>| -> Option<i32> {
+        let val = v?;
+        if let Some(n) = val.as_i64() {
+            return Some(n as i32);
+        }
+        match val.as_str()?.to_ascii_uppercase().as_str() {
+            "HOME" => Some(1),
+            "MOBILE" => Some(2),
+            "WORK" => Some(3),
+            "CUSTOM" => Some(4),
+            _ => None,
+        }
+    };
+    let postal_type = |v: Option<&Value>| -> Option<i32> {
+        let val = v?;
+        if let Some(n) = val.as_i64() {
+            return Some(n as i32);
+        }
+        match val.as_str()?.to_ascii_uppercase().as_str() {
+            "HOME" => Some(1),
+            "WORK" => Some(2),
+            "CUSTOM" => Some(3),
+            _ => None,
+        }
+    };
+    let name = c.get("name").filter(|v| v.is_object()).map(|n| {
+        let given = str_opt(n, "givenName").or_else(|| {
+            let has_parts = str_opt(n, "familyName").is_some()
+                || str_opt(n, "nickname").is_some()
+                || str_opt(n, "prefix").is_some()
+                || str_opt(n, "middleName").is_some()
+                || str_opt(n, "suffix").is_some();
+            if has_parts {
+                None
+            } else {
+                str_opt(n, "displayName")
+            }
+        });
+        signalservice::data_message::contact::Name {
+            given_name: given,
+            family_name: str_opt(n, "familyName"),
+            prefix: str_opt(n, "prefix"),
+            suffix: str_opt(n, "suffix"),
+            middle_name: str_opt(n, "middleName"),
+            nickname: str_opt(n, "nickname"),
+        }
+    });
+    let number: Vec<signalservice::data_message::contact::Phone> = c
+        .get("number")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| signalservice::data_message::contact::Phone {
+                    value: str_opt(p, "value"),
+                    r#type: phone_or_email_type(p.get("type")),
+                    label: str_opt(p, "label"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let email: Vec<signalservice::data_message::contact::Email> = c
+        .get("email")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|e| signalservice::data_message::contact::Email {
+                    value: str_opt(e, "value"),
+                    r#type: phone_or_email_type(e.get("type")),
+                    label: str_opt(e, "label"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let address: Vec<signalservice::data_message::contact::PostalAddress> = c
+        .get("address")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|a| signalservice::data_message::contact::PostalAddress {
+                    r#type: postal_type(a.get("type")),
+                    label: str_opt(a, "label"),
+                    street: str_opt(a, "street"),
+                    pobox: str_opt(a, "pobox"),
+                    neighborhood: str_opt(a, "neighborhood"),
+                    city: str_opt(a, "city"),
+                    region: str_opt(a, "region"),
+                    postcode: str_opt(a, "postcode"),
+                    country: str_opt(a, "country"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    signalservice::data_message::Contact {
+        name,
+        number,
+        email,
+        address,
+        avatar,
+        organization: str_opt(c, "organization"),
+        ..Default::default()
+    }
+}
+
+/// Extract `(contentType, fileName)` quote attachment descriptors from a locally stored message
+/// (excluding `text/x-signal-plain` long-message attachments per Desktop `Quote.dom.tsx:117`,
+/// Round 23 M4).
+fn extract_quoted_attachments_from_local(
+    db: &SignalDb,
+    message_id: &str,
+    msg: &Value,
+) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = db
+        .get_all_attachment_records(message_id)
+        .into_iter()
+        .filter(|rec| !rec.content_type.eq_ignore_ascii_case("text/x-signal-plain"))
+        .map(|rec| (rec.content_type, rec.file_name))
+        .collect();
+    if out.is_empty()
+        && let Some(st) = msg.get("sticker").filter(|v| v.is_object())
+    {
+        let ct = st
+            .get("data")
+            .and_then(|d| d.get("contentType"))
+            .and_then(Value::as_str)
+            .unwrap_or("image/webp")
+            .to_owned();
+        out.push((ct, None));
+    }
+    out
+}
+
+fn build_quote_attachment_descriptors(
+    items: &[(String, Option<String>)],
+) -> (Vec<signalservice::data_message::quote::QuotedAttachment>, Vec<Value>) {
+    let mut proto_atts = Vec::with_capacity(items.len());
+    let mut db_atts = Vec::with_capacity(items.len());
+    for (ct, fname) in items {
+        if ct.eq_ignore_ascii_case("text/x-signal-plain") {
+            continue;
+        }
+        proto_atts.push(signalservice::data_message::quote::QuotedAttachment {
+            content_type: Some(ct.clone()),
+            file_name: fname.clone(),
+            thumbnail: None,
+        });
+        let mut obj = serde_json::Map::new();
+        obj.insert("contentType".into(), Value::String(ct.clone()));
+        if let Some(name) = fname {
+            obj.insert("fileName".into(), Value::String(name.clone()));
+        }
+        db_atts.push(Value::Object(obj));
+    }
+    (proto_atts, db_atts)
+}
+
+fn json_quote_to_proto(q: &Value) -> Option<signalservice::data_message::Quote> {
+    let qid = q.get("id").and_then(Value::as_u64)?;
+    let qauthor = q
+        .get("authorAci")
+        .or_else(|| q.get("authorUuid"))
+        .or_else(|| q.get("author"))
+        .and_then(Value::as_str)
+        .map(normalize_service_id);
+    let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
+    let qranges = parse_body_ranges_json(q.get("bodyRanges"));
+    let qatts: Vec<signalservice::data_message::quote::QuotedAttachment> = q
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let ct = a
+                        .get("contentType")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("text/x-signal-plain"))
+                        .map(ToOwned::to_owned);
+                    let fname = a
+                        .get("fileName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    if ct.is_none() && fname.is_none() {
+                        return None;
+                    }
+                    Some(signalservice::data_message::quote::QuotedAttachment {
+                        content_type: ct,
+                        file_name: fname,
+                        thumbnail: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(signalservice::data_message::Quote {
+        id: Some(qid),
+        author_aci: qauthor,
+        text: qtext,
+        attachments: qatts,
+        body_ranges: qranges,
+        ..Default::default()
+    })
+}
+
+/// Match Signal-Desktop `copyQuote.preload.ts:69-150` + `getQuoteBodyText.std.ts:22` (Round 22 H10 /
+/// Round 23 M4): when an incoming reply quotes a message stored locally in `conversation_id`, copy
+/// the local original revision's authoritative `body`, `bodyRanges`, and attachment descriptors
+/// (and respect view-once / erased state) instead of trusting sender-supplied quote text or
+/// discarding attachment descriptors!
 fn resolve_incoming_quote_json(
     db: &SignalDb,
     creds: &AccountCredentials,
@@ -17810,11 +18894,32 @@ fn resolve_incoming_quote_json(
     let qid = q.id.unwrap_or(0);
     let qa = extract_service_id(q.author_aci.as_deref(), q.author_aci_binary.as_deref());
     let wire_ranges = proto_body_ranges_to_json(&q.body_ranges);
+    let wire_q_atts: Vec<Value> = q
+        .attachments
+        .into_iter()
+        .filter_map(|a| {
+            let ct = a
+                .content_type
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("text/x-signal-plain"));
+            let fname = a.file_name.filter(|s| !s.is_empty());
+            if ct.is_none() && fname.is_none() {
+                return None;
+            }
+            let mut obj = serde_json::Map::new();
+            if let Some(c) = ct {
+                obj.insert("contentType".into(), Value::String(c));
+            }
+            if let Some(n) = fname {
+                obj.insert("fileName".into(), Value::String(n));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
     let mut qv = json!({
         "id": qid,
         "authorAci": qa,
         "text": q.text.unwrap_or_default(),
-        "attachments": [],
+        "attachments": Value::Array(wire_q_atts),
     });
     if !wire_ranges.is_empty() {
         qv["bodyRanges"] = Value::Array(wire_ranges);
@@ -17831,12 +18936,12 @@ fn resolve_incoming_quote_json(
             Some(author_str.as_str()),
             is_self_author,
         )
-        .and_then(|mid| db.get_message_raw(&mid))
+        .and_then(|mid| db.get_message_raw(&mid).map(|raw| (mid, raw)))
     } else {
         None
     };
 
-    let Some(orig) = local_orig else {
+    let Some((orig_mid, orig)) = local_orig else {
         qv["referencedMessageNotFound"] = json!(true);
         return qv;
     };
@@ -17845,6 +18950,7 @@ fn resolve_incoming_quote_json(
     if crate::db::is_view_once_message_json(&orig) {
         qv["isViewOnce"] = json!(true);
         qv["text"] = Value::String(String::new());
+        qv["attachments"] = json!([]);
         if let Some(obj) = qv.as_object_mut() {
             obj.remove("bodyRanges");
         }
@@ -17857,6 +18963,7 @@ fn resolve_incoming_quote_json(
         || orig.get("isErased").and_then(Value::as_bool).unwrap_or(false)
     {
         qv["text"] = Value::String(String::new());
+        qv["attachments"] = json!([]);
         if let Some(obj) = qv.as_object_mut() {
             obj.remove("bodyRanges");
         }
@@ -17880,7 +18987,10 @@ fn resolve_incoming_quote_json(
         (orig.get("body").and_then(Value::as_str), orig.get("bodyRanges"))
     };
 
+    let local_atts = extract_quoted_attachments_from_local(db, &orig_mid, &orig);
+    let (_, db_q_atts) = build_quote_attachment_descriptors(&local_atts);
     qv["text"] = Value::String(auth_body.unwrap_or("").to_owned());
+    qv["attachments"] = Value::Array(db_q_atts);
     if let Some(obj) = qv.as_object_mut() {
         if let Some(br) = auth_ranges.filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
             obj.insert("bodyRanges".into(), br.clone());
@@ -22794,6 +23904,371 @@ mod tests {
         assert!(
             self_only.iter().any(|r| r.message_id == "m-self-sent-ok"),
             "self-sync drain must not be starved behind 20 delete_remote:* rows"
+        );
+    }
+
+    #[test]
+    fn round23_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = aizu_keyring::os_crypt::SecretHexKey::generate();
+        let db = SignalDb::open(dir.path(), &key).unwrap();
+        let our_aci = "11111111-1111-4111-8111-111111111111";
+        let alice_aci = "22222222-2222-4222-8222-222222222222";
+        let bob_aci = "33333333-3333-4333-8333-333333333333";
+        let carol_aci = "44444444-4444-4444-8444-444444444444";
+        db.put_item("uuid_id", &json!(format!("{our_aci}.2"))).unwrap();
+        let alice_cid = db.ensure_direct_conversation(alice_aci, Some("Alice")).unwrap();
+        let fake_creds = AccountCredentials {
+            aci: our_aci.into(),
+            device_id: 2,
+            pni: None,
+            e164: None,
+            password: "p".into(),
+            profile_key: None,
+            sender_certificate: None,
+            aci_identity_pub: Vec::new(),
+            aci_identity_priv: Vec::new(),
+            aci_registration_id: 1,
+            pni_identity_pub: None,
+            pni_identity_priv: None,
+            pni_registration_id: None,
+        };
+
+        // 1. Round 23 C2: `acquire_fresh_profile_init_lock` prevents concurrent fresh-profile init!
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let lock1 = crate::db::acquire_fresh_profile_init_lock(fresh_dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(
+                crate::db::acquire_fresh_profile_init_lock(fresh_dir.path()).is_err(),
+                "second concurrent fresh-profile creator must fail exclusive flock"
+            );
+        }
+        drop(lock1);
+        let _lock2 = crate::db::acquire_fresh_profile_init_lock(fresh_dir.path()).unwrap();
+
+        // 2. Round 23 H2: 20 older `verified:*` rows must NOT starve `delete_remote:*` rows!
+        for i in 0..20 {
+            let _ = db
+                .record_pending_sync_transcript(
+                    our_aci,
+                    &format!("verified:00000000-0000-4000-8000-{i:012}"),
+                    1000 + i as u64,
+                    false,
+                    false,
+                    &[1],
+                )
+                .unwrap();
+        }
+        let _ = db
+            .record_pending_sync_transcript(
+                our_aci,
+                &format!("delete_remote:55555:{alice_cid}"),
+                9999,
+                false,
+                false,
+                &[2],
+            )
+            .unwrap();
+        let remote_dels = db.list_pending_remote_delete_transcripts(our_aci, 16);
+        assert!(
+            remote_dels
+                .iter()
+                .any(|r| r.message_id == format!("delete_remote:55555:{alice_cid}")),
+            "delete_remote:* must not be starved behind 20 deferred verified:* rows"
+        );
+
+        // 3. Round 23 H3: Crashing during a sync-only view-once retry MUST recover to Retryable!
+        let vo_id = "m-r23-vo-sync-crash";
+        db.save_message(
+            &json!({
+                "id": vo_id,
+                "conversationId": alice_cid,
+                "type": "outgoing",
+                "sent_at": 100_000,
+                "received_at": 100_000,
+                "isViewOnce": true,
+                "sent": false,
+                "sent_to": [alice_aci],
+                "sendStateByConversationId": {
+                    alice_cid.clone(): { "status": "Sent", "updatedAt": 100_000 }
+                },
+                "aizuPendingViewOnceSync": true,
+                "attachments": [{ "contentType": "image/jpeg", "path": "aa/vo.bin" }],
+            }),
+            false,
+        )
+        .unwrap();
+        let vo_before = db.get_message_by_id(vo_id).unwrap().unwrap();
+        assert_eq!(vo_before.status, Some(aizu_protocol::MessageStatus::Sending));
+        let rec_count = db.mark_interrupted_sending_messages_as_failed(0).unwrap();
+        assert!(rec_count >= 1);
+        let vo_after = db.get_message_by_id(vo_id).unwrap().unwrap();
+        assert_eq!(
+            vo_after.status,
+            Some(aizu_protocol::MessageStatus::Error),
+            "sync-only view-once crash must recover to Error so Retry remains available"
+        );
+        assert!(vo_after.error_text.is_some());
+
+        // 4. Round 23 H6: Later Desktop `profile-change` notice must NOT block preview update/clear!
+        let ts_h6 = now_ms().saturating_add(5000);
+        let m_h6 = "m-r23-h6-vis";
+        db.save_message(
+            &json!({
+                "id": m_h6,
+                "conversationId": alice_cid,
+                "type": "incoming",
+                "sourceServiceId": alice_aci,
+                "sent_at": ts_h6,
+                "received_at": ts_h6,
+                "body": "cleartext secret",
+            }),
+            false,
+        )
+        .unwrap();
+        db.save_message(
+            &json!({
+                "id": "m-r23-h6-profile-change",
+                "conversationId": alice_cid,
+                "type": "profile-change",
+                "sent_at": ts_h6 + 50,
+                "received_at": ts_h6 + 50,
+                "body": "",
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_conversation(&alice_cid, false).unwrap().last_message.as_deref(),
+            Some("cleartext secret"),
+            "profile-change must not overwrite sidebar preview"
+        );
+        // Edit `m_h6` to wrap "secret" in a spoiler -> preview MUST update despite newer profile-change!
+        let mut h6_edit = db.get_message_raw(m_h6).unwrap();
+        h6_edit["bodyRanges"] = json!([{ "start": 10, "length": 6, "style": 3 }]);
+        db.update_message_json(m_h6, &h6_edit, false).unwrap();
+        assert_eq!(
+            db.get_conversation(&alice_cid, false).unwrap().last_message.as_deref(),
+            Some("cleartext ■■■■"),
+            "editing latest preview message must mask spoiler despite newer profile-change"
+        );
+        // Erase `m_h6` -> preview MUST clear despite newer profile-change!
+        let _ = db
+            .erase_message_contents(m_h6, false, &[("deletedForEveryone", json!(true))])
+            .unwrap();
+        assert_eq!(
+            db.get_conversation(&alice_cid, false).unwrap().last_message.as_deref(),
+            Some(""),
+            "erasing latest preview message must clear sidebar preview despite newer profile-change"
+        );
+
+        // 5. Round 23 H4 + M1 + M2: Permanent long-body edit marks `__root_truncated__` &
+        //    `body_incomplete`, AND a subsequent complete short edit clears both!
+        let m_edit_long = "m-r23-long-edit";
+        let ts_le = ts_h6 + 1000;
+        db.save_message(
+            &json!({
+                "id": m_edit_long,
+                "conversationId": alice_cid,
+                "type": "outgoing",
+                "sent_at": ts_le,
+                "received_at": ts_le,
+                "sent": true,
+                "body": "original complete text",
+            }),
+            false,
+        )
+        .unwrap();
+        let perm_fail_edit_dm = DataMessage {
+            body: Some("truncated prefix...".into()),
+            attachments: vec![AttachmentPointer {
+                content_type: Some("text/x-signal-plain".into()),
+                caption: Some("__aizu_perm_failed__".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = apply_edit_to_existing_message(
+            &db,
+            &fake_creds,
+            &alice_cid,
+            m_edit_long,
+            None,
+            perm_fail_edit_dm,
+            ts_le,
+            ts_le + 100,
+            ts_le + 100,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(db.is_root_long_message_truncated(m_edit_long));
+        assert!(db.is_message_root_body_incomplete(m_edit_long, None));
+        assert!(db.get_message_by_id(m_edit_long).unwrap().unwrap().body_incomplete);
+
+        // Now apply a complete newer short edit -> MUST clear `__root_truncated__` & `body_incomplete`!
+        let complete_edit_dm = DataMessage {
+            body: Some("complete revised text".into()),
+            ..Default::default()
+        };
+        let _ = apply_edit_to_existing_message(
+            &db,
+            &fake_creds,
+            &alice_cid,
+            m_edit_long,
+            None,
+            complete_edit_dm,
+            ts_le,
+            ts_le + 200,
+            ts_le + 200,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!db.is_root_long_message_truncated(m_edit_long));
+        assert!(!db.is_message_root_body_incomplete(m_edit_long, None));
+        assert!(!db.get_message_by_id(m_edit_long).unwrap().unwrap().body_incomplete);
+
+        // 6. Round 23 M3: `json_contact_to_proto` preserves shared contact fields!
+        let shared_contact = json!({
+            "name": { "givenName": "Ada", "familyName": "Lovelace" },
+            "number": [{ "value": "+15551234567", "type": "MOBILE", "label": "Cell" }],
+            "email": [{ "value": "ada@example.org", "type": "WORK" }],
+            "address": [{ "type": "HOME", "city": "London", "country": "UK" }],
+            "organization": "Analytical Engine"
+        });
+        let proto_c = json_contact_to_proto(&shared_contact, None);
+        assert_eq!(proto_c.name.as_ref().and_then(|n| n.given_name.as_deref()), Some("Ada"));
+        assert_eq!(proto_c.number.len(), 1);
+        assert_eq!(proto_c.number[0].r#type, Some(2));
+        assert_eq!(proto_c.email.len(), 1);
+        assert_eq!(proto_c.address.len(), 1);
+        assert_eq!(proto_c.organization.as_deref(), Some("Analytical Engine"));
+
+        // 7. Round 23 M4: Attachment-only replies preserve quote attachment descriptors on both
+        //    outgoing and incoming quotes (and exclude `text/x-signal-plain`)!
+        let m_photo = "m-r23-captionless-photo";
+        let ts_photo = ts_le + 500;
+        db.save_message(
+            &json!({
+                "id": m_photo,
+                "conversationId": alice_cid,
+                "type": "incoming",
+                "sourceServiceId": alice_aci,
+                "sent_at": ts_photo,
+                "received_at": ts_photo,
+                "body": "",
+                "attachments": [
+                    { "contentType": "image/jpeg", "fileName": "sunset.jpg", "size": 4096 }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let orig_photo = db.get_message_raw(m_photo).unwrap();
+        let local_q_atts = extract_quoted_attachments_from_local(&db, m_photo, &orig_photo);
+        let (proto_qa, db_qa) = build_quote_attachment_descriptors(&local_q_atts);
+        assert_eq!(proto_qa.len(), 1);
+        assert_eq!(proto_qa[0].content_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(proto_qa[0].file_name.as_deref(), Some("sunset.jpg"));
+        let roundtrip_q = json_quote_to_proto(&json!({
+            "id": ts_photo,
+            "authorAci": alice_aci,
+            "text": "",
+            "attachments": db_qa,
+        }))
+        .unwrap();
+        assert_eq!(roundtrip_q.attachments.len(), 1);
+        // Incoming quote referencing local captionless photo populates attachments!
+        let incoming_q = resolve_incoming_quote_json(
+            &db,
+            &fake_creds,
+            &alice_cid,
+            signalservice::data_message::Quote {
+                id: Some(ts_photo),
+                author_aci: Some(alice_aci.into()),
+                text: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(incoming_q["attachments"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(incoming_q["attachments"][0]["contentType"].as_str(), Some("image/jpeg"));
+        // Incoming quote referencing a missing original preserves wire attachment descriptors!
+        let missing_q = resolve_incoming_quote_json(
+            &db,
+            &fake_creds,
+            &alice_cid,
+            signalservice::data_message::Quote {
+                id: Some(ts_photo + 999_999),
+                author_aci: Some(alice_aci.into()),
+                text: Some(String::new()),
+                attachments: vec![signalservice::data_message::quote::QuotedAttachment {
+                    content_type: Some("image/png".into()),
+                    file_name: Some("diagram.png".into()),
+                    thumbnail: None,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(missing_q["referencedMessageNotFound"].as_bool(), Some(true));
+        assert_eq!(missing_q["attachments"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(missing_q["attachments"][0]["contentType"].as_str(), Some("image/png"));
+
+        // 8. Round 23 M6: Local identity rotation records superseded key in `prior_public_keys`
+        //    and verifying the new replacement key preserves `prior_public_keys`!
+        let key1 = vec![0x05u8; 33];
+        let mut key2 = vec![0x05u8; 33];
+        key2[1] = 0x99;
+        db.save_identity_key(alice_aci, &key1).unwrap();
+        assert!(db.save_identity_key(alice_aci, &key2).unwrap());
+        let _ = db
+            .set_verified_explicit_with_sync(alice_aci, &key2, true, None)
+            .unwrap();
+        let id_row = db.load_identity_key(alice_aci).unwrap();
+        assert_eq!(id_row.public_key, key2);
+        assert_eq!(id_row.verified, 1);
+        assert!(
+            id_row.prior_public_keys.contains(&key1),
+            "locally superseded key1 must remain recorded in prior_public_keys after verification"
+        );
+
+        // 9. Round 23 M7: Crash-recovered draft mentioning BOTH `@Alex Smith` and `@Alex` in one
+        //    part MUST NOT clobber `@Alex Smith` when disambiguating `@Alex`!
+        let grp_cid = db.ensure_direct_conversation(bob_aci, Some("GroupSim")).unwrap();
+        assert!(
+            db.begin_submission_draft_with_mentions_and_stale(
+                &grp_cid,
+                "cc @Alex Smith and @Alex please",
+                &[("Alex Smith".into(), carol_aci.into()), ("Alex".into(), bob_aci.into())],
+                false,
+                &[],
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            db.begin_submission_draft_with_mentions_and_stale(
+                &grp_cid,
+                "ping @Alex too",
+                &[("Alex".into(), alice_aci.into())],
+                false,
+                &[],
+            )
+            .unwrap()
+            .is_some()
+        );
+        let rec = db.recover_pending_submissions_into_drafts().unwrap();
+        assert_eq!(rec, 2);
+        let grp_convo = db.get_conversation(&grp_cid, false).unwrap();
+        let draft_text = grp_convo.draft.unwrap_or_default();
+        assert!(
+            draft_text.contains("cc @Alex Smith and @Alex (3333) please"),
+            "disambiguating @Alex must NOT clobber @Alex Smith (got: {draft_text:?})"
+        );
+        assert!(
+            draft_text.contains("ping @Alex (2222) too"),
+            "second part's @Alex must disambiguate cleanly (got: {draft_text:?})"
         );
     }
 }

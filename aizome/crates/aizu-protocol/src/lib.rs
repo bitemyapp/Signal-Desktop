@@ -296,6 +296,8 @@ pub struct WireMessage {
     #[serde(default)]
     pub body: String,
     #[serde(default)]
+    pub body_incomplete: bool,
+    #[serde(default)]
     pub body_ranges: Vec<WireBodyRange>,
     #[serde(default)]
     pub is_edited: bool,

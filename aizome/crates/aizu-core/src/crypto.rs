@@ -203,11 +203,9 @@ pub fn read_local_attachment(
     let has_key = local_key_b64.is_some_and(|k| !k.trim().is_empty());
     if has_key && version.unwrap_or(2) >= 2 {
         let keys = B64.decode(local_key_b64.unwrap().trim())?;
-        match decrypt_attachment_v2(&raw, &keys, None, expected_size) {
-            Ok(plain) => Ok(plain),
-            Err(_) if version.is_none() => Ok(raw),
-            Err(e) => Err(e),
-        }
+        // NEVER fall back to unauthenticated raw bytes when `localKey` is present (even when
+        // `version` is omitted, such as Desktop local backup restores, Round 23 C3)!
+        decrypt_attachment_v2(&raw, &keys, None, expected_size)
     } else {
         Ok(raw)
     }
@@ -502,5 +500,28 @@ mod tests {
             decrypt_attachment_v2(&bad, &enc.keys, None, None),
             Err(CryptoError::BadMac)
         ));
+    }
+
+    #[test]
+    fn round23_read_local_attachment_rejects_unauthenticated_fallback_when_key_present() {
+        // Round 23 C3: Desktop backup restores can provide `localKey` without `version`.
+        // Tampered/plaintext UTF-8 bytes MUST fail decryption instead of returning raw bytes!
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("backup-long-body.bin");
+        fs::write(&file, b"forged unauthenticated UTF-8 text").unwrap();
+        let fake_key_b64 = B64.encode([0x42u8; 64]);
+
+        let err = read_local_attachment(&file, Some(&fake_key_b64), None, None)
+            .expect_err("must never fall back to raw plaintext when localKey is present");
+        assert!(
+            matches!(err, CryptoError::TooShort(_) | CryptoError::BadMac),
+            "unexpected error variant: {err:?}"
+        );
+
+        // Legitimate version=2 encrypted file with `version: None` still decrypts cleanly.
+        let (rel, lk, _) = write_local_attachment(dir.path(), b"authentic long message").unwrap();
+        let full = safe_join_inside(dir.path(), &rel).unwrap();
+        let plain = read_local_attachment(&full, Some(&lk), None, Some(22)).unwrap();
+        assert_eq!(plain, b"authentic long message");
     }
 }

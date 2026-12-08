@@ -233,35 +233,58 @@ pub fn store_native_key(profile_id: &str, profile_label: &str, hex_key: &str, ti
     }
     let session_path = open_plain_session(&conn)?;
 
-    let col_path = "/org/freedesktop/secrets/aliases/default";
-    let col = Proxy::new(&conn, SERVICE_BUS, col_path, IFACE_COLLECTION)
-        .or_else(|_| Proxy::new(&conn, SERVICE_BUS, "/org/freedesktop/secrets/collection/login", IFACE_COLLECTION))
-        .map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let col_path = "/org/freedesktop/secrets/aliases/default";
+        let col = Proxy::new(&conn, SERVICE_BUS, col_path, IFACE_COLLECTION)
+            .or_else(|_| Proxy::new(&conn, SERVICE_BUS, "/org/freedesktop/secrets/collection/login", IFACE_COLLECTION))
+            .map_err(|e| e.to_string())?;
 
-    let mut attrs: HashMap<&str, &str> = HashMap::new();
-    attrs.insert("xdg:schema", "org.freedesktop.Secret.Generic");
-    attrs.insert("application", "org.aizome.Aizu");
-    attrs.insert("service", "signal-db-key");
-    attrs.insert("profile", profile_id);
+        let mut attrs: HashMap<&str, &str> = HashMap::new();
+        attrs.insert("xdg:schema", "org.freedesktop.Secret.Generic");
+        attrs.insert("application", "org.aizome.Aizu");
+        attrs.insert("service", "signal-db-key");
+        attrs.insert("profile", profile_id);
 
-    let label = format!("Aizu — Signal ({profile_label})");
-    let mut props: HashMap<&str, Value<'_>> = HashMap::new();
-    props.insert("org.freedesktop.Secret.Item.Label", Value::from(label.as_str()));
-    props.insert("org.freedesktop.Secret.Item.Attributes", Value::from(attrs));
+        let label = format!("Aizu — Signal ({profile_label})");
+        let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+        props.insert("org.freedesktop.Secret.Item.Label", Value::from(label.as_str()));
+        props.insert("org.freedesktop.Secret.Item.Attributes", Value::from(attrs));
 
-    let secret_struct: (ObjectPath<'_>, Vec<u8>, Vec<u8>, &str) =
-        (session_path.as_ref(), Vec::new(), hex_key.as_bytes().to_vec(), "text/plain");
+        let secret_struct: (ObjectPath<'_>, Vec<u8>, Vec<u8>, &str) =
+            (session_path.as_ref(), Vec::new(), hex_key.as_bytes().to_vec(), "text/plain");
 
-    let (_item, prompt): (OwnedObjectPath, OwnedObjectPath) =
-        col.call("CreateItem", &(props, secret_struct, true)).map_err(|e| format!("CreateItem failed: {e}"))?;
+        let (item, prompt): (OwnedObjectPath, OwnedObjectPath) =
+            col.call("CreateItem", &(props, secret_struct, true)).map_err(|e| format!("CreateItem failed: {e}"))?;
 
-    if prompt.as_str() != "/" {
-        let p = Proxy::new(&conn, SERVICE_BUS, prompt.as_ref(), IFACE_PROMPT).map_err(|e| e.to_string())?;
-        let _: zbus::Result<()> = p.call("Prompt", &("",));
-    }
+        if prompt.as_str() != "/" {
+            // Subscribe to `Completed` BEFORE invoking `Prompt` on the same D-Bus connection that
+            // owns the Secret Service session/prompt so a dismissed prompt or empty item path NEVER
+            // reports success (Round 23 C1)!
+            let p = Proxy::new(&conn, SERVICE_BUS, prompt.as_ref(), IFACE_PROMPT).map_err(|e| e.to_string())?;
+            let mut completed = p.receive_signal("Completed").map_err(|e| e.to_string())?;
+            let _: () = p.call("Prompt", &("",)).map_err(|e| format!("Keyring prompt failed: {e}"))?;
+            let Some(sig) = completed.next() else {
+                return Err("Keyring prompt closed without completing".into());
+            };
+            let (dismissed, result): (bool, OwnedValue) =
+                sig.body().deserialize().map_err(|e| format!("Keyring prompt reply invalid: {e}"))?;
+            if dismissed {
+                return Err("Keyring prompt was dismissed".into());
+            }
+            let created_ok = OwnedObjectPath::try_from(result)
+                .ok()
+                .is_some_and(|path| path.as_str() != "/");
+            if !created_ok {
+                return Err("Keyring prompt completed without creating an item".into());
+            }
+        } else if item.as_str() == "/" {
+            return Err("Secret Service CreateItem returned no item path".into());
+        }
+        Ok(())
+    })();
 
     if let Ok(sess) = Proxy::new(&conn, SERVICE_BUS, session_path.as_ref(), "org.freedesktop.Secret.Session") {
         let _: zbus::Result<()> = sess.call("Close", &());
     }
-    Ok(())
+    res
 }

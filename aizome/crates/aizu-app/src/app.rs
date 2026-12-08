@@ -136,7 +136,9 @@ impl AizuApp {
         if let Some(prev) = self.state.core.take() {
             prev.finish_shutdown();
         }
-        self.state.active_key_for_save = Some(hex_key.clone());
+        // Clear `active_key_for_save` until the new core actually unlocks (Round 23 H7) so a
+        // failed profile switch can NEVER pair profile B's key with profile A's provenance!
+        self.state.active_key_for_save = None;
         self.state.phase =
             Phase::Unlocking { profile_label: profile.label.clone(), source_label: candidate.label.clone() };
 
@@ -156,11 +158,24 @@ impl AizuApp {
             };
 
             let res = (|| -> Result<(NativeCore, aizu_protocol::InitResult), String> {
-                // CRITICAL (Round 22 C1): For a brand-new standalone profile whose SQLCipher key
-                // was freshly generated in memory, persist the key to Secret Service BEFORE
-                // creating/encrypting the SQLCipher DB or starting linking so a crash can NEVER
-                // leave an unreadable database whose only key was lost!
-                if candidate.id.starts_with("fresh:") {
+                // CRITICAL (Round 22 C1 / Round 23 C1+C2): For a brand-new standalone profile
+                // whose SQLCipher key was freshly generated in memory:
+                // 1. Acquire an exclusive non-blocking `.aizu-fresh-init.lock` and re-check under
+                //    the lock that `sql/db.sqlite` does not yet exist and no peer holds the profile
+                //    so two concurrent `--isolated` instances can NEVER overwrite the winning DB's key!
+                // 2. Persist the key to Secret Service (waiting for any prompt completion) BEFORE
+                //    creating/encrypting SQLCipher, holding `_fresh_init_lock` across `handle.init`!
+                let _fresh_init_lock = if candidate.id.starts_with("fresh:") {
+                    let lock = aizu_core::db::acquire_fresh_profile_init_lock(&profile.path)
+                        .map_err(|e| e.to_string())?;
+                    if fs::symlink_metadata(profile.path.join("sql").join("db.sqlite")).is_ok()
+                        || aizu_core::db::is_profile_locked_by_another_process(&profile.path)
+                    {
+                        return Err(
+                            "An Aizu standalone profile already exists or is open in another instance — rescan keyrings and select it instead of creating a new key."
+                                .into(),
+                        );
+                    }
                     aizu_keyring::secret_service::store_native_key(
                         &profile.id,
                         &profile.label,
@@ -172,7 +187,10 @@ impl AizuApp {
                             "Failed to save new standalone profile key to Secret Service ({e}). Unlock your desktop keyring and try again."
                         )
                     })?;
-                }
+                    Some(lock)
+                } else {
+                    None
+                };
                 let handle = NativeCore::spawn(move |ev| {
                     let _ = sender.send(Msg::CoreEvent { core_gen, event: ev });
                 })
@@ -181,6 +199,7 @@ impl AizuApp {
                     handle.shutdown();
                     e.to_string()
                 })?;
+                drop(_fresh_init_lock);
                 Ok((handle, init))
             })();
 
@@ -237,20 +256,19 @@ impl AizuApp {
             return;
         };
         let account_gen = self.state.account_gen;
-        let to_fetch: Vec<String> = self
+        let to_fetch: Vec<(String, String)> = self
             .state
             .conversations
             .iter()
             .filter(|c| c.avatar_path.is_some())
             .take(40)
             .filter_map(|c| {
-                let key = format!("avatar:{}", c.id);
-                (!self.state.media_cache.is_pending_or_known(&key)).then_some(c.id.clone())
+                let key = crate::ui::sidebar::avatar_cache_key(c)?;
+                (!self.state.media_cache.is_pending_or_known(&key)).then_some((c.id.clone(), key))
             })
             .collect();
 
-        for cid in to_fetch {
-            let key = format!("avatar:{cid}");
+        for (cid, key) in to_fetch {
             self.state.media_cache.mark_in_flight(key.clone());
             let c = core.clone();
             cx.spawn(move || {
@@ -977,13 +995,53 @@ impl AizuApp {
 
     fn upsert_conversation(&mut self, incoming: WireConversation) {
         if let Some(existing) = self.state.conversations.iter_mut().find(|c| c.id == incoming.id) {
+            let old_avatar_key = crate::ui::sidebar::avatar_cache_key(existing);
+            let new_avatar_key = crate::ui::sidebar::avatar_cache_key(&incoming);
             let prev_members = existing.members.clone();
             *existing = incoming;
             if existing.members.is_none() {
                 existing.members = prev_members;
             }
+            if old_avatar_key != new_avatar_key {
+                self.state.media_cache.remove_prefix(&format!("avatar:{}:", existing.id));
+            }
         } else {
             self.state.conversations.push(incoming);
+        }
+    }
+
+    /// Keep open in-chat and global search snippets in sync with live message edits, deletions,
+    /// and newly added spoiler ranges so deleted or concealed text NEVER remains visible (R23 H5)!
+    fn sync_open_search_results_for_message(&mut self, msg: &WireMessage) {
+        let should_remove =
+            msg.is_deleted || (msg.is_view_once && msg.body.is_empty()) || msg.body.trim().is_empty();
+        let updated_snippet = if should_remove {
+            None
+        } else {
+            Some(aizu_core::rich_text::format_notification_body(&msg.body, &msg.body_ranges))
+        };
+        let update_list = |list: &mut Vec<WireSearchResult>| {
+            if should_remove {
+                list.retain(|r| r.message.id != msg.id);
+            } else if let Some(ref snip) = updated_snippet {
+                for r in list.iter_mut() {
+                    if r.message.id == msg.id {
+                        r.message = msg.clone();
+                        r.snippet = snip.clone();
+                    }
+                }
+            }
+        };
+        update_list(&mut self.state.in_chat_results);
+        if let Overlay::GlobalSearch { results, .. } = &mut self.state.overlay {
+            update_list(results);
+        }
+    }
+
+    fn remove_open_search_results_for_message(&mut self, message_id: &str) {
+        self.state.in_chat_results.retain(|r| r.message.id != message_id);
+        if let Overlay::GlobalSearch { results, .. } = &mut self.state.overlay {
+            results.retain(|r| r.message.id != message_id);
         }
     }
 
@@ -1314,6 +1372,7 @@ impl Program for AizuApp {
                     self.reset_account_ui_state();
 
                     self.state.core = Some(handle.clone());
+                    self.state.active_key_for_save = candidate.resolved_key.clone();
                     self.state.socket_status = init.socket_status.clone();
                     self.state.provenance = SessionProvenance {
                         profile_id: profile.id.clone(),
@@ -1353,12 +1412,17 @@ impl Program for AizuApp {
                     self.update_window_title(cx);
                 }
                 Err(err) => {
+                    self.state.active_key_for_save = None;
+                    self.state.provenance = SessionProvenance::default();
                     self.state.phase = Phase::ChooseKeyring { error: Some(err) };
                 }
                 }
             }
             Msg::SaveNativeKeyringBinding => {
-                if let Some(key) = self.state.active_key_for_save.clone() {
+                if self.state.core.is_some()
+                    && !self.state.provenance.profile_id.is_empty()
+                    && let Some(key) = self.state.active_key_for_save.clone()
+                {
                     let pid = self.state.provenance.profile_id.clone();
                     let label = self.state.provenance.profile_label.clone();
                     cx.spawn(move || {
@@ -1479,6 +1543,7 @@ impl Program for AizuApp {
                     self.update_window_title(cx);
                 }
                 CoreEvent::MessageAdded(m) => {
+                    self.sync_open_search_results_for_message(&m);
                     self.upsert_message(m, cx);
                     self.update_window_title(cx);
                 }
@@ -1486,10 +1551,12 @@ impl Program for AizuApp {
                     if m.is_deleted || (m.is_view_once && m.attachments.is_empty()) {
                         self.evict_message_media_and_lightbox(&m.id);
                     }
+                    self.sync_open_search_results_for_message(&m);
                     self.upsert_message(m, cx);
                 }
                 CoreEvent::MessageRemoved { id, conversation_id } => {
                     self.evict_message_media_and_lightbox(&id);
+                    self.remove_open_search_results_for_message(&id);
                     if let Some(list) = self.state.messages.get_mut(&conversation_id) {
                         list.retain(|m| m.id != id);
                     }
@@ -1681,6 +1748,17 @@ impl Program for AizuApp {
                             self.state.provenance.self_id = Some(nts.id.clone());
                             self.state.provenance.self_title = Some(nts.title.clone());
                         }
+                        // Evict cached portraits for any conversation whose avatar changed or was
+                        // removed since the previous refresh (Round 23 L2).
+                        for old_c in &self.state.conversations {
+                            let new_key = list
+                                .iter()
+                                .find(|c| c.id == old_c.id)
+                                .and_then(crate::ui::sidebar::avatar_cache_key);
+                            if crate::ui::sidebar::avatar_cache_key(old_c) != new_key {
+                                self.state.media_cache.remove_prefix(&format!("avatar:{}:", old_c.id));
+                            }
+                        }
                         self.state.conversations = list;
                         if self.state.active_conversation_id.is_none()
                             && let Some(first) = self.state.visible_conversations().first()
@@ -1796,7 +1874,7 @@ impl Program for AizuApp {
                         .state
                         .active_messages()
                         .iter()
-                        .filter(|m| m.body.to_ascii_lowercase().contains(&ql))
+                        .filter(|m| !m.is_deleted && m.body.to_ascii_lowercase().contains(&ql))
                         .map(|m| WireSearchResult {
                             message: m.clone(),
                             conversation_title: title.clone(),
@@ -2143,6 +2221,7 @@ impl Program for AizuApp {
                         author_name: "You".into(),
                         author_color: "ultramarine".into(),
                         body: wire_body,
+                        body_incomplete: false,
                         body_ranges: demo_ranges,
                         is_edited: false,
                         edit_timestamp: None,
@@ -2816,6 +2895,14 @@ impl Program for AizuApp {
                     && !matches!(m.status, Some(MessageStatus::Error | MessageStatus::Sending))
                     && m.error_text.is_none()
                 {
+                    if m.body_incomplete {
+                        self.state.status_banner = Some((
+                            "Cannot edit this message until its full long-message text finishes downloading."
+                                .into(),
+                            true,
+                        ));
+                        return;
+                    }
                     let base_revision_ts = m.edit_timestamp.unwrap_or(m.timestamp);
                     let (editable_body, edit_mentions) =
                         aizu_core::rich_text::decode_rich_text_for_editing(&m.body, &m.body_ranges);
@@ -3872,6 +3959,7 @@ impl Program for AizuApp {
                         author_name: "You".into(),
                         author_color: "ultramarine".into(),
                         body: src_body.clone(),
+                        body_incomplete: false,
                         body_ranges: vec![],
                         is_edited: false,
                         edit_timestamp: None,
@@ -4100,6 +4188,7 @@ impl Program for AizuApp {
                         author_name: "You".into(),
                         author_color: "ultramarine".into(),
                         body: String::new(),
+                        body_incomplete: false,
                         body_ranges: vec![],
                         is_edited: false,
                         edit_timestamp: None,
@@ -4288,7 +4377,7 @@ impl Program for AizuApp {
                     for c in &self.state.conversations {
                         if let Some(ms) = self.state.messages.get(&c.id) {
                             for m in ms {
-                                if m.body.to_ascii_lowercase().contains(&ql) {
+                                if !m.is_deleted && m.body.to_ascii_lowercase().contains(&ql) {
                                     results.push(WireSearchResult {
                                         message: m.clone(),
                                         conversation_title: c.title.clone(),
