@@ -344,6 +344,21 @@ pub struct GroupCallContext {
     pub revision: u32,
     /// `(service_id, display_name)` for each member in the group.
     pub members: Vec<(String, String)>,
+    /// Normalized service IDs of group members currently blocked by the local user
+    /// (matching Desktop `sendCallingMessage.preload.ts:69` -> `getValidRecipients.dom.ts:30`:
+    /// blocked contacts NEVER receive group-call media keys!).
+    pub blocked_members: HashSet<String>,
+}
+
+impl GroupCallContext {
+    pub fn is_key_eligible(&self, sid: &str, our_aci: &str) -> bool {
+        if sid.eq_ignore_ascii_case(our_aci) {
+            return true;
+        }
+        let norm = crate::db::normalize_service_id(sid);
+        !self.blocked_members.contains(&norm)
+            && self.members.iter().any(|(m, _)| m.eq_ignore_ascii_case(&norm))
+    }
 }
 
 #[derive(Serialize)]
@@ -583,7 +598,6 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let call_epoch = args.net.current_account_epoch();
     let mut live_group = args.group.clone();
     let mut remotes: HashMap<u32, RemoteParticipantState> = HashMap::new();
-    let mut opaque_map = build_opaque_member_map(&live_group.master_key, &live_group.members);
     let mut last_remote_roster_refresh = Instant::now() - Duration::from_secs(60);
 
     emit_snapshot(
@@ -753,23 +767,46 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut frame_crypto = FrameCryptoContext::random();
     let (init_ratchet, init_secret) = frame_crypto.current_send_key();
     let (key_fail_tx, mut key_fail_rx) = mpsc::unbounded_channel::<(u8, String)>();
-    let (roster_done_tx, mut roster_done_rx) = mpsc::unbounded_channel::<()>();
+    let (roster_done_tx, mut roster_done_rx) =
+        mpsc::unbounded_channel::<Result<GroupCallContext, ()>>();
+    let (db_snap_tx, mut db_snap_rx) =
+        mpsc::unbounded_channel::<Result<GroupCallContext, ()>>();
     let mut roster_refresh_in_flight = false;
+    let mut db_poll_in_flight = false;
 
     // Refresh live group roster from SQLCipher right before initial media-key fanout;
     // exit immediately if the local account was removed while authorizing.
-    if sync_live_group_from_db(&args.net, &mut live_group, &mut opaque_map).is_err()
-        || !live_group
-            .members
-            .iter()
-            .any(|(s, _)| s.eq_ignore_ascii_case(&args.creds.aci))
+    let mut opaque_map = if let Ok(fresh) = {
+        let net_init = Arc::clone(&args.net);
+        let gcid = live_group.conversation_id.clone();
+        tokio::task::spawn_blocking(move || net_init.resolve_group_call_context(&gcid))
+            .await
+            .unwrap_or_else(|_| Err(core_err("join error".into())))
+    } {
+        live_group.members = fresh.members;
+        live_group.blocked_members = fresh.blocked_members;
+        live_group.revision = fresh.revision;
+        build_opaque_member_map(&live_group.master_key, &live_group.members)
+    } else {
+        args.mgr.clear_if_matches(args.call_id);
+        return;
+    };
+    if !live_group
+        .members
+        .iter()
+        .any(|(s, _)| s.eq_ignore_ascii_case(&args.creds.aci))
     {
         args.mgr.clear_if_matches(args.call_id);
         return;
     }
 
+    // Track every non-self normalized SID to whom we have distributed our CURRENT send key so
+    // removing (or blocking) ANY previously keyed member — even one who never joined the call —
+    // triggers immediate fresh key rotation!
+    let mut keyed_member_sids: HashSet<String> = HashSet::new();
+
     // Distribute our initial E2EE media key & broadcast GroupCallUpdate asynchronously
-    // so member fanout never stalls the UDP/media session loop!
+    // (excluding blocked contacts!) so member fanout never stalls the UDP/media session loop!
     spawn_broadcast_media_key(
         &args.net,
         &args.creds,
@@ -777,6 +814,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
         local_demux_id,
         init_ratchet,
         init_secret,
+        &mut keyed_member_sids,
         Some(key_fail_tx.clone()),
     );
     spawn_broadcast_group_call_update(&args.net, &args.creds, &live_group, &era_id);
@@ -903,15 +941,53 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
             } => {
                 pending_sc_picker = None;
                 let detail = match sc_res {
-                    Ok(sc) => {
+                    Ok(mut sc) => {
+                        // Initialize the VP8 encoder BEFORE stopping any working camera so an
+                        // encoder failure never kills live video or claims "Sharing screen"!
+                        let new_enc = if vp8_enc
+                            .as_ref()
+                            .is_none_or(|e| e.dimensions() != (sc.width, sc.height))
+                        {
+                            match Vp8Encoder::new(
+                                sc.width,
+                                sc.height,
+                                DEFAULT_VIDEO_FPS,
+                                DEFAULT_VIDEO_BITRATE_KBPS,
+                            ) {
+                                Ok(enc) => Some(enc),
+                                Err(e) => {
+                                    sc.stop();
+                                    screen_sharing_flag.store(
+                                        screencast.is_some(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    local_video_enabled = camera.is_some() || screencast.is_some();
+                                    let msg = format!("Screen share video encoder unavailable: {e}");
+                                    if let Some(addr) = sfu_addr {
+                                        send_d2d_heartbeat(
+                                            &sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto,
+                                            local_demux_id, &mut d2d_data_seq, muted, !local_video_enabled,
+                                            screen_sharing_flag.load(std::sync::atomic::Ordering::Relaxed),
+                                        ).await;
+                                    }
+                                    emit_snapshot(
+                                        phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
+                                        Some(&era_id), local_demux_id, &remotes, Some(msg),
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         if let Some(mut cam) = camera.take() {
                             cam.stop();
                         }
                         if let Some(mut old) = screencast.take() {
                             old.stop();
                         }
-                        if vp8_enc.as_ref().is_none_or(|e| e.dimensions() != (sc.width, sc.height)) {
-                            vp8_enc = Vp8Encoder::new(sc.width, sc.height, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_BITRATE_KBPS).ok();
+                        if let Some(enc) = new_enc {
+                            vp8_enc = Some(enc);
                         }
                         screencast = Some(sc);
                         screen_sharing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -954,28 +1030,73 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
             }
             Some((failed_ratchet, failed_sid)) = key_fail_rx.recv() => {
                 // Transient signaling failure delivering our current send key to `failed_sid`:
-                // unmark their demux IDs from `known_key_targets` so the next heartbeat retries!
+                // unmark their demux IDs from `known_key_targets` and SID from `keyed_member_sids`
+                // so the next heartbeat retries!
                 if frame_crypto.current_send_key().0 == failed_ratchet {
+                    let norm_failed = crate::db::normalize_service_id(&failed_sid);
+                    keyed_member_sids.remove(&norm_failed);
                     for (&demux, r) in &remotes {
                         if r.service_id
                             .as_deref()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(&failed_sid))
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&norm_failed))
                         {
                             known_key_targets.remove(&demux);
                         }
                     }
                 }
             }
-            Some(()) = roster_done_rx.recv() => {
-                roster_refresh_in_flight = false;
-                let rec = reconcile_group_membership(
+            Some(snap_res) = db_snap_rx.recv() => {
+                db_poll_in_flight = false;
+                let rec = apply_membership_snapshot(
                     &args.net,
                     &args.creds,
+                    snap_res,
                     &mut live_group,
                     &mut opaque_map,
                     &mut remotes,
                     &mut frame_crypto,
                     &mut known_key_targets,
+                    &mut keyed_member_sids,
+                    local_demux_id,
+                    &key_fail_tx,
+                    true,
+                );
+                if rec.self_removed {
+                    log::info!("Local account removed from group during call; leaving group call");
+                    break;
+                }
+                if phase == CallPhase::Connected {
+                    deliver_current_key_to_unkeyed_remotes(
+                        &args.net,
+                        &args.creds,
+                        &live_group,
+                        &remotes,
+                        &mut frame_crypto,
+                        &mut known_key_targets,
+                        &mut keyed_member_sids,
+                        local_demux_id,
+                        &key_fail_tx,
+                    );
+                }
+                if rec.roster_changed || !rec.evicted_sids.is_empty() || rec.rotated {
+                    emit_snapshot(
+                        phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
+                        Some(&era_id), local_demux_id, &remotes, None,
+                    );
+                }
+            }
+            Some(snap_res) = roster_done_rx.recv() => {
+                roster_refresh_in_flight = false;
+                let rec = apply_membership_snapshot(
+                    &args.net,
+                    &args.creds,
+                    snap_res,
+                    &mut live_group,
+                    &mut opaque_map,
+                    &mut remotes,
+                    &mut frame_crypto,
+                    &mut known_key_targets,
+                    &mut keyed_member_sids,
                     local_demux_id,
                     &key_fail_tx,
                     true,
@@ -991,10 +1112,11 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     &remotes,
                     &mut frame_crypto,
                     &mut known_key_targets,
+                    &mut keyed_member_sids,
                     local_demux_id,
                     &key_fail_tx,
                 );
-                if rec.roster_changed || !rec.evicted_sids.is_empty() {
+                if rec.roster_changed || !rec.evicted_sids.is_empty() || rec.rotated {
                     emit_snapshot(
                         phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0,
                         Some(&era_id), local_demux_id, &remotes, None,
@@ -1137,22 +1259,14 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     }
                 }
                 Some(GroupCallCmd::RemoteMediaKey { sender_sid, demux_id, ratchet_counter, secret }) => {
-                    let rec = reconcile_group_membership(
+                    // Schedule a non-blocking SQLCipher membership refresh off the 20 ms media loop
+                    // AND check current live membership immediately.
+                    spawn_db_membership_poll(
                         &args.net,
-                        &args.creds,
-                        &mut live_group,
-                        &mut opaque_map,
-                        &mut remotes,
-                        &mut frame_crypto,
-                        &mut known_key_targets,
-                        local_demux_id,
-                        &key_fail_tx,
-                        true,
+                        &live_group.conversation_id,
+                        &mut db_poll_in_flight,
+                        &db_snap_tx,
                     );
-                    if rec.self_removed {
-                        log::info!("Local account removed from group during call; leaving group call");
-                        break;
-                    }
                     let applied = apply_remote_media_key(
                         &mut remotes,
                         &mut frame_crypto,
@@ -1173,32 +1287,27 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             &remotes,
                             &mut frame_crypto,
                             &mut known_key_targets,
+                            &mut keyed_member_sids,
                             local_demux_id,
                             &key_fail_tx,
                         );
-                    }
-                    if applied || !rec.evicted_sids.is_empty() {
                         emit_snapshot(phase, muted, local_video_enabled, camera_available, connected_at_ms, 0, 0, Some(&era_id), local_demux_id, &remotes, None);
                     }
                 }
                 Some(GroupCallCmd::RemoteLeaving { sender_sid, demux_id }) => {
-                    let rec = reconcile_group_membership(
+                    spawn_db_membership_poll(
                         &args.net,
-                        &args.creds,
-                        &mut live_group,
-                        &mut opaque_map,
+                        &live_group.conversation_id,
+                        &mut db_poll_in_flight,
+                        &db_snap_tx,
+                    );
+                    let mut departed_sids = evict_removed_members(
                         &mut remotes,
                         &mut frame_crypto,
                         &mut known_key_targets,
-                        local_demux_id,
-                        &key_fail_tx,
-                        false,
+                        &live_group.members,
+                        &args.creds.aci,
                     );
-                    if rec.self_removed {
-                        log::info!("Local account removed from group during call; leaving group call");
-                        break;
-                    }
-                    let mut departed_sids = rec.evicted_sids;
                     if apply_remote_leaving(
                         &mut remotes,
                         &mut frame_crypto,
@@ -1219,6 +1328,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             &remotes,
                             &mut frame_crypto,
                             &mut known_key_targets,
+                            &mut keyed_member_sids,
                             local_demux_id,
                             &departed_sids,
                             &key_fail_tx,
@@ -1396,25 +1506,15 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                 }
             }
             _ = heartbeat_tick.tick() => {
-                // Keep call roster synchronized with live Group v2 membership unconditionally so
-                // ANY mid-call removal (even if observed earlier by another handler) ALWAYS evicts
-                // removed members, rotates our send key, or exits if self was removed!
-                let rec = reconcile_group_membership(
+                // Poll SQLCipher Group v2 membership off-thread (`spawn_blocking`) so DB lock
+                // contention can NEVER stall the 20 ms UDP/audio loop, while `db_snap_rx`
+                // unconditionally evicts removed/blocked members and rotates keys!
+                spawn_db_membership_poll(
                     &args.net,
-                    &args.creds,
-                    &mut live_group,
-                    &mut opaque_map,
-                    &mut remotes,
-                    &mut frame_crypto,
-                    &mut known_key_targets,
-                    local_demux_id,
-                    &key_fail_tx,
-                    true,
+                    &live_group.conversation_id,
+                    &mut db_poll_in_flight,
+                    &db_snap_tx,
                 );
-                if rec.self_removed {
-                    log::info!("Local account removed from group during call; leaving group call");
-                    break;
-                }
                 // Retry or deliver our current send key to any live remote participant still
                 // missing from `known_key_targets` (e.g., new joiner or transient send failure).
                 if phase == CallPhase::Connected {
@@ -1425,6 +1525,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         &remotes,
                         &mut frame_crypto,
                         &mut known_key_targets,
+                        &mut keyed_member_sids,
                         local_demux_id,
                         &key_fail_tx,
                     );
@@ -1580,27 +1681,16 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                 .iter()
                                 .filter_map(|d| d.demux_id.map(|id| (id, d.opaque_user_id.as_deref())))
                                 .collect();
-                            // Always reconcile live Group v2 membership from SQLCipher BEFORE resolving
-                            // opaque IDs or selecting key-distribution recipients! If an unknown
-                            // joiner's `opaque_user_id` isn't in local DB yet, spawn the Group v2 state
-                            // refresh on a background task (5s cooldown) so HTTP NEVER stalls the 20ms
-                            // audio/UDP media loop!
-                            let rec = reconcile_group_membership(
+                            // Schedule a non-blocking SQLCipher membership refresh off the 20 ms
+                            // media loop; if an unknown joiner's `opaque_user_id` isn't in
+                            // `opaque_map` yet, ALSO spawn `refresh_full_group_v2_state` in the
+                            // background (5s cooldown) and resolve via `roster_done_rx`!
+                            spawn_db_membership_poll(
                                 &args.net,
-                                &args.creds,
-                                &mut live_group,
-                                &mut opaque_map,
-                                &mut remotes,
-                                &mut frame_crypto,
-                                &mut known_key_targets,
-                                local_demux_id,
-                                &key_fail_tx,
-                                false,
+                                &live_group.conversation_id,
+                                &mut db_poll_in_flight,
+                                &db_snap_tx,
                             );
-                            if rec.self_removed {
-                                log::info!("Local account removed from group during call; leaving group call");
-                                break;
-                            }
                             let has_unknown_opaque = peek_devices.iter().any(|&(demux, op)| {
                                 demux != local_demux_id
                                     && op.is_some_and(|o| !opaque_map.contains_key(o))
@@ -1627,10 +1717,14 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                         ),
                                     )
                                     .await;
-                                    let _ = done_tx.send(());
+                                    let snap = tokio::task::spawn_blocking(move || {
+                                        net_bg.resolve_group_call_context(&gcid_bg).map_err(|_| ())
+                                    })
+                                    .await
+                                    .unwrap_or(Err(()));
+                                    let _ = done_tx.send(snap);
                                 });
                             }
-                            let mut evicted_removed = rec.evicted_sids;
                             let (_new_joiner, peek_left, mut departed_sids) = apply_sfu_peek_info(
                                 &mut remotes,
                                 &mut frame_crypto,
@@ -1640,13 +1734,13 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                 &peek_devices,
                             );
                             // Also evict any participant whose SFU-resolved SID was removed from the group.
-                            evicted_removed.extend(evict_removed_members(
+                            let mut evicted_removed = evict_removed_members(
                                 &mut remotes,
                                 &mut frame_crypto,
                                 &mut known_key_targets,
                                 &live_group.members,
                                 &args.creds.aci,
-                            ));
+                            );
                             let someone_left = peek_left || !evicted_removed.is_empty();
                             departed_sids.append(&mut evicted_removed);
                             if someone_left {
@@ -1657,14 +1751,15 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     &remotes,
                                     &mut frame_crypto,
                                     &mut known_key_targets,
+                                    &mut keyed_member_sids,
                                     local_demux_id,
                                     &departed_sids,
                                     &key_fail_tx,
                                 );
                             } else {
-                                // Send our current media key to ANY remote participant not yet in
-                                // `known_key_targets` — even if their `RemoteMediaKey` arrived before
-                                // this SFU `peek_info`!
+                                // Send our current media key to ANY resolved remote participant not
+                                // yet in `known_key_targets` — without prematurely marking
+                                // unresolved devices as keyed!
                                 deliver_current_key_to_unkeyed_remotes(
                                     &args.net,
                                     &args.creds,
@@ -1672,6 +1767,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     &remotes,
                                     &mut frame_crypto,
                                     &mut known_key_targets,
+                                    &mut keyed_member_sids,
                                     local_demux_id,
                                     &key_fail_tx,
                                 );
@@ -1709,24 +1805,20 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                             {
                                 frame_crypto.remove_receive_secret(remote_demux);
                                 known_key_targets.remove(&remote_demux);
-                                let rec = reconcile_group_membership(
+                                spawn_db_membership_poll(
                                     &args.net,
-                                    &args.creds,
-                                    &mut live_group,
-                                    &mut opaque_map,
+                                    &live_group.conversation_id,
+                                    &mut db_poll_in_flight,
+                                    &db_snap_tx,
+                                );
+                                let mut departed_sids: Vec<String> = departed.service_id.into_iter().collect();
+                                departed_sids.extend(evict_removed_members(
                                     &mut remotes,
                                     &mut frame_crypto,
                                     &mut known_key_targets,
-                                    local_demux_id,
-                                    &key_fail_tx,
-                                    false,
-                                );
-                                if rec.self_removed {
-                                    log::info!("Local account removed from group during call; leaving group call");
-                                    break;
-                                }
-                                let mut departed_sids: Vec<String> = departed.service_id.into_iter().collect();
-                                departed_sids.extend(rec.evicted_sids);
+                                    &live_group.members,
+                                    &args.creds.aci,
+                                ));
                                 rotate_and_broadcast_fresh_key(
                                     &args.net,
                                     &args.creds,
@@ -1734,6 +1826,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                                     &remotes,
                                     &mut frame_crypto,
                                     &mut known_key_targets,
+                                    &mut keyed_member_sids,
                                     local_demux_id,
                                     &departed_sids,
                                     &key_fail_tx,
@@ -2096,74 +2189,96 @@ struct MembershipReconcile {
     self_removed: bool,
     evicted_sids: Vec<String>,
     roster_changed: bool,
+    rotated: bool,
 }
 
-/// Refresh `live_group.members` / `live_group.revision` and rebuild `opaque_map` from SQLCipher
-/// whenever the group's membership changed mid-call. Returns `Ok(changed)` or `Err(())` if the
-/// group no longer exists or lookup failed (fail-closed!).
-fn sync_live_group_from_db(
-    net: &SignalNet,
-    live_group: &mut GroupCallContext,
-    opaque_map: &mut HashMap<String, (String, String)>,
-) -> Result<bool, ()> {
-    let fresh = net
-        .resolve_group_call_context(&live_group.conversation_id)
-        .map_err(|_| ())?;
-    if fresh.members != live_group.members || fresh.revision != live_group.revision {
-        live_group.members = fresh.members;
-        live_group.revision = fresh.revision;
-        *opaque_map = build_opaque_member_map(&live_group.master_key, &live_group.members);
-        Ok(true)
-    } else {
-        Ok(false)
+/// Spawn a non-blocking SQLCipher group-membership poll on Tokio's blocking pool so DB lock
+/// contention NEVER stalls the 20 ms UDP/audio call loop!
+fn spawn_db_membership_poll(
+    net: &Arc<SignalNet>,
+    conversation_id: &str,
+    in_flight: &mut bool,
+    tx: &mpsc::UnboundedSender<Result<GroupCallContext, ()>>,
+) {
+    if *in_flight {
+        return;
     }
+    *in_flight = true;
+    let net_c = Arc::clone(net);
+    let cid = conversation_id.to_owned();
+    let tx_c = tx.clone();
+    tokio::spawn(async move {
+        let snap = tokio::task::spawn_blocking(move || {
+            net_c.resolve_group_call_context(&cid).map_err(|_| ())
+        })
+        .await
+        .unwrap_or(Err(()));
+        let _ = tx_c.send(snap);
+    });
 }
 
-/// Unified live-membership reconciliation called by EVERY handler that touches membership:
-/// 1. Refreshes `live_group` & `opaque_map` from SQLCipher (failing closed if unavailable).
-/// 2. Re-resolves any unresolved `remotes` whose `opaque_user_id` is now in `opaque_map`.
-/// 3. Checks whether the local account is still a group member (`self_removed`).
-/// 4. Unconditionally calls `evict_removed_members` against `live_group.members` (NEVER gated on
-///    whether this specific call observed the roster transition first!).
-/// 5. When `rotate_on_evict` is true and anyone was evicted, immediately rotates our send key.
+/// Apply a freshly polled SQLCipher group-membership snapshot:
+/// 1. Fails closed (`self_removed = true`) if lookup failed or local account left/was removed.
+/// 2. Re-resolves any unresolved `remotes` whose `opaque_user_id` is now in `opaque_map`,
+///    clearing `known_key_targets` for any newly resolved member not yet in `keyed_member_sids`!
+/// 3. Evicts removed participants from `remotes` AND detects ANY previously keyed member (even
+///    one who never joined the call!) who was removed from the group OR blocked by the local user!
+/// 4. Immediately rotates our send key whenever ANY participant was evicted OR ANY previously
+///    keyed member lost eligibility!
 #[allow(clippy::too_many_arguments)]
-fn reconcile_group_membership(
+fn apply_membership_snapshot(
     net: &Arc<SignalNet>,
     creds: &AccountCredentials,
+    snap_res: Result<GroupCallContext, ()>,
     live_group: &mut GroupCallContext,
     opaque_map: &mut HashMap<String, (String, String)>,
     remotes: &mut HashMap<u32, RemoteParticipantState>,
     frame_crypto: &mut FrameCryptoContext,
     known_key_targets: &mut HashSet<u32>,
+    keyed_member_sids: &mut HashSet<String>,
     local_demux_id: u32,
     key_fail_tx: &mpsc::UnboundedSender<(u8, String)>,
-    rotate_on_evict: bool,
+    rotate_on_revocation: bool,
 ) -> MembershipReconcile {
-    let roster_changed = match sync_live_group_from_db(net, live_group, opaque_map) {
-        Ok(changed) => changed,
-        Err(()) => {
-            live_group.members.clear();
-            opaque_map.clear();
-            return MembershipReconcile {
-                self_removed: true,
-                evicted_sids: Vec::new(),
-                roster_changed: true,
-            };
-        }
+    let Ok(fresh) = snap_res else {
+        live_group.members.clear();
+        live_group.blocked_members.clear();
+        opaque_map.clear();
+        return MembershipReconcile {
+            self_removed: true,
+            evicted_sids: Vec::new(),
+            roster_changed: true,
+            rotated: false,
+        };
     };
-    // Re-resolve any previously unresolved remote participant now that `opaque_map` is fresh.
+    let roster_changed = fresh.members != live_group.members
+        || fresh.blocked_members != live_group.blocked_members
+        || fresh.revision != live_group.revision;
+    if roster_changed {
+        live_group.members = fresh.members;
+        live_group.blocked_members = fresh.blocked_members;
+        live_group.revision = fresh.revision;
+        *opaque_map = build_opaque_member_map(&live_group.master_key, &live_group.members);
+    }
+    // Re-resolve any previously unresolved remote participant now that `opaque_map` is fresh,
+    // and ensure newly resolved members who were NOT yet keyed are NOT skipped in `known_key_targets`!
     for r in remotes.values_mut() {
         if let Some(ref op) = r.opaque_user_id
             && let Some((sid, name)) = opaque_map.get(op)
         {
-            if r.service_id
-                .as_deref()
-                .is_some_and(|old| !old.eq_ignore_ascii_case(sid))
-            {
+            let prev_sid = r.service_id.as_deref();
+            let changed_identity = prev_sid.is_none_or(|old| !old.eq_ignore_ascii_case(sid));
+            if prev_sid.is_some_and(|old| !old.eq_ignore_ascii_case(sid)) {
                 frame_crypto.remove_receive_secret(r.demux_id);
             }
             r.service_id = Some(sid.clone());
             r.display_name = name.clone();
+            let norm = crate::db::normalize_service_id(sid);
+            if (changed_identity || (roster_changed && live_group.is_key_eligible(&norm, &creds.aci)))
+                && !keyed_member_sids.contains(&norm)
+            {
+                known_key_targets.remove(&r.demux_id);
+            }
         }
     }
     let we_still_member = live_group
@@ -2175,6 +2290,7 @@ fn reconcile_group_membership(
             self_removed: true,
             evicted_sids: Vec::new(),
             roster_changed,
+            rotated: false,
         };
     }
     let evicted_sids = evict_removed_members(
@@ -2184,7 +2300,20 @@ fn reconcile_group_membership(
         &live_group.members,
         &creds.aci,
     );
-    if rotate_on_evict && !evicted_sids.is_empty() {
+    // Also detect ANY member who previously received our active send key (e.g. via initial fanout
+    // even if they never joined the call!) and has since been removed from the group OR blocked!
+    let revoked_keyed_sids: Vec<String> = keyed_member_sids
+        .iter()
+        .filter(|sid| !live_group.is_key_eligible(sid, &creds.aci))
+        .cloned()
+        .collect();
+    let mut all_revoked = evicted_sids.clone();
+    for sid in revoked_keyed_sids {
+        if !all_revoked.iter().any(|s| s.eq_ignore_ascii_case(&sid)) {
+            all_revoked.push(sid);
+        }
+    }
+    let rotated = if rotate_on_revocation && !all_revoked.is_empty() {
         rotate_and_broadcast_fresh_key(
             net,
             creds,
@@ -2192,20 +2321,25 @@ fn reconcile_group_membership(
             remotes,
             frame_crypto,
             known_key_targets,
+            keyed_member_sids,
             local_demux_id,
-            &evicted_sids,
+            &all_revoked,
             key_fail_tx,
         );
-    }
+        true
+    } else {
+        false
+    };
     MembershipReconcile {
         self_removed: false,
         evicted_sids,
         roster_changed,
+        rotated,
     }
 }
 
-/// Rotate to a fresh random send key, reset `known_key_targets` strictly to the targeted active
-/// remotes, and distribute ONLY to remaining live group members (excluding `departed_sids`).
+/// Rotate to a fresh random send key, reset `known_key_targets` and `keyed_member_sids` strictly
+/// to the targeted live non-blocked recipients, and distribute ONLY to remaining eligible members.
 #[allow(clippy::too_many_arguments)]
 fn rotate_and_broadcast_fresh_key(
     net: &Arc<SignalNet>,
@@ -2214,18 +2348,24 @@ fn rotate_and_broadcast_fresh_key(
     remotes: &HashMap<u32, RemoteParticipantState>,
     frame_crypto: &mut FrameCryptoContext,
     known_key_targets: &mut HashSet<u32>,
+    keyed_member_sids: &mut HashSet<String>,
     local_demux_id: u32,
     departed_sids: &[String],
     key_fail_tx: &mpsc::UnboundedSender<(u8, String)>,
 ) {
     let (next_r, next_s) = frame_crypto.rotate_to_fresh_send_key();
     known_key_targets.clear();
+    keyed_member_sids.clear();
     let targets = collect_rotation_targets(remotes, live_group, &creds.aci, departed_sids);
+    for sid in &targets {
+        if !sid.eq_ignore_ascii_case(&creds.aci) {
+            keyed_member_sids.insert(crate::db::normalize_service_id(sid));
+        }
+    }
     for (&demux, r) in remotes {
         if r.service_id.as_deref().is_some_and(|sid| {
             targets.iter().any(|t| t.eq_ignore_ascii_case(sid))
-        }) || (r.service_id.is_none() && !targets.is_empty())
-        {
+        }) {
             known_key_targets.insert(demux);
         }
     }
@@ -2242,8 +2382,8 @@ fn rotate_and_broadcast_fresh_key(
 }
 
 /// Deliver our current send key to any live remote participant whose `demux_id` is not yet in
-/// `known_key_targets` (covers both newly admitted members whose `RemoteMediaKey` arrived before
-/// SFU `peek_info` AND retries after transient signaling send failures!).
+/// `known_key_targets`. NEVER marks an unresolved (`service_id = None`) device as keyed so that
+/// once background roster refresh resolves its identity, it ALWAYS receives our current key!
 #[allow(clippy::too_many_arguments)]
 fn deliver_current_key_to_unkeyed_remotes(
     net: &Arc<SignalNet>,
@@ -2252,59 +2392,68 @@ fn deliver_current_key_to_unkeyed_remotes(
     remotes: &HashMap<u32, RemoteParticipantState>,
     frame_crypto: &mut FrameCryptoContext,
     known_key_targets: &mut HashSet<u32>,
+    keyed_member_sids: &mut HashSet<String>,
     local_demux_id: u32,
     key_fail_tx: &mpsc::UnboundedSender<(u8, String)>,
 ) {
-    let unkeyed: Vec<u32> = remotes
-        .keys()
-        .copied()
-        .filter(|id| !known_key_targets.contains(id))
-        .collect();
-    if unkeyed.is_empty() {
+    let mut resolved_targets: Vec<String> = Vec::new();
+    let mut has_unresolved = false;
+    for (&id, rm) in remotes {
+        if known_key_targets.contains(&id) {
+            continue;
+        }
+        match rm.service_id.as_deref() {
+            Some(sid) => {
+                known_key_targets.insert(id);
+                if live_group.is_key_eligible(sid, &creds.aci)
+                    && !resolved_targets.iter().any(|t| t.eq_ignore_ascii_case(sid))
+                {
+                    resolved_targets.push(sid.to_owned());
+                }
+            }
+            None => {
+                // Leave `id` OUT of `known_key_targets` until its SID resolves via roster refresh!
+                has_unresolved = true;
+            }
+        }
+    }
+    if has_unresolved {
+        // Send to any eligible live member not yet in `keyed_member_sids` (in case the device
+        // belongs to a known member whose opaque ID hasn't matched yet), without marking the
+        // unresolved demux ID as permanently keyed!
+        for (sid, _) in &live_group.members {
+            let norm = crate::db::normalize_service_id(sid);
+            if !sid.eq_ignore_ascii_case(&creds.aci)
+                && live_group.is_key_eligible(&norm, &creds.aci)
+                && !keyed_member_sids.contains(&norm)
+                && !resolved_targets.iter().any(|t| t.eq_ignore_ascii_case(&norm))
+            {
+                resolved_targets.push(norm);
+            }
+        }
+    }
+    if resolved_targets.is_empty() {
         return;
     }
-    let (r, s) = frame_crypto.current_send_key();
-    for &id in &unkeyed {
-        known_key_targets.insert(id);
-    }
-    let all_resolved = unkeyed
-        .iter()
-        .all(|id| remotes.get(id).and_then(|rm| rm.service_id.as_ref()).is_some());
-    if all_resolved {
-        let mut targets: Vec<String> = unkeyed
-            .iter()
-            .filter_map(|id| remotes.get(id).and_then(|rm| rm.service_id.clone()))
-            .filter(|sid| {
-                live_group
-                    .members
-                    .iter()
-                    .any(|(m, _)| m.eq_ignore_ascii_case(sid))
-            })
-            .collect();
-        if !targets.is_empty() && !targets.iter().any(|t| t.eq_ignore_ascii_case(&creds.aci)) {
-            targets.push(creds.aci.clone());
+    for sid in &resolved_targets {
+        if !sid.eq_ignore_ascii_case(&creds.aci) {
+            keyed_member_sids.insert(crate::db::normalize_service_id(sid));
         }
-        spawn_broadcast_media_key_to_targets(
-            net,
-            creds,
-            live_group,
-            local_demux_id,
-            r,
-            s,
-            targets,
-            Some(key_fail_tx.clone()),
-        );
-    } else {
-        spawn_broadcast_media_key(
-            net,
-            creds,
-            live_group,
-            local_demux_id,
-            r,
-            s,
-            Some(key_fail_tx.clone()),
-        );
     }
+    if !resolved_targets.iter().any(|t| t.eq_ignore_ascii_case(&creds.aci)) {
+        resolved_targets.push(creds.aci.clone());
+    }
+    let (r, s) = frame_crypto.current_send_key();
+    spawn_broadcast_media_key_to_targets(
+        net,
+        creds,
+        live_group,
+        local_demux_id,
+        r,
+        s,
+        resolved_targets,
+        Some(key_fail_tx.clone()),
+    );
 }
 
 /// Remove any active call participant whose resolved `service_id` is no longer in `live_members`
@@ -2350,9 +2499,7 @@ fn collect_rotation_targets(
     let all_resolved = remotes.values().all(|r| r.service_id.is_some());
     let mut targets: Vec<String> = Vec::new();
     let mut push_unique = |sid: &str| {
-        let is_live_member = sid.eq_ignore_ascii_case(our_aci)
-            || group.members.iter().any(|(m, _)| m.eq_ignore_ascii_case(sid));
-        if is_live_member
+        if group.is_key_eligible(sid, our_aci)
             && !departed_sids.iter().any(|d| d.eq_ignore_ascii_case(sid))
             && !targets.iter().any(|t| t.eq_ignore_ascii_case(sid))
         {
@@ -2374,8 +2521,9 @@ fn collect_rotation_targets(
     targets
 }
 
-/// Spawn asynchronous distribution of our E2EE group call `MediaKey` so HTTP sends
-/// never block the 20 ms UDP media loop.
+/// Spawn asynchronous distribution of our E2EE group call `MediaKey` (strictly excluding blocked
+/// contacts!) so HTTP sends never block the 20 ms UDP media loop.
+#[allow(clippy::too_many_arguments)]
 fn spawn_broadcast_media_key(
     net: &Arc<SignalNet>,
     creds: &AccountCredentials,
@@ -2383,9 +2531,20 @@ fn spawn_broadcast_media_key(
     local_demux_id: u32,
     ratchet_counter: u8,
     secret: [u8; 32],
+    keyed_member_sids: &mut HashSet<String>,
     key_fail_tx: Option<mpsc::UnboundedSender<(u8, String)>>,
 ) {
-    let mut targets: Vec<String> = group.members.iter().map(|(sid, _)| sid.clone()).collect();
+    let mut targets: Vec<String> = group
+        .members
+        .iter()
+        .map(|(sid, _)| sid.clone())
+        .filter(|sid| group.is_key_eligible(sid, &creds.aci))
+        .collect();
+    for sid in &targets {
+        if !sid.eq_ignore_ascii_case(&creds.aci) {
+            keyed_member_sids.insert(crate::db::normalize_service_id(sid));
+        }
+    }
     if !targets.iter().any(|t| t.eq_ignore_ascii_case(&creds.aci)) {
         targets.push(creds.aci.clone());
     }
@@ -2485,26 +2644,20 @@ async fn broadcast_media_key_to_targets(
         ..Default::default()
     };
     for sid in targets {
-        if !sid.eq_ignore_ascii_case(&creds.aci) {
-            // Re-verify live SQLCipher membership right before EACH send (fail-closed on DB
-            // lookup failure, local removal, or recipient removal while earlier sends awaited!).
-            let Ok(ctx) = net.resolve_group_call_context(conversation_id) else {
-                log::warn!("Aborting group call media key broadcast: live group membership unavailable");
-                break;
-            };
-            if !ctx.members.iter().any(|(m, _)| m.eq_ignore_ascii_case(&creds.aci)) {
-                log::info!("Aborting group call media key broadcast: local account removed from group");
-                break;
+        match net
+            .send_group_call_media_key(creds, conversation_id, sid, call_msg.clone(), true)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                // Recipient was removed/blocked or local account left the group — do NOT retry!
+                log::info!("Skipped group call media key send to ineligible/removed/blocked member");
             }
-            if !ctx.members.iter().any(|(m, _)| m.eq_ignore_ascii_case(sid)) {
-                log::info!("Skipping group call media key send to removed member");
-                continue;
-            }
-        }
-        if let Err(e) = net.send_call_message(creds, sid, call_msg.clone(), true).await {
-            log::warn!("Group call media key send failed (will retry): {e}");
-            if let Some(tx) = key_fail_tx {
-                let _ = tx.send((ratchet_counter, sid.clone()));
+            Err(e) => {
+                log::warn!("Group call media key send failed (will retry): {e}");
+                if let Some(tx) = key_fail_tx {
+                    let _ = tx.send((ratchet_counter, sid.clone()));
+                }
             }
         }
     }
@@ -2742,6 +2895,7 @@ mod tests {
             master_key: [7u8; 32],
             revision: 1,
             members,
+            blocked_members: HashSet::new(),
         };
         let targets = collect_rotation_targets(&remotes, &group_ctx, our_aci, &departed_sids);
         assert!(targets.iter().any(|s| s == bob));
@@ -2772,6 +2926,7 @@ mod tests {
             master_key: [7u8; 32],
             revision: 2,
             members: std::mem::take(&mut live_members_after_kick),
+            blocked_members: HashSet::new(),
         };
         let post_kick_targets = collect_rotation_targets(&remotes, &updated_group, our_aci, &evicted);
         assert!(post_kick_targets.iter().any(|s| s == alice));
@@ -2780,5 +2935,43 @@ mod tests {
             !post_kick_targets.iter().any(|s| s == bob),
             "removed group member must NEVER receive fresh media key on unresolved-joiner fallback"
         );
+
+        // 4. Round 13 H3: Blocked members are excluded from `is_key_eligible` and `collect_rotation_targets`.
+        let mut blocked_set = HashSet::new();
+        blocked_set.insert(alice.to_owned());
+        let blocked_group = GroupCallContext {
+            conversation_id: "g1".into(),
+            group_name: "Test".into(),
+            group_id_bytes: vec![1, 2, 3],
+            master_key: [7u8; 32],
+            revision: 3,
+            members: vec![
+                (our_aci.to_owned(), "You".into()),
+                (alice.to_owned(), "Alice".into()),
+                (bob.to_owned(), "Bob".into()),
+            ],
+            blocked_members: blocked_set,
+        };
+        assert!(!blocked_group.is_key_eligible(alice, our_aci));
+        assert!(blocked_group.is_key_eligible(bob, our_aci));
+        assert!(blocked_group.is_key_eligible(our_aci, our_aci));
+        let targets_with_blocked = collect_rotation_targets(&remotes, &blocked_group, our_aci, &[]);
+        assert!(
+            !targets_with_blocked.iter().any(|s| s == alice),
+            "blocked contact must NEVER be included in group-call media-key rotation targets"
+        );
+        assert!(targets_with_blocked.iter().any(|s| s == bob));
+
+        // 5. Round 13 H1: Non-joining member who received the initial key (`keyed_member_sids`)
+        //    is detected as revoked upon removal OR block even without an entry in `remotes`.
+        let mut keyed_sids: HashSet<String> = HashSet::new();
+        keyed_sids.insert(alice.to_owned());
+        keyed_sids.insert(bob.to_owned());
+        let revoked_non_joiners: Vec<String> = keyed_sids
+            .iter()
+            .filter(|sid| !blocked_group.is_key_eligible(sid, our_aci))
+            .cloned()
+            .collect();
+        assert_eq!(revoked_non_joiners, vec![alice.to_owned()]);
     }
 }

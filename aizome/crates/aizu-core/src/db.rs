@@ -232,6 +232,17 @@ pub struct EarlyEditRow {
     pub dm_bytes: Vec<u8>,
 }
 
+/// Durable queued linked-device `SyncMessage::Sent` transcript awaiting reconnect retry
+/// when peer delivery succeeded but syncing to our own linked devices failed transiently.
+#[derive(Clone, Debug)]
+pub struct PendingSyncTranscript {
+    pub id: String,
+    pub message_id: String,
+    pub timestamp: u64,
+    pub is_edit: bool,
+    pub content_bytes: Vec<u8>,
+}
+
 /// Minimal conversation lookup index built on demand for resolving names & group members.
 struct ConvoIndex {
     by_id: HashMap<String, Value>,
@@ -1636,6 +1647,7 @@ impl SignalDb {
                 "aizu_early_deletes",
                 "aizu_early_read_syncs",
                 "aizu_early_edits",
+                "aizu_pending_sync_transcripts",
                 "aizu_send_log_resends",
                 "aizu_send_log",
                 "aizu_meta",
@@ -1750,6 +1762,15 @@ impl SignalDb {
                     dm_bytes BLOB NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY (owner_aci, conversation_id, sender_sid, target_sent_at, edit_ts)
+                );
+                CREATE TABLE IF NOT EXISTS aizu_pending_sync_transcripts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner_aci TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    is_edit INTEGER NOT NULL DEFAULT 0,
+                    content_bytes BLOB NOT NULL,
+                    created_at INTEGER NOT NULL
                 );
                 -- Metadata-only resend counter referencing Desktop's canonical `sendLogPayloads.id`
                 -- (holds ZERO message content/plaintext so Desktop erasure always removes payloads!).
@@ -1931,6 +1952,7 @@ impl SignalDb {
                 "aizu_early_deletes",
                 "aizu_early_read_syncs",
                 "aizu_early_edits",
+                "aizu_pending_sync_transcripts",
                 "aizu_send_log_resends",
             ] {
                 if table_exists(&self.conn, tbl) {
@@ -2776,7 +2798,154 @@ impl SignalDb {
     }
 
     pub fn delete_send_log_entries_for_message(&self, message_id: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_sync_transcripts WHERE message_id = ?1",
+            [message_id],
+        );
         self.delete_send_log_for_message(message_id);
+    }
+
+    /// Queue a failed linked-device `SyncMessage::Sent` transcript durably so reconnect retries
+    /// deliver it automatically (preventing stranded messages or edits on phone/Desktop!).
+    pub fn record_pending_sync_transcript(
+        &self,
+        owner_aci: &str,
+        message_id: &str,
+        timestamp: u64,
+        is_edit: bool,
+        content_bytes: &[u8],
+    ) {
+        if self.read_only
+            || content_bytes.is_empty()
+            || !table_exists(&self.conn, "aizu_pending_sync_transcripts")
+        {
+            return;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        if self.our_aci().is_some_and(|a| !a.eq_ignore_ascii_case(&owner_norm)) {
+            return;
+        }
+        let now = now_ms();
+        let cutoff = now.saturating_sub(7 * 24 * 3600 * 1000) as i64;
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_sync_transcripts WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
+            params![cutoff, &owner_norm],
+        );
+        let id = format!("{message_id}:{timestamp}:{}", if is_edit { 1 } else { 0 });
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO aizu_pending_sync_transcripts
+             (id, owner_aci, message_id, timestamp, is_edit, content_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &id,
+                &owner_norm,
+                message_id,
+                timestamp as i64,
+                if is_edit { 1i64 } else { 0i64 },
+                content_bytes,
+                now as i64,
+            ],
+        );
+    }
+
+    pub fn list_pending_sync_transcripts(
+        &self,
+        owner_aci: &str,
+        limit: usize,
+    ) -> Vec<PendingSyncTranscript> {
+        if self.read_only || !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            return Vec::new();
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let cutoff = now_ms().saturating_sub(7 * 24 * 3600 * 1000) as i64;
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_sync_transcripts WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
+            params![cutoff, &owner_norm],
+        );
+        self.conn
+            .prepare(
+                "SELECT id, message_id, timestamp, is_edit, content_bytes
+                 FROM aizu_pending_sync_transcripts
+                 WHERE lower(owner_aci) = lower(?1)
+                 ORDER BY created_at ASC
+                 LIMIT ?2",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![&owner_norm, limit as i64], |r| {
+                    Ok(PendingSyncTranscript {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        timestamp: r.get::<_, i64>(2)?.max(0) as u64,
+                        is_edit: r.get::<_, i64>(3)? != 0,
+                        content_bytes: r.get(4)?,
+                    })
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn delete_pending_sync_transcript(&self, id: &str) {
+        if self.read_only || !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            return;
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_sync_transcripts WHERE id = ?1",
+            [id],
+        );
+    }
+
+    /// Clear a conversation's saved draft ONLY if it still matches `submitted_draft`, intended to
+    /// run inside the SAME atomic SQLite savepoint as `save_message` on send so there is ZERO
+    /// crash data-loss window and ZERO clobbering of a newer draft typed while attachments encrypt!
+    pub fn clear_conversation_draft_if_matches(
+        &self,
+        conversation_id: &str,
+        submitted_draft: &str,
+    ) -> Result<Option<WireConversation>, CoreError> {
+        let Some(mut val) = self.get_conversation_raw(conversation_id) else {
+            return Ok(None);
+        };
+        let cur = val
+            .get("draft")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if cur.is_empty() || cur != submitted_draft.trim() {
+            return Ok(None);
+        }
+        if let Some(o) = val.as_object_mut() {
+            o.remove("draft");
+            o.remove("draftTimestamp");
+        }
+        self.upsert_conversation_raw(conversation_id, &val)?;
+        Ok(self.get_conversation(conversation_id, false).ok())
+    }
+
+    /// Lightweight O(group_size) group display-name + blocked-set resolver for group calls
+    /// (avoids scanning and parsing EVERY conversation row via `build_conversation_index`!).
+    pub fn resolve_member_display_and_blocked(&self, sid: &str) -> (String, bool) {
+        let norm = normalize_service_id(sid);
+        let convo_opt = self
+            .find_conversation_id_by_service_id(&norm)
+            .and_then(|cid| self.get_conversation_raw(&cid));
+        let blocked = self.is_sender_blocked(&norm, convo_opt.as_ref());
+        let name = convo_opt
+            .as_ref()
+            .map(|c| {
+                for k in ["name", "profileFullName", "profileName", "e164", "username"] {
+                    if let Some(s) = c.get(k).and_then(Value::as_str).map(str::trim)
+                        && !s.is_empty()
+                    {
+                        return s.to_owned();
+                    }
+                }
+                norm.clone()
+            })
+            .unwrap_or(norm);
+        (name, blocked)
     }
 
     /// Prune send-log payloads older than 24 hours (also called periodically by the sweeper so
@@ -3689,7 +3858,12 @@ impl SignalDb {
         if convo.get("removalStage").is_some_and(|v| !v.is_null()) {
             return false;
         }
-        if self.is_sender_blocked(&norm, Some(&convo)) || self.is_service_id_unregistered(&norm) {
+        // Match Desktop `ts/util/isConversationEverUnregistered.std.ts:13`: ANY non-null
+        // `discoveredUnregisteredAt` (regardless of age!) disqualifies direct calling!
+        let ever_unregistered = convo
+            .get("discoveredUnregisteredAt")
+            .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0));
+        if self.is_sender_blocked(&norm, Some(&convo)) || ever_unregistered {
             return false;
         }
         if self.load_identity_key(&norm).is_some_and(|id| id.verified == 2) {
@@ -5017,6 +5191,10 @@ impl SignalDb {
         }
         let updated = self.update_message_json(message_id, &Value::Object(next), true)?;
         // Delete Signal-Desktop persistent resend payload so erased content can never be resent.
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_sync_transcripts WHERE message_id = ?1",
+            [message_id],
+        );
         self.delete_send_log_for_message(message_id);
         // Refresh cached sidebar preview if this erased row is the conversation's latest message.
         if let Some(cid) = orig.get("conversationId").and_then(Value::as_str) {
@@ -5392,29 +5570,44 @@ impl SignalDb {
             }
         }
         if let Some(obj) = msg.as_object_mut() {
+            let has_later_edit = obj
+                .get("editMessageTimestamp")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0;
+            // A delayed recipient update for the ORIGINAL message (`edit_ts == None`) after the
+            // message has already been edited (`has_later_edit`) belongs ONLY to the original
+            // entry in `editHistory` — NEVER overwrite the latest edit's root `sendStateByConversationId`
+            // or clear the latest edit's `errors`!
+            let is_latest_rev = match edit_ts {
+                None => !has_later_edit,
+                Some(ets) => obj.get("editMessageTimestamp").and_then(Value::as_u64) == Some(ets),
+            };
             if !delivered_outcomes.is_empty() {
-                let mut sent_to: Vec<String> = obj
-                    .get("sent_to")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(normalize_service_id).collect())
-                    .unwrap_or_default();
-                let mut unid: Vec<String> = obj
-                    .get("unidentifiedDeliveries")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(normalize_service_id).collect())
-                    .unwrap_or_default();
-                for (sid, is_unid) in delivered_outcomes {
-                    let norm = normalize_service_id(sid);
-                    if !sent_to.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
-                        sent_to.push(norm.clone());
+                if is_latest_rev {
+                    let mut sent_to: Vec<String> = obj
+                        .get("sent_to")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(normalize_service_id).collect())
+                        .unwrap_or_default();
+                    let mut unid: Vec<String> = obj
+                        .get("unidentifiedDeliveries")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(normalize_service_id).collect())
+                        .unwrap_or_default();
+                    for (sid, is_unid) in delivered_outcomes {
+                        let norm = normalize_service_id(sid);
+                        if !sent_to.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                            sent_to.push(norm.clone());
+                        }
+                        if *is_unid && !unid.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                            unid.push(norm);
+                        }
                     }
-                    if *is_unid && !unid.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
-                        unid.push(norm);
+                    obj.insert("sent_to".into(), json!(sent_to));
+                    if !unid.is_empty() {
+                        obj.insert("unidentifiedDeliveries".into(), json!(unid));
                     }
-                }
-                obj.insert("sent_to".into(), json!(sent_to));
-                if !unid.is_empty() {
-                    obj.insert("unidentifiedDeliveries".into(), json!(unid));
                 }
                 // Match Desktop `handleDataMessage.preload.ts:196`: update existing entries AND
                 // insert missing `"Sent"` entries so Desktop handoff never rejects receipts for
@@ -5459,8 +5652,6 @@ impl SignalDb {
                         }
                     }
                 };
-                let is_latest_rev = edit_ts.is_none()
-                    || obj.get("editMessageTimestamp").and_then(Value::as_u64) == edit_ts;
                 if is_latest_rev {
                     let mut send_states = obj
                         .get("sendStateByConversationId")
@@ -5472,11 +5663,10 @@ impl SignalDb {
                         obj.insert("sendStateByConversationId".into(), Value::Object(send_states));
                     }
                 }
-                if let Some(ets) = edit_ts
-                    && let Some(hist) = obj.get_mut("editHistory").and_then(Value::as_array_mut)
-                {
+                let hist_target_ts = edit_ts.unwrap_or(sent_at);
+                if let Some(hist) = obj.get_mut("editHistory").and_then(Value::as_array_mut) {
                     for rev in hist.iter_mut() {
-                        if rev.get("timestamp").and_then(Value::as_u64) == Some(ets)
+                        if rev.get("timestamp").and_then(Value::as_u64) == Some(hist_target_ts)
                             && let Some(robj) = rev.as_object_mut()
                         {
                             let mut rstates = robj
@@ -5492,18 +5682,20 @@ impl SignalDb {
                     }
                 }
             }
-            obj.insert("synced".into(), json!(true));
-            let has_remaining_failed = obj
-                .get("sendStateByConversationId")
-                .and_then(Value::as_object)
-                .is_some_and(|m| {
-                    m.values().any(|v| {
-                        matches!(v.get("status").and_then(Value::as_str), Some("Failed" | "Pending"))
-                    })
-                });
-            if !has_remaining_failed && !delivered_outcomes.is_empty() {
-                obj.insert("sent".into(), json!(true));
-                obj.remove("errors");
+            if is_latest_rev {
+                obj.insert("synced".into(), json!(true));
+                let has_remaining_failed = obj
+                    .get("sendStateByConversationId")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| {
+                        m.values().any(|v| {
+                            matches!(v.get("status").and_then(Value::as_str), Some("Failed" | "Pending"))
+                        })
+                    });
+                if !has_remaining_failed && !delivered_outcomes.is_empty() {
+                    obj.insert("sent".into(), json!(true));
+                    obj.remove("errors");
+                }
             }
         }
         Ok(Some(self.update_message_json(&existing_id, &msg, false)?))
@@ -6209,6 +6401,10 @@ impl SignalDb {
             .get_message_raw(message_id)
             .map(|raw| self.collect_message_attachment_paths(&raw))
             .unwrap_or_default();
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_sync_transcripts WHERE message_id = ?1",
+            [message_id],
+        );
         self.delete_send_log_for_message(message_id);
         self.conn
             .execute("DELETE FROM messages WHERE id = ?1", [message_id])
@@ -10979,5 +11175,121 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].was_sealed);
         assert_eq!(rows[0].sync_outcomes.as_deref(), Some(outcomes.as_slice()));
+
+        // 19. Round 13 H5: `is_signal_connection` MUST return false whenever `discoveredUnregisteredAt`
+        //     is set, regardless of age (>6h), matching Desktop `isConversationEverUnregistered.std.ts:13`.
+        let mut alice_raw = db_idx.get_conversation_raw(&alice_cid).unwrap();
+        alice_raw["profileSharing"] = json!(true);
+        alice_raw["discoveredUnregisteredAt"] = json!(now_ms().saturating_sub(48 * 3600 * 1000));
+        db_idx.upsert_conversation_raw(&alice_cid, &alice_raw).unwrap();
+        assert!(
+            !db_idx.is_signal_connection(alice),
+            "discoveredUnregisteredAt older than 6h must still force relay / hide IP"
+        );
+        db_idx.clear_service_id_unregistered(alice);
+        assert!(
+            db_idx.is_signal_connection(alice),
+            "clearing discoveredUnregisteredAt restores trusted Signal connection"
+        );
+
+        // 20. Round 13 H10: An original-message recipient update (`edit_ts = None`) arriving AFTER
+        //     the message was edited MUST NOT overwrite root `sendStateByConversationId` or clear root `errors`.
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r13-edit-ru",
+                    "conversationId": grp_cid,
+                    "type": "outgoing",
+                    "sent_at": 4000,
+                    "timestamp": 4000,
+                    "received_at": 4000,
+                    "received_at_ms": 4000,
+                    "body": "edited v2",
+                    "editMessageTimestamp": 4500,
+                    "sent_to": [alice],
+                    "errors": [{ "message": "bob failed edit" }],
+                    "sendStateByConversationId": {
+                        &alice_cid: { "status": "Sent", "updatedAt": 4500 },
+                        &bob_cid: { "status": "Failed", "updatedAt": 4500 }
+                    },
+                    "editHistory": [
+                        {
+                            "timestamp": 4500,
+                            "body": "edited v2",
+                            "sendStateByConversationId": {
+                                &alice_cid: { "status": "Sent", "updatedAt": 4500 },
+                                &bob_cid: { "status": "Failed", "updatedAt": 4500 }
+                            }
+                        },
+                        {
+                            "timestamp": 4000,
+                            "body": "orig v1",
+                            "sendStateByConversationId": {
+                                &alice_cid: { "status": "Sent", "updatedAt": 4000 }
+                            }
+                        }
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .merge_recipient_update_transcript(
+                &grp_cid,
+                4000,
+                None,
+                &[(bob.to_owned(), true)],
+                4600,
+            )
+            .unwrap()
+            .expect("original recipient update should still update historical entry");
+        let after_orig_ru = db_idx.get_message_raw("m-r13-edit-ru").unwrap();
+        assert_eq!(
+            after_orig_ru["sendStateByConversationId"][&bob_cid]["status"].as_str(),
+            Some("Failed"),
+            "delayed original recipient update must NOT turn later edit's Failed status into Sent"
+        );
+        assert!(
+            after_orig_ru["errors"].as_array().is_some_and(|a| !a.is_empty()),
+            "delayed original recipient update must NOT clear later edit's root errors"
+        );
+        assert_eq!(
+            after_orig_ru["editHistory"][1]["sendStateByConversationId"][&bob_cid]["status"].as_str(),
+            Some("Sent"),
+            "original revision in editHistory should record Bob's delayed original delivery"
+        );
+
+        // 21. Round 13 C2: `clear_conversation_draft_if_matches` clears matching draft and preserves newer draft.
+        db_idx
+            .set_conversation_state(&alice_cid, &json!({ "draft": "hello draft" }))
+            .unwrap();
+        assert!(
+            db_idx
+                .clear_conversation_draft_if_matches(&alice_cid, "different newer draft")
+                .unwrap()
+                .is_none(),
+            "non-matching draft must NOT be cleared"
+        );
+        assert_eq!(
+            db_idx.get_conversation_raw(&alice_cid).unwrap()["draft"].as_str(),
+            Some("hello draft")
+        );
+        let cleared = db_idx
+            .clear_conversation_draft_if_matches(&alice_cid, "  hello draft ")
+            .unwrap()
+            .expect("matching draft must be cleared");
+        assert!(cleared.draft.is_none());
+
+        // 22. Round 13 H8: `aizu_pending_sync_transcripts` persists across reads and purges on local delete.
+        db_idx.record_pending_sync_transcript(our_aci, "m-r13-edit-ru", 4500, true, b"sync-proto");
+        let pending = db_idx.list_pending_sync_transcripts(our_aci, 10);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message_id, "m-r13-edit-ru");
+        assert!(pending[0].is_edit);
+        db_idx.delete_message_local("m-r13-edit-ru").unwrap();
+        assert!(
+            db_idx.list_pending_sync_transcripts(our_aci, 10).is_empty(),
+            "local delete must purge queued sync transcripts for deleted message"
+        );
     }
 }

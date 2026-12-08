@@ -287,8 +287,12 @@ impl FixedPcmRing {
 // ---------------------------------------------------------------------------
 
 struct ActiveRecorder {
+    recording_id: u64,
+    conversation_id: String,
     quit_tx: pw::channel::Sender<()>,
     stop_flag: Arc<AtomicBool>,
+    capture_dead: Arc<AtomicBool>,
+    capture_error: Arc<Mutex<Option<String>>>,
     pw_thread: Option<std::thread::JoinHandle<()>>,
     drain_thread: Option<std::thread::JoinHandle<()>>,
     samples: Arc<Mutex<Vec<f32>>>,
@@ -359,6 +363,8 @@ pub struct VoiceNoteManager {
     /// `recorder`/`playback` locks so relink / shutdown teardown can NEVER race with an in-flight
     /// Account A audio decode, PipeWire startup, or Ogg file write!
     rec_gen: AtomicU64,
+    next_rec_id: AtomicU64,
+    min_rec_id: AtomicU64,
     play_gen: AtomicU64,
     min_account_epoch: AtomicU64,
     live_epoch: Mutex<Option<Arc<AtomicU64>>>,
@@ -373,10 +379,19 @@ impl VoiceNoteManager {
             recorder: Mutex::new(None),
             playback: Mutex::new(None),
             rec_gen: AtomicU64::new(0),
+            next_rec_id: AtomicU64::new(1),
+            min_rec_id: AtomicU64::new(0),
             play_gen: AtomicU64::new(0),
             min_account_epoch: AtomicU64::new(0),
             live_epoch: Mutex::new(None),
         }
+    }
+
+    /// Synchronously allocate a monotonic recording token on the UI thread BEFORE spawning
+    /// `start_recording`, so `finish_recording` / `cancel_recording_id` ALWAYS verify the exact
+    /// recording ID even under arbitrary threadpool reordering!
+    pub fn allocate_recording_id(&self) -> u64 {
+        self.next_rec_id.fetch_add(1, Ordering::AcqRel)
     }
 
     /// Attach `SignalNet`'s authoritative live account epoch atomic so `VoiceNoteManager` verifies
@@ -408,11 +423,15 @@ impl VoiceNoteManager {
         self.stop_playback();
     }
 
-    /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device.
+    /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device,
+    /// bound to `(recording_id, conversation_id, account_epoch)` so a delayed finish from a prior
+    /// chat can NEVER steal a newer recording for a different chat!
     pub fn start_recording(
         &self,
         input_device: Option<&str>,
         account_epoch: u64,
+        recording_id: u64,
+        conversation_id: &str,
     ) -> Result<VoiceRecordingState, CoreError> {
         let _op_guard = self
             .record_op
@@ -421,24 +440,47 @@ impl VoiceNoteManager {
         if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before starting voice recording".into()));
         }
+        if recording_id < self.min_rec_id.load(Ordering::Acquire) {
+            return Err(core_err("Voice recording cancelled".into()));
+        }
+        self.min_rec_id.fetch_max(recording_id, Ordering::AcqRel);
         self.cancel_recording();
-        if !self.is_epoch_valid(account_epoch) {
-            return Err(core_err("Account switched before starting voice recording".into()));
+        if !self.is_epoch_valid(account_epoch)
+            || recording_id < self.min_rec_id.load(Ordering::Acquire)
+        {
+            return Err(core_err("Voice recording cancelled".into()));
         }
         let my_gen = self.rec_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let ring: Arc<Mutex<FixedPcmRing>> = Arc::new(Mutex::new(FixedPcmRing::with_capacity(48_000)));
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let capture_dead = Arc::new(AtomicBool::new(false));
+        let capture_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let ring_pw = Arc::clone(&ring);
+        let dead_pw = Arc::clone(&capture_dead);
+        let err_pw = Arc::clone(&capture_error);
         let dev = input_device.map(ToOwned::to_owned);
 
         let pw_thread = std::thread::Builder::new()
             .name("aizu-vn-rec".into())
             .spawn(move || {
-                if let Err(e) = run_pw_record(quit_rx, ready_tx.clone(), ring_pw, dev.as_deref()) {
+                if let Err(e) = run_pw_record(
+                    quit_rx,
+                    ready_tx.clone(),
+                    ring_pw,
+                    Arc::clone(&dead_pw),
+                    Arc::clone(&err_pw),
+                    dev.as_deref(),
+                ) {
+                    if let Ok(mut g) = err_pw.lock()
+                        && g.is_none()
+                    {
+                        *g = Some(format!("Microphone capture failed: {e}"));
+                    }
+                    dead_pw.store(true, Ordering::Release);
                     let _ = ready_tx.try_send(Err(e.clone()));
                     log::warn!("PipeWire voice note capture unavailable ({e})");
                 }
@@ -450,7 +492,10 @@ impl VoiceNoteManager {
         // to record an empty silent voice note!
         let ready_deadline = Instant::now() + Duration::from_secs(2);
         let startup_res = loop {
-            if self.rec_gen.load(Ordering::Acquire) != my_gen || !self.is_epoch_valid(account_epoch) {
+            if self.rec_gen.load(Ordering::Acquire) != my_gen
+                || recording_id < self.min_rec_id.load(Ordering::Acquire)
+                || !self.is_epoch_valid(account_epoch)
+            {
                 break Err("Voice recording cancelled".to_owned());
             }
             let rem = ready_deadline.saturating_duration_since(Instant::now());
@@ -476,6 +521,8 @@ impl VoiceNoteManager {
         let ring_drain = Arc::clone(&ring);
         let samples_drain = Arc::clone(&samples);
         let stop_drain = Arc::clone(&stop_flag);
+        let dead_drain = Arc::clone(&capture_dead);
+        let err_drain = Arc::clone(&capture_error);
         let quit_cap = quit_tx.clone();
         let on_ev = Arc::clone(&self.on_event);
         let drain_thread = std::thread::Builder::new()
@@ -490,6 +537,17 @@ impl VoiceNoteManager {
                 let mut captured_samples: usize = 0;
                 loop {
                     let stopping = stop_drain.load(Ordering::Acquire);
+                    if !stopping && dead_drain.load(Ordering::Acquire) {
+                        // PipeWire stream failed mid-recording: immediately clear recording UI
+                        // and notify the user instead of pretending capture is still active!
+                        (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+                        if let Ok(g) = err_drain.lock()
+                            && let Some(ref msg) = *g
+                        {
+                            (on_ev)(CoreEvent::CoreError(msg.clone()));
+                        }
+                        break;
+                    }
                     scratch.clear();
                     if let Ok(mut rg) = ring_drain.lock() {
                         rg.drain_into(&mut scratch);
@@ -561,8 +619,12 @@ impl VoiceNoteManager {
             levels: Vec::new(),
         };
         let mut active = ActiveRecorder {
+            recording_id,
+            conversation_id: conversation_id.to_owned(),
             quit_tx,
             stop_flag,
+            capture_dead,
+            capture_error,
             pw_thread: Some(pw_thread),
             drain_thread: Some(drain_thread),
             samples,
@@ -570,7 +632,10 @@ impl VoiceNoteManager {
         };
         let installed = {
             if let Ok(mut g) = self.recorder.lock() {
-                if self.rec_gen.load(Ordering::Acquire) != my_gen || !self.is_epoch_valid(account_epoch) {
+                if self.rec_gen.load(Ordering::Acquire) != my_gen
+                    || recording_id < self.min_rec_id.load(Ordering::Acquire)
+                    || !self.is_epoch_valid(account_epoch)
+                {
                     false
                 } else {
                     let mut displaced = g.replace(active);
@@ -591,20 +656,35 @@ impl VoiceNoteManager {
         Err(core_err("Voice recording cancelled".into()))
     }
 
-    /// Stop recording, encode captured audio in memory, then re-verify the account epoch under
-    /// `db_arc.lock()` (serializing with account-switch `remove_account_media_dirs()`) BEFORE
+    /// Stop recording (strictly verifying `expected_recording_id` and `expected_conversation_id`
+    /// so a delayed finish from chat A can NEVER steal a newer recording from chat B!), encode
+    /// captured audio in memory, then re-verify the account epoch under `db_arc.lock()` BEFORE
     /// writing the temporary Ogg Opus file into `out_dir`!
     pub fn finish_recording(
         &self,
+        expected_recording_id: Option<u64>,
+        expected_conversation_id: &str,
         out_dir: &Path,
         db_arc: &Mutex<crate::db::SignalDb>,
     ) -> Result<(PathBuf, u64), CoreError> {
+        if let Some(eid) = expected_recording_id {
+            self.min_rec_id
+                .fetch_max(eid.saturating_add(1), Ordering::AcqRel);
+        }
         // Take and release the mutex BEFORE joining threads or emitting events!
         let mut rec = {
-            self.recorder
+            let mut g = self
+                .recorder
                 .lock()
-                .map_err(|_| core_err("recorder mutex poisoned".into()))?
-                .take()
+                .map_err(|_| core_err("recorder mutex poisoned".into()))?;
+            let matches = g.as_ref().is_some_and(|r| {
+                r.conversation_id == expected_conversation_id
+                    && expected_recording_id.is_none_or(|id| r.recording_id == id)
+            });
+            if !matches {
+                return Err(core_err("No active voice recording for this chat".into()));
+            }
+            g.take()
                 .ok_or_else(|| core_err("No active voice recording".into()))?
         };
         let rec_epoch = rec.account_epoch;
@@ -613,6 +693,15 @@ impl VoiceNoteManager {
 
         if !self.is_epoch_valid(rec_epoch) {
             return Err(core_err("Account switched during voice recording".into()));
+        }
+        if rec.capture_dead.load(Ordering::Acquire) {
+            let msg = rec
+                .capture_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Microphone capture interrupted".into());
+            return Err(core_err(msg));
         }
         let pcm = rec
             .samples
@@ -642,6 +731,24 @@ impl VoiceNoteManager {
             return Err(core_err(format!("write voice note: {e}")));
         }
         Ok((path, duration_ms.max(100)))
+    }
+
+    /// Cancel a specific recording ID (or older) without disturbing any newer recording already started.
+    pub fn cancel_recording_for_id(&self, expected_recording_id: u64) {
+        self.min_rec_id
+            .fetch_max(expected_recording_id.saturating_add(1), Ordering::AcqRel);
+        let rec = self.recorder.lock().ok().and_then(|mut g| {
+            if g.as_ref().is_some_and(|r| r.recording_id <= expected_recording_id) {
+                self.rec_gen.fetch_add(1, Ordering::AcqRel);
+                g.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut rec) = rec {
+            rec.shutdown();
+            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+        }
     }
 
     /// Cancel an active recording without producing a file (and invalidate any in-flight `start_recording`).
@@ -729,14 +836,18 @@ impl VoiceNoteManager {
         let paused_pw = Arc::clone(&paused);
         let pos_pw = Arc::clone(&position_ms);
         let fin_pw = Arc::clone(&finished);
+        let on_ev_pw = Arc::clone(&self.on_event);
         let dev = output_device.map(ToOwned::to_owned);
 
         let pw_thread = std::thread::Builder::new()
             .name("aizu-vn-play".into())
             .spawn(move || {
-                if let Err(e) = run_pw_playback(quit_rx, pcm, paused_pw, pos_pw, fin_pw, dev.as_deref()) {
+                if let Err(e) = run_pw_playback(quit_rx, pcm, paused_pw, pos_pw, Arc::clone(&fin_pw), dev.as_deref()) {
                     log::warn!("PipeWire voice note playback failed ({e})");
+                    (on_ev_pw)(CoreEvent::CoreError(format!("Voice note playback failed: {e}")));
                 }
+                // Always mark finished on exit so `watch_thread` never stays stuck at position 0!
+                fin_pw.store(true, Ordering::Release);
             })
             .map_err(|e| core_err(format!("spawn voice player: {e}")))?;
 
@@ -889,6 +1000,8 @@ fn run_pw_record(
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
     ring: Arc<Mutex<FixedPcmRing>>,
+    capture_dead: Arc<AtomicBool>,
+    capture_error: Arc<Mutex<Option<String>>>,
     input_device: Option<&str>,
 ) -> Result<(), String> {
     pw::init();
@@ -929,8 +1042,15 @@ fn run_pw_record(
                 }
             }
             pw::stream::StreamState::Error(err) => {
+                let msg = format!("PipeWire audio stream error: {err}");
+                if let Ok(mut g) = capture_error.lock()
+                    && g.is_none()
+                {
+                    *g = Some(msg.clone());
+                }
+                capture_dead.store(true, Ordering::Release);
                 if let Some(tx) = ready_state_tx.take() {
-                    let _ = tx.try_send(Err(format!("PipeWire audio stream error: {err}")));
+                    let _ = tx.try_send(Err(msg));
                 }
                 if let Some(ml) = loop_err_weak.upgrade() {
                     ml.quit();
@@ -1022,8 +1142,19 @@ fn run_pw_playback(
     let cursor = Arc::new(AtomicU64::new(0));
     let total = pcm.len() as u64;
 
+    let fin_err = Arc::clone(&finished);
+    let loop_err_weak = mainloop.downgrade();
     let _listener = stream
         .add_local_listener::<()>()
+        .state_changed(move |_stream, _ud, _old, new| {
+            if let pw::stream::StreamState::Error(err) = new {
+                log::warn!("PipeWire voice note playback stream error: {err}");
+                fin_err.store(true, Ordering::Release);
+                if let Some(ml) = loop_err_weak.upgrade() {
+                    ml.quit();
+                }
+            }
+        })
         .process(move |stream, _| unsafe {
             let b = stream.dequeue_raw_buffer();
             if b.is_null() {

@@ -189,7 +189,7 @@ impl ScreenCastCapture {
         let pw_mb = Arc::clone(&conv_mailbox);
         let frame_interval = Duration::from_millis((1000 / fps.max(5)) as u64);
 
-        let pw_thread = std::thread::Builder::new()
+        let pw_thread = match std::thread::Builder::new()
             .name("aizu-screencast".into())
             .spawn(move || {
                 if let Err(e) = run_pipewire_screencast(
@@ -205,8 +205,15 @@ impl ScreenCastCapture {
                     log::warn!("PipeWire ScreenCast stream ended: {e}");
                 }
                 alive_pw.store(false, Ordering::Release);
-            })
-            .map_err(|e| format!("spawn screencast thread: {e}"))?;
+            }) {
+            Ok(t) => t,
+            Err(e) => {
+                conv_stop.store(true, Ordering::Release);
+                conv_mailbox.1.notify_all();
+                let _ = conv_thread.join();
+                return Err(format!("spawn screencast thread: {e}"));
+            }
+        };
 
         let mut cap = Self {
             quit_tx: Some(quit_tx),

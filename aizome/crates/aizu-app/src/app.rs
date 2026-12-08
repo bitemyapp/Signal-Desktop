@@ -91,6 +91,9 @@ impl AizuApp {
             return;
         };
 
+        // Persist any unsaved composer/stowed drafts into the outgoing profile BEFORE shutting down
+        // its core so switching profiles directly never drops the user's latest draft edits!
+        self.persist_active_draft_before_exit();
         // Shut down any previous core cleanly before switching profiles.
         if let Some(prev) = self.state.core.take() {
             prev.shutdown();
@@ -392,6 +395,8 @@ impl AizuApp {
         self.state.account_gen = self.state.account_gen.wrapping_add(1);
         self.cleanup_all_temp_attachments();
         self.state.conversations.clear();
+        self.state.filter = ChatFilter::All;
+        self.state.sidebar_query.clear();
         self.state.active_conversation_id = None;
         self.state.messages.clear();
         self.state.has_more_older.clear();
@@ -403,6 +408,7 @@ impl AizuApp {
         self.state.revealed_spoilers.clear();
         self.state.voice_recording = Default::default();
         self.state.voice_recording_conversation_id = None;
+        self.state.voice_recording_id = None;
         self.state.voice_playback = None;
         self.state.group_rename_draft = None;
         self.state.staged_attachments.clear();
@@ -1107,7 +1113,10 @@ impl Program for AizuApp {
                     }
                 }
                 CoreEvent::VoiceRecordingState(st) => {
-                    self.state.voice_recording = st;
+                    // Drop late active meter ticks after the UI already finished or cancelled the recording.
+                    if !st.active || self.state.voice_recording_id.is_some() {
+                        self.state.voice_recording = st;
+                    }
                 }
                 CoreEvent::VoicePlaybackState(st) => {
                     self.state.voice_playback = st;
@@ -1614,13 +1623,20 @@ impl Program for AizuApp {
                                 c.last_message_status = Some("delivered".into());
                             }
                         } else if let Some(core) = self.state.core.clone() {
-                            if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
-                                c.draft = None;
-                            }
-                            // Clear any persisted SQLCipher draft synchronously right on submit so
-                            // sidebar/next-launch/Desktop stop showing sent text as Draft without
-                            // racing a new draft typed while send_message is awaiting the network.
-                            let _ = core.set_conversation_state(&cid, json!({ "draft": "" }));
+                            let prev_db_draft = self
+                                .state
+                                .conversations
+                                .iter_mut()
+                                .find(|c| c.id == cid)
+                                .and_then(|c| c.draft.take());
+                            // Do NOT wipe SQLCipher's draft before `save_message` commits! Pass the
+                            // expected draft into `send_message_with_mentions_for_epoch` so SQLCipher
+                            // clears the draft atomically inside the SAME savepoint as `save_message`
+                            // (zero crash data-loss window while attachments encrypt, and never
+                            // clobbers a newer draft typed concurrently!).
+                            let submitted_draft = prev_db_draft
+                                .or_else(|| (!trimmed.is_empty()).then(|| trimmed.clone()));
+                            let op_epoch = core.current_account_epoch();
                             let account_gen = self.state.account_gen;
                             let paths: Vec<PathBuf> = staged.iter().map(|s| s.path.clone()).collect();
                             let temp_paths: Vec<PathBuf> =
@@ -1631,12 +1647,14 @@ impl Program for AizuApp {
                             let cid_clone = cid.clone();
                             cx.spawn(move || {
                                 let res = core
-                                    .send_message_with_mentions(
+                                    .send_message_with_mentions_for_epoch(
+                                        op_epoch,
                                         &cid_clone,
                                         &trimmed,
                                         quote_id.as_deref(),
                                         &paths,
                                         &mentions,
+                                        submitted_draft.as_deref(),
                                     )
                                     .map_err(|e| e.to_string());
                                 let failed_draft = if res.is_ok() {
@@ -1709,6 +1727,8 @@ impl Program for AizuApp {
                                 {
                                     self.state.composer_mode = draft.mode;
                                 }
+                                let active_text = self.state.composer.text();
+                                self.persist_conversation_draft_text(&conversation_id, &active_text);
                             } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
                                 && !draft.is_empty()
                             {
@@ -1760,8 +1780,19 @@ impl Program for AizuApp {
                     } else {
                         m.body.clone()
                     };
+                    let author_name = m.author_name.clone();
+                    // If currently editing another message, restore the stowed ordinary draft
+                    // FIRST so switching directly from Edit -> Reply never overwrites or sends
+                    // the edit buffer as a new reply!
+                    if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
+                        if let Some(cid) = self.state.active_conversation_id.clone() {
+                            self.restore_draft_after_edit(&cid);
+                        } else {
+                            self.state.composer = EditorContent::new("");
+                        }
+                    }
                     self.state.composer_mode =
-                        ComposerMode::Reply { message_id, author_name: m.author_name.clone(), preview };
+                        ComposerMode::Reply { message_id, author_name, preview };
                     cx.focus("composer-input");
                 }
             }
@@ -2716,12 +2747,17 @@ impl Program for AizuApp {
                         let account_gen = self.state.account_gen;
                         cx.send(Msg::NewChatCreated { account_gen, result: Ok(convo) });
                     } else if let Some(core) = self.state.core.clone() {
+                        let op_epoch = core.current_account_epoch();
                         let account_gen = self.state.account_gen;
                         cx.spawn(move || {
                             let res = if tab == 0 {
-                                core.start_dm_conversation(&dm_query)
+                                core.start_dm_conversation_for_epoch(op_epoch, &dm_query)
                             } else {
-                                core.create_group_conversation(&group_name, &selected_members)
+                                core.create_group_conversation_for_epoch(
+                                    op_epoch,
+                                    &group_name,
+                                    &selected_members,
+                                )
                             };
                             Msg::NewChatCreated {
                                 account_gen,
@@ -2912,8 +2948,12 @@ impl Program for AizuApp {
                 }
             }
             Msg::StartVoiceRecording => {
-                self.state.voice_recording_conversation_id = self.state.active_conversation_id.clone();
+                let Some(cid) = self.state.active_conversation_id.clone() else {
+                    return;
+                };
+                self.state.voice_recording_conversation_id = Some(cid.clone());
                 if self.state.options.demo {
+                    self.state.voice_recording_id = Some(1);
                     self.state.voice_recording = aizu_protocol::VoiceRecordingState {
                         active: true,
                         duration_ms: 1400,
@@ -2921,9 +2961,11 @@ impl Program for AizuApp {
                     };
                 } else if let Some(core) = self.state.core.clone() {
                     let op_epoch = core.current_account_epoch();
+                    let rec_id = core.next_voice_recording_id();
+                    self.state.voice_recording_id = Some(rec_id);
                     cx.spawn(move || {
                         Msg::ActionCompleted(
-                            core.start_voice_recording_for_epoch(op_epoch)
+                            core.start_voice_recording_for_epoch(op_epoch, rec_id, &cid)
                                 .map(|_| ())
                                 .map_err(|e| e.to_string()),
                         )
@@ -2931,6 +2973,7 @@ impl Program for AizuApp {
                 }
             }
             Msg::FinishVoiceRecording => {
+                let rec_id = self.state.voice_recording_id.take();
                 let Some(cid) = self
                     .state
                     .voice_recording_conversation_id
@@ -2992,23 +3035,62 @@ impl Program for AizuApp {
                     self.upsert_message(msg, cx);
                 } else if let Some(core) = self.state.core.clone() {
                     self.state.voice_recording = Default::default();
+                    let op_epoch = core.current_account_epoch();
                     let account_gen = self.state.account_gen;
+                    let recovery_dir = self.ensure_paste_temp_dir();
                     cx.spawn(move || {
-                        let res = core
-                            .finish_voice_recording_and_send(&cid)
-                            .map_err(|e| e.to_string());
-                        Msg::MessageSent { account_gen, conversation_id: cid, failed_draft: None, result: res }
+                        match core.finish_voice_recording_and_send_for_epoch(
+                            op_epoch,
+                            rec_id,
+                            &cid,
+                            recovery_dir.as_deref(),
+                        ) {
+                            Ok(w) => Msg::MessageSent {
+                                account_gen,
+                                conversation_id: cid,
+                                failed_draft: None,
+                                result: Ok(w),
+                            },
+                            Err((err, recovered_path)) => {
+                                let failed_draft = recovered_path.map(|path| {
+                                    let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                    SavedDraft {
+                                        text: String::new(),
+                                        attachments: vec![StagedAttachment {
+                                            path,
+                                            file_name: "voice-note.ogg".into(),
+                                            size_bytes,
+                                            is_image: false,
+                                            is_temp: true,
+                                        }],
+                                        mode: ComposerMode::Normal,
+                                        mentions: Vec::new(),
+                                    }
+                                });
+                                Msg::MessageSent {
+                                    account_gen,
+                                    conversation_id: cid,
+                                    failed_draft,
+                                    result: Err(err),
+                                }
+                            }
+                        }
                     });
                 }
             }
             Msg::CancelVoiceRecording => {
                 self.state.voice_recording = Default::default();
                 self.state.voice_recording_conversation_id = None;
+                let rec_id = self.state.voice_recording_id.take();
                 if !self.state.options.demo
                     && let Some(core) = self.state.core.clone()
                 {
                     cx.spawn(move || {
-                        core.cancel_voice_recording();
+                        if let Some(id) = rec_id {
+                            core.cancel_voice_recording_for_id(id);
+                        } else {
+                            core.cancel_voice_recording();
+                        }
                         Msg::ActionCompleted(Ok(()))
                     });
                 }

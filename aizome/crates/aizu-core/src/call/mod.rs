@@ -533,6 +533,11 @@ impl CallManager {
         }
         self.set_snapshot(Some(init_state.clone()));
 
+        // Evaluate IP-hiding policy BEFORE sending CallMessage::Offer because a successful Offer
+        // delivery clears `discoveredUnregisteredAt` on a re-registered contact (matching Desktop
+        // `calling.preload.ts:4433` + `isConversationEverUnregistered.std.ts:13`)!
+        let hide_ip = net.should_hide_call_ip(&peer_sid);
+
         // Send encrypted CallMessage::Offer to peer.
         if let Err(e) = net.send_call_message(&creds, &peer_sid, call_msg, true).await {
             self.clear_if_matches(call_id);
@@ -565,7 +570,6 @@ impl CallManager {
         }
 
         // Spawn the UDP/ICE/TURN/SRTP/PipeWire/VP8 session loop.
-        let hide_ip = net.should_hide_call_ip(&peer_sid);
         let mgr = Arc::clone(self);
         let net_c = Arc::clone(net);
         let cid = conversation_id.to_owned();
@@ -1481,29 +1485,42 @@ impl VideoSessionState {
         self.stop_screen_share();
     }
 
-    fn install_screen_share(&mut self, sc: ScreenCastCapture) {
+    fn install_screen_share(&mut self, mut sc: ScreenCastCapture) -> Result<(), String> {
+        // Initialize the VP8 encoder BEFORE stopping any working camera so an encoder failure
+        // never tears down live camera capture or claims "Sharing screen" while sending no frames!
+        let new_enc = if self
+            .vp8_enc
+            .as_ref()
+            .is_none_or(|e| e.dimensions() != (sc.width, sc.height))
+        {
+            match Vp8Encoder::new(
+                sc.width,
+                sc.height,
+                DEFAULT_VIDEO_FPS,
+                DEFAULT_VIDEO_BITRATE_KBPS,
+            ) {
+                Ok(enc) => Some(enc),
+                Err(e) => {
+                    sc.stop();
+                    return Err(format!("Screen share video encoder unavailable: {e}"));
+                }
+            }
+        } else {
+            None
+        };
         if let Some(mut cam) = self.camera.take() {
             cam.stop();
         }
         self.stop_screen_share();
         self.is_video_call = true;
-        if self
-            .vp8_enc
-            .as_ref()
-            .is_none_or(|e| e.dimensions() != (sc.width, sc.height))
-        {
-            self.vp8_enc = Vp8Encoder::new(
-                sc.width,
-                sc.height,
-                DEFAULT_VIDEO_FPS,
-                DEFAULT_VIDEO_BITRATE_KBPS,
-            )
-            .ok();
+        if let Some(enc) = new_enc {
+            self.vp8_enc = Some(enc);
         }
         self.screencast = Some(sc);
         self.screen_sharing = true;
         self.local_video_enabled = true;
         self.force_keyframe = true;
+        Ok(())
     }
 
     fn stop_screen_share(&mut self) {
@@ -2092,10 +2109,15 @@ async fn run_call_session(mut args: CallSessionArgs) {
             } => {
                 pending_sc_picker = None;
                 let detail = match sc_res {
-                    Ok(sc) => {
-                        video.install_screen_share(sc);
-                        Some("Sharing screen".into())
-                    }
+                    Ok(sc) => match video.install_screen_share(sc) {
+                        Ok(()) => Some("Sharing screen".into()),
+                        Err(e) => {
+                            video.screen_sharing = video.screencast.is_some();
+                            video.local_video_enabled =
+                                video.camera.is_some() || video.screencast.is_some();
+                            Some(e)
+                        }
+                    },
                     Err(e) => {
                         // Keep active camera / existing screen share untouched on cancel or error,
                         // and reconcile flags strictly to live capture state so peers never see

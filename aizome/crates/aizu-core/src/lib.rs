@@ -256,6 +256,29 @@ impl NativeCore {
         attachment_paths: &[PathBuf],
         mentions: &[(String, String)],
     ) -> Result<Option<WireMessage>, CoreError> {
+        let op_epoch = self.current_account_epoch();
+        self.send_message_with_mentions_for_epoch(
+            op_epoch,
+            conversation_id,
+            body,
+            quote_message_id,
+            attachment_paths,
+            mentions,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_message_with_mentions_for_epoch(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        body: &str,
+        quote_message_id: Option<&str>,
+        attachment_paths: &[PathBuf],
+        mentions: &[(String, String)],
+        submitted_draft: Option<&str>,
+    ) -> Result<Option<WireMessage>, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
         let body = body.to_owned();
@@ -269,9 +292,21 @@ impl NativeCore {
             })
             .collect();
         let mentions = mentions.to_vec();
+        let draft_owned = submitted_draft.map(ToOwned::to_owned);
         self.rt.block_on(async move {
-            net.send_text_message(&cid, &body, quote.as_deref(), &atts, &mentions, None, false, None)
-                .await
+            net.send_text_message_with_options(
+                &cid,
+                &body,
+                quote.as_deref(),
+                &atts,
+                &mentions,
+                None,
+                false,
+                None,
+                Some(op_epoch),
+                draft_owned.as_deref(),
+            )
+            .await
         })
     }
 
@@ -287,10 +322,19 @@ impl NativeCore {
     }
 
     pub fn start_dm_conversation(&self, query: &str) -> Result<WireConversation, CoreError> {
+        let op_epoch = self.current_account_epoch();
+        self.start_dm_conversation_for_epoch(op_epoch, query)
+    }
+
+    pub fn start_dm_conversation_for_epoch(
+        &self,
+        op_epoch: u64,
+        query: &str,
+    ) -> Result<WireConversation, CoreError> {
         let net = self.net()?;
         let q = query.to_owned();
         self.rt
-            .block_on(async move { net.start_dm_conversation(&q).await })
+            .block_on(async move { net.start_dm_conversation_for_epoch(Some(op_epoch), &q).await })
     }
 
     pub fn create_group_conversation(
@@ -298,11 +342,23 @@ impl NativeCore {
         title: &str,
         member_conversation_ids: &[String],
     ) -> Result<WireConversation, CoreError> {
+        let op_epoch = self.current_account_epoch();
+        self.create_group_conversation_for_epoch(op_epoch, title, member_conversation_ids)
+    }
+
+    pub fn create_group_conversation_for_epoch(
+        &self,
+        op_epoch: u64,
+        title: &str,
+        member_conversation_ids: &[String],
+    ) -> Result<WireConversation, CoreError> {
         let net = self.net()?;
         let t = title.to_owned();
         let members = member_conversation_ids.to_vec();
-        self.rt
-            .block_on(async move { net.create_group_conversation(&t, &members).await })
+        self.rt.block_on(async move {
+            net.create_group_conversation_for_epoch(Some(op_epoch), &t, &members)
+                .await
+        })
     }
 
     pub fn update_group_name(
@@ -355,12 +411,26 @@ impl NativeCore {
             .unwrap_or(0)
     }
 
-    pub fn start_voice_recording(&self) -> Result<VoiceRecordingState, CoreError> {
-        let op_epoch = self.current_account_epoch();
-        self.start_voice_recording_for_epoch(op_epoch)
+    pub fn next_voice_recording_id(&self) -> u64 {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.voice_notes.allocate_recording_id()))
+            .unwrap_or(0)
     }
 
-    pub fn start_voice_recording_for_epoch(&self, op_epoch: u64) -> Result<VoiceRecordingState, CoreError> {
+    pub fn start_voice_recording(&self, conversation_id: &str) -> Result<VoiceRecordingState, CoreError> {
+        let op_epoch = self.current_account_epoch();
+        let rec_id = self.next_voice_recording_id();
+        self.start_voice_recording_for_epoch(op_epoch, rec_id, conversation_id)
+    }
+
+    pub fn start_voice_recording_for_epoch(
+        &self,
+        op_epoch: u64,
+        recording_id: u64,
+        conversation_id: &str,
+    ) -> Result<VoiceRecordingState, CoreError> {
         let (vn, input_dev) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
@@ -369,16 +439,36 @@ impl NativeCore {
                 sess.net.calls().selected_devices().audio_input,
             )
         };
-        vn.start_recording(input_dev.as_deref(), op_epoch)
+        vn.start_recording(input_dev.as_deref(), op_epoch, recording_id, conversation_id)
     }
 
     pub fn finish_voice_recording_and_send(
         &self,
         conversation_id: &str,
     ) -> Result<Option<WireMessage>, CoreError> {
+        let op_epoch = self.current_account_epoch();
+        self.finish_voice_recording_and_send_for_epoch(op_epoch, None, conversation_id, None)
+            .map_err(|(msg, _)| core_err(msg))
+    }
+
+    /// Finish recording for `(op_epoch, expected_recording_id, conversation_id)` and send as a voice
+    /// note. If pre-persist delivery fails on the SAME account (e.g., removed from group while
+    /// recording) and `recovery_dir` is provided, moves the encoded Ogg file into `recovery_dir`
+    /// (`0o600`, `create_new`) and returns `Err((msg, Some(recovered_path)))` so the UI preserves
+    /// the recording in `failed_draft` instead of destroying it! Always unlinks the `temp_media` copy.
+    pub fn finish_voice_recording_and_send_for_epoch(
+        &self,
+        op_epoch: u64,
+        expected_recording_id: Option<u64>,
+        conversation_id: &str,
+        recovery_dir: Option<&Path>,
+    ) -> Result<Option<WireMessage>, (String, Option<PathBuf>)> {
         let (vn, net, db_arc, temp_dir) = {
-            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
-            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            let g = self
+                .session
+                .lock()
+                .map_err(|_| ("session poisoned".to_owned(), None))?;
+            let sess = g.as_ref().ok_or_else(|| (CoreError::Disconnected.to_string(), None))?;
             (
                 Arc::clone(&sess.voice_notes),
                 Arc::clone(&sess.net),
@@ -386,22 +476,81 @@ impl NativeCore {
                 sess.temp_media.path().to_path_buf(),
             )
         };
-        let (ogg_path, duration_ms) = vn.finish_recording(&temp_dir, &db_arc)?;
+        if net.current_account_epoch() != op_epoch {
+            return Err(("Account switched before finishing voice recording".into(), None));
+        }
+        let (ogg_path, duration_ms) = vn
+            .finish_recording(expected_recording_id, conversation_id, &temp_dir, &db_arc)
+            .map_err(|e| (e.to_string(), None))?;
         let cid = conversation_id.to_owned();
         let att = crate::net::OutboundAttachment {
             path: ogg_path.to_string_lossy().into_owned(),
             file_name: Some("voice-note.ogg".into()),
             content_type: Some("audio/ogg; codecs=opus".into()),
         };
+        let net_for_send = Arc::clone(&net);
         let res = self.rt.block_on(async move {
-            net.send_text_message(&cid, "", None, &[att], &[], None, true, Some(duration_ms))
+            net_for_send
+                .send_text_message_with_options(
+                    &cid,
+                    "",
+                    None,
+                    &[att],
+                    &[],
+                    None,
+                    true,
+                    Some(duration_ms),
+                    Some(op_epoch),
+                    None,
+                )
                 .await
         });
-        // Always unlink the temporary plaintext Ogg file whether send succeeded or failed
-        // (`send_text_message` already encrypted & staged into `attachments.noindex` before upload,
-        // and on pre-persist / account-switch error leaving plaintext in `temp_media` would leak!).
-        let _ = fs::remove_file(&ogg_path);
-        res
+        match res {
+            Ok(w) => {
+                let _ = fs::remove_file(&ogg_path);
+                Ok(w)
+            }
+            Err(e) => {
+                let recovered = if net.current_account_epoch() == op_epoch
+                    && let Some(rdir) = recovery_dir
+                {
+                    let rec_name = format!(
+                        "voice-note-recovery-{}-{}.ogg",
+                        crate::db::now_ms(),
+                        uuid::Uuid::new_v4()
+                    );
+                    let dest = rdir.join(rec_name);
+                    let saved_ok = fs::read(&ogg_path).ok().and_then(|bytes| {
+                        #[cfg(unix)]
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let mut opts = fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        opts.mode(0o600);
+                        let mut f = opts.open(&dest).ok()?;
+                        use std::io::Write;
+                        f.write_all(&bytes).ok()?;
+                        Some(())
+                    });
+                    if saved_ok.is_some() {
+                        if net.current_account_epoch() == op_epoch {
+                            Some(dest)
+                        } else {
+                            let _ = fs::remove_file(&dest);
+                            None
+                        }
+                    } else {
+                        let _ = fs::remove_file(&dest);
+                        None
+                    }
+                } else {
+                    None
+                };
+                // Always unlink the temporary copy in `temp_media`.
+                let _ = fs::remove_file(&ogg_path);
+                Err((e.to_string(), recovered))
+            }
+        }
     }
 
     pub fn cancel_voice_recording(&self) {
@@ -409,6 +558,14 @@ impl NativeCore {
             && let Some(sess) = g.as_ref()
         {
             sess.voice_notes.cancel_recording();
+        }
+    }
+
+    pub fn cancel_voice_recording_for_id(&self, recording_id: u64) {
+        if let Ok(g) = self.session.lock()
+            && let Some(sess) = g.as_ref()
+        {
+            sess.voice_notes.cancel_recording_for_id(recording_id);
         }
     }
 
@@ -797,7 +954,14 @@ impl NativeCore {
     }
 
     pub fn set_verified(&self, conversation_id: &str) -> Result<bool, CoreError> {
-        let (verified, convo) = self.with_db(|db| {
+        let (db_arc, net) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (Arc::clone(&sess.db), Arc::clone(&sess.net))
+        };
+        let (verified, convo, op_epoch) = {
+            let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let op_epoch = net.current_account_epoch();
             let c = db
                 .get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
@@ -808,9 +972,9 @@ impl NativeCore {
                 .ok_or_else(|| core_err("Not a 1:1 conversation".into()))?;
             let v = db.toggle_verified(sid)?;
             let updated = db.get_conversation(conversation_id, false)?;
-            Ok((v, updated))
-        })?;
-        (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo]));
+            (v, updated, op_epoch)
+        };
+        net.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![convo]));
         Ok(verified)
     }
 
