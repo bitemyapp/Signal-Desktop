@@ -619,6 +619,7 @@ pub struct SignalDb {
     has_expires_at: bool,
     message_cols: HashSet<String>,
     convo_cols: HashSet<String>,
+    convo_indexed_cols: HashSet<String>,
     attachment_cols: HashSet<String>,
     read_only: bool,
     /// Exclusive bidirectional writer lock held while this writable `SignalDb` is open, preventing
@@ -1028,6 +1029,7 @@ impl SignalDb {
         let has_expires_at = table_has_column_including_generated(&conn, "messages", "expiresAt");
         let message_cols = table_columns(&conn, "messages");
         let convo_cols = table_columns(&conn, "conversations");
+        let convo_indexed_cols = table_indexed_leading_columns(&conn, "conversations");
         let attachment_cols = if has_message_attachments {
             table_columns(&conn, "message_attachments")
         } else {
@@ -1043,6 +1045,7 @@ impl SignalDb {
             has_expires_at,
             message_cols,
             convo_cols,
+            convo_indexed_cols,
             attachment_cols,
             read_only: false,
             _writer_lock: Some(writer_lock),
@@ -1087,6 +1090,7 @@ impl SignalDb {
         let has_expires_at = table_has_column_including_generated(&conn, "messages", "expiresAt");
         let message_cols = table_columns(&conn, "messages");
         let convo_cols = table_columns(&conn, "conversations");
+        let convo_indexed_cols = table_indexed_leading_columns(&conn, "conversations");
         let attachment_cols = if has_message_attachments {
             table_columns(&conn, "message_attachments")
         } else {
@@ -1102,6 +1106,7 @@ impl SignalDb {
             has_expires_at,
             message_cols,
             convo_cols,
+            convo_indexed_cols,
             attachment_cols,
             read_only: true,
             _writer_lock: None,
@@ -1410,26 +1415,56 @@ impl SignalDb {
         }
     }
 
-    /// O(1) indexed SQL lookup for a conversation ID by `serviceId`/`uuid` — NEVER triggers
-    /// `ConvoIndex::load` full-table scans when a group member has no direct conversation!
+    /// O(log N) indexed SQL lookup for a conversation ID by `serviceId`/`uuid` using exact
+    /// indexed equality (NO `lower(...)` wrapper, which defeats plain `conversations(serviceId)`
+    /// B-tree indexes!) and NEVER scanning unindexed columns or triggering `ConvoIndex::load`!
     pub fn find_conversation_id_by_service_id_indexed(&self, service_id: &str) -> Option<String> {
         let norm = normalize_service_id(service_id);
         let bare = norm.strip_prefix("PNI:").unwrap_or(&norm);
-        if self.convo_cols.contains("serviceId") {
-            let sql = if self.convo_cols.contains("uuid") {
-                "SELECT id FROM conversations WHERE lower(serviceId) = lower(?1) OR lower(uuid) = lower(?2) LIMIT 1"
-            } else {
-                "SELECT id FROM conversations WHERE lower(serviceId) = lower(?1) OR lower(serviceId) = lower(?2) LIMIT 1"
-            };
+        if self.convo_cols.contains("serviceId") && self.convo_indexed_cols.contains("serviceId") {
             if let Ok(Some(id)) = self
                 .conn
-                .query_row(sql, params![&norm, bare], |r| r.get::<_, String>(0))
+                .query_row(
+                    "SELECT id FROM conversations WHERE serviceId = ?1 LIMIT 1",
+                    [&norm],
+                    |r| r.get::<_, String>(0),
+                )
                 .optional()
             {
                 return Some(id);
             }
+            if bare != norm
+                && let Ok(Some(id)) = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM conversations WHERE serviceId = ?1 LIMIT 1",
+                        [bare],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+            {
+                return Some(id);
+            }
+        }
+        if self.convo_cols.contains("uuid")
+            && self.convo_indexed_cols.contains("uuid")
+            && let Ok(Some(id)) = self
+                .conn
+                .query_row(
+                    "SELECT id FROM conversations WHERE uuid = ?1 LIMIT 1",
+                    [bare],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+        {
+            return Some(id);
         }
         None
+    }
+
+    fn our_conversation_id(&self) -> Option<String> {
+        self.our_aci()
+            .and_then(|aci| self.find_conversation_id_by_service_id_indexed(&aci))
     }
 
     pub fn find_conversation_id_by_service_id(&self, service_id: &str) -> Option<String> {
@@ -1656,6 +1691,7 @@ impl SignalDb {
                 "aizu_early_read_syncs",
                 "aizu_early_edits",
                 "aizu_pending_sync_transcripts",
+                "aizu_pending_body_attachments",
                 "aizu_draft_voice_notes",
                 "aizu_send_log_resends",
                 "aizu_send_log",
@@ -1779,6 +1815,11 @@ impl SignalDb {
                     timestamp INTEGER NOT NULL,
                     is_edit INTEGER NOT NULL DEFAULT 0,
                     content_bytes BLOB NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS aizu_pending_body_attachments (
+                    message_id TEXT PRIMARY KEY NOT NULL,
+                    owner_aci TEXT NOT NULL,
                     created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS aizu_draft_voice_notes (
@@ -1970,6 +2011,7 @@ impl SignalDb {
                 "aizu_early_read_syncs",
                 "aizu_early_edits",
                 "aizu_pending_sync_transcripts",
+                "aizu_pending_body_attachments",
                 "aizu_draft_voice_notes",
                 "aizu_send_log_resends",
             ] {
@@ -2073,6 +2115,7 @@ impl SignalDb {
                 [aci],
             );
         }
+        self.prune_orphaned_pending_sync_transcripts();
         Ok(())
     }
 
@@ -2854,14 +2897,16 @@ impl SignalDb {
             [&owner_norm],
         );
         let edit_flag = if is_edit { 1 } else { 0 };
-        let id = if is_recipient_update {
-            format!("{message_id}:{timestamp}:{edit_flag}:ru:{}", uuid::Uuid::new_v4())
-        } else {
-            format!("{message_id}:{timestamp}:{edit_flag}:full")
-        };
+        let kind = if is_recipient_update { "ru" } else { "full" };
+        // Always assign a unique UUID primary key so an earlier in-flight transcript completion
+        // can NEVER overwrite or delete a newer retry's queued transcript row!
+        let id = format!(
+            "{message_id}:{timestamp}:{edit_flag}:{kind}:{}",
+            uuid::Uuid::new_v4()
+        );
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO aizu_pending_sync_transcripts
+                "INSERT INTO aizu_pending_sync_transcripts
                  (id, owner_aci, message_id, timestamp, is_edit, content_bytes, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
@@ -2876,6 +2921,138 @@ impl SignalDb {
             )
             .map_err(|e| core_err(format!("record_pending_sync_transcript: {e}")))?;
         Ok(Some(id))
+    }
+
+    pub fn has_pending_sync_transcript(&self, id: &str) -> bool {
+        if !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT 1 FROM aizu_pending_sync_transcripts WHERE id = ?1 LIMIT 1",
+                [id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Check whether the initial full transcript for `message_id` (or edit revision `timestamp`)
+    /// has already been marked synced in SQLCipher so a queued retry transcript upgrades to
+    /// `is_recipient_update = true` instead of being dropped as a duplicate by linked Desktop!
+    pub fn is_message_or_edit_synced(&self, message_id: &str, timestamp: u64, is_edit: bool) -> bool {
+        let Some(raw) = self.get_message_raw(message_id) else {
+            return false;
+        };
+        if !is_edit {
+            return raw.get("synced").and_then(Value::as_bool).unwrap_or(false);
+        }
+        if raw.get("editMessageTimestamp").and_then(Value::as_u64) == Some(timestamp)
+            && raw.get("editSynced").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return true;
+        }
+        raw.get("editHistory")
+            .and_then(Value::as_array)
+            .is_some_and(|hist| {
+                hist.iter().any(|rev| {
+                    rev.get("timestamp").and_then(Value::as_u64) == Some(timestamp)
+                        && rev.get("editSynced").and_then(Value::as_bool).unwrap_or(false)
+                })
+            })
+    }
+
+    /// Purge orphaned or deleted/erased/expired rows from `aizu_pending_sync_transcripts` (and
+    /// `aizu_pending_body_attachments`) — e.g. when Signal-Desktop expired and deleted a
+    /// disappearing message from `messages` while Aizu was closed! Runs on EVERY writable open
+    /// and every expiry sweep (including `--offline`).
+    pub fn prune_orphaned_pending_sync_transcripts(&self) {
+        if self.read_only {
+            return;
+        }
+        let now = now_ms() as i64;
+        if table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            let expired_subquery = if self.has_expires_at {
+                "OR message_id IN (SELECT id FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= ?1)"
+            } else {
+                "OR message_id IN (SELECT id FROM messages WHERE expireTimer > 0 AND expirationStartTimestamp > 0 AND (expirationStartTimestamp + (expireTimer * 1000)) <= ?1)"
+            };
+            let erased_col = if self.message_cols.contains("isErased") {
+                "COALESCE(isErased, json_extract(json, '$.isErased'), 0) != 0"
+            } else {
+                "COALESCE(json_extract(json, '$.isErased'), 0) != 0"
+            };
+            let sql = format!(
+                "DELETE FROM aizu_pending_sync_transcripts
+                 WHERE message_id NOT IN (SELECT id FROM messages)
+                    OR message_id IN (
+                        SELECT id FROM messages
+                        WHERE {erased_col}
+                           OR COALESCE(json_extract(json, '$.deletedForEveryone'), 0) != 0
+                    )
+                    {expired_subquery}"
+            );
+            let _ = self.conn.execute(&sql, [now]);
+        }
+        if table_exists(&self.conn, "aizu_pending_body_attachments") {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_pending_body_attachments
+                 WHERE message_id NOT IN (SELECT id FROM messages)",
+                [],
+            );
+        }
+    }
+
+    pub fn record_pending_body_attachment(&self, owner_aci: &str, message_id: &str) {
+        if self.read_only
+            || message_id.is_empty()
+            || !table_exists(&self.conn, "aizu_pending_body_attachments")
+        {
+            return;
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO aizu_pending_body_attachments (message_id, owner_aci, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![message_id, &owner_norm, now_ms() as i64],
+        );
+    }
+
+    pub fn list_pending_body_attachments(&self, owner_aci: &str, limit: usize) -> Vec<String> {
+        if self.read_only || !table_exists(&self.conn, "aizu_pending_body_attachments") {
+            return Vec::new();
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_body_attachments WHERE lower(owner_aci) != lower(?1)",
+            [&owner_norm],
+        );
+        self.conn
+            .prepare(
+                "SELECT message_id FROM aizu_pending_body_attachments
+                 WHERE lower(owner_aci) = lower(?1)
+                 ORDER BY created_at ASC
+                 LIMIT ?2",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![&owner_norm, limit as i64], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn delete_pending_body_attachment(&self, message_id: &str) {
+        if self.read_only || !table_exists(&self.conn, "aizu_pending_body_attachments") {
+            return;
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM aizu_pending_body_attachments WHERE message_id = ?1",
+            [message_id],
+        );
     }
 
     pub fn list_pending_sync_transcripts(
@@ -3065,17 +3242,20 @@ impl SignalDb {
         Ok(self.get_conversation(conversation_id, false).ok())
     }
 
-    /// Lightweight O(1) indexed display-name + blocked resolver for group calls: uses ONLY indexed
-    /// SQL column lookup (NEVER falls back to `ConvoIndex::load` full-table JSON scans when a
-    /// group member has no direct conversation row!).
+    /// Lightweight O(log N) indexed display-name + blocked resolver for group calls: uses ONLY
+    /// exact indexed SQL column lookup (NEVER `lower(...)` scans and NEVER `ConvoIndex::load`!).
     pub fn resolve_member_display_and_blocked(&self, sid: &str) -> (String, bool) {
         let norm = normalize_service_id(sid);
         let convo_opt = self
             .find_conversation_id_by_service_id_indexed(&norm)
             .and_then(|cid| self.get_conversation_raw(&cid));
         let blocked = self.is_sender_blocked(&norm, convo_opt.as_ref());
-        let name = convo_opt
-            .as_ref()
+        let name = Self::display_name_from_convo(convo_opt.as_ref(), &norm);
+        (name, blocked)
+    }
+
+    fn display_name_from_convo(convo: Option<&Value>, fallback: &str) -> String {
+        convo
             .map(|c| {
                 for k in ["name", "profileFullName", "profileName", "e164", "username"] {
                     if let Some(s) = c.get(k).and_then(Value::as_str).map(str::trim)
@@ -3084,10 +3264,106 @@ impl SignalDb {
                         return s.to_owned();
                     }
                 }
-                norm.clone()
+                fallback.to_owned()
             })
-            .unwrap_or(norm);
-        (name, blocked)
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Batched O(M log N) group-call member display & blocked resolver: loads `blocked-uuids` and
+    /// `blocked` items ONCE and reuses ONE exact indexed SQL statement (`WHERE serviceId = ?1`)
+    /// so the 1-second group roster poll never scans `conversations` or re-queries `items` N times!
+    pub fn resolve_group_members_display_and_blocked(
+        &self,
+        raw_sids: &[String],
+    ) -> (Vec<(String, String)>, HashSet<String>) {
+        let mut blocked_sids: HashSet<String> = HashSet::new();
+        for key in ["blocked-uuids", "blockedUuids"] {
+            if let Some(arr) = self.get_item(key).and_then(|v| v.as_array().cloned()) {
+                for entry in arr {
+                    if let Some(s) = entry
+                        .get("serviceId")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.as_str())
+                    {
+                        blocked_sids.insert(normalize_service_id(s));
+                    }
+                }
+            }
+        }
+        let mut blocked_e164s: HashSet<String> = HashSet::new();
+        if let Some(arr) = self.get_item("blocked").and_then(|v| v.as_array().cloned()) {
+            for entry in arr {
+                if let Some(s) = entry
+                    .get("e164")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.as_str())
+                    && !s.is_empty()
+                {
+                    blocked_e164s.insert(s.to_owned());
+                }
+            }
+        }
+
+        let mut sid_stmt = if self.convo_cols.contains("serviceId")
+            && self.convo_indexed_cols.contains("serviceId")
+        {
+            self.conn
+                .prepare("SELECT json FROM conversations WHERE serviceId = ?1 LIMIT 1")
+                .ok()
+        } else {
+            None
+        };
+        let mut uuid_stmt = if self.convo_cols.contains("uuid")
+            && self.convo_indexed_cols.contains("uuid")
+        {
+            self.conn
+                .prepare("SELECT json FROM conversations WHERE uuid = ?1 LIMIT 1")
+                .ok()
+        } else {
+            None
+        };
+
+        let mut members: Vec<(String, String)> = Vec::with_capacity(raw_sids.len());
+        let mut blocked_members: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::with_capacity(raw_sids.len());
+
+        for raw in raw_sids {
+            let norm = normalize_service_id(raw);
+            if norm.is_empty() || !seen.insert(norm.clone()) {
+                continue;
+            }
+            let bare = norm.strip_prefix("PNI:").unwrap_or(&norm);
+            let mut raw_json: Option<String> = None;
+            if let Some(ref mut stmt) = sid_stmt {
+                raw_json = stmt.query_row([&norm], |r| r.get(0)).optional().ok().flatten();
+                if raw_json.is_none() && bare != norm {
+                    raw_json = stmt.query_row([bare], |r| r.get(0)).optional().ok().flatten();
+                }
+            }
+            if raw_json.is_none()
+                && let Some(ref mut stmt) = uuid_stmt
+            {
+                raw_json = stmt.query_row([bare], |r| r.get(0)).optional().ok().flatten();
+            }
+            let convo_opt = raw_json.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let is_blocked = blocked_sids.contains(&norm)
+                || convo_opt
+                    .as_ref()
+                    .and_then(|c| c.get("isBlocked"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                || convo_opt
+                    .as_ref()
+                    .and_then(|c| c.get("e164"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| blocked_e164s.contains(e));
+            if is_blocked {
+                blocked_members.insert(norm.clone());
+            }
+            let name = Self::display_name_from_convo(convo_opt.as_ref(), &norm);
+            members.push((norm, name));
+        }
+        (members, blocked_members)
     }
 
     /// Prune send-log payloads older than 24 hours (also called periodically by the sweeper so
@@ -4300,6 +4576,30 @@ impl SignalDb {
         self.get_conversation(id, true)
     }
 
+    /// Lightweight draft-only persistence returning the monotonic `draftTimestamp` (or `None` when
+    /// cleared) WITHOUT building `ConvoIndex` or emitting `ConversationsUpdated`.
+    pub fn set_conversation_draft(&self, id: &str, draft: &str) -> Result<Option<u64>, CoreError> {
+        let mut val = self
+            .get_conversation_raw(id)
+            .ok_or_else(|| core_err(format!("Conversation not found: {id}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| core_err("conversation JSON is not an object".into()))?;
+        let ts_out = if draft.is_empty() {
+            obj.remove("draft");
+            obj.remove("draftTimestamp");
+            None
+        } else {
+            let prev_ts = obj.get("draftTimestamp").and_then(Value::as_u64).unwrap_or(0);
+            let next_ts = now_ms().max(prev_ts.saturating_add(1));
+            obj.insert("draft".into(), Value::String(draft.to_owned()));
+            obj.insert("draftTimestamp".into(), json!(next_ts));
+            Some(next_ts)
+        };
+        self.upsert_conversation_raw(id, &val)?;
+        Ok(ts_out)
+    }
+
     /// Marks unread messages in `conversation_id` as read in SQLite (strictly transitioning
     /// `readStatus = 1 (Unread)` -> `0 (Read)` without downgrading `2 (Viewed)`!), clears
     /// `markedUnread` and sets `unreadCount = 0`, returning `(sender_service_id, sent_at)` pairs
@@ -4656,6 +4956,10 @@ impl SignalDb {
             .collect();
 
         if expired.is_empty() {
+            // Even when no rows in `messages` just expired, Signal-Desktop may have expired and
+            // deleted a disappearing message while Aizu was closed — always prune orphaned pending
+            // sync transcripts on every sweep (including `--offline`)!
+            self.prune_orphaned_pending_sync_transcripts();
             return Ok(Vec::new());
         }
 
@@ -4682,6 +4986,8 @@ impl SignalDb {
                 }
             }
         }
+
+        self.prune_orphaned_pending_sync_transcripts();
 
         // Refresh lastMessage preview on touched conversations so deleted disappearing texts don't linger.
         for cid in touched_convos {
@@ -5381,6 +5687,12 @@ impl SignalDb {
                 [message_id],
             );
         }
+        if table_exists(&self.conn, "aizu_pending_body_attachments") {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_pending_body_attachments WHERE message_id = ?1",
+                [message_id],
+            );
+        }
         if table_exists(&self.conn, "sendLogMessageIds") {
             if table_exists(&self.conn, "aizu_send_log_resends") {
                 let _ = self.conn.execute(
@@ -5959,9 +6271,15 @@ impl SignalDb {
         }
 
         // Keep sidebar `lastMessageStatus` in sync when updating the conversation's latest outgoing message.
+        let self_cid = self.our_conversation_id();
+        let self_aci = self.our_aci();
         if let Some(cid) = msg.get("conversationId").and_then(Value::as_str)
             && msg.get("type").and_then(Value::as_str) == Some("outgoing")
-            && let Some(new_status) = compute_message_status(msg)
+            && let Some(new_status) = compute_message_status_for_self(
+                msg,
+                self_cid.as_deref(),
+                self_aci.as_deref(),
+            )
         {
             let latest_id: Option<String> = self
                 .conn
@@ -6221,7 +6539,13 @@ impl SignalDb {
                 let ts = msg.get("received_at").and_then(Value::as_i64).unwrap_or(0);
                 cursor_ts = ts;
                 cursor_id = id.clone();
-                if id.is_empty() || compute_message_status(&msg) != Some(MessageStatus::Sending) {
+                if id.is_empty()
+                    || compute_message_status_for_self(
+                        &msg,
+                        self.our_conversation_id().as_deref(),
+                        self.our_aci().as_deref(),
+                    ) != Some(MessageStatus::Sending)
+                {
                     continue;
                 }
                 // Do not flag Signal-Desktop's own queued `sendStateByConversationId` pending rows.
@@ -6400,7 +6724,11 @@ impl SignalDb {
                 obj.insert("lastMessage".into(), Value::String(preview));
                 if msg_type == Some("outgoing") {
                     obj.insert("lastMessageAuthor".into(), Value::String("You".into()));
-                    if let Some(st) = compute_message_status(msg) {
+                    if let Some(st) = compute_message_status_for_self(
+                        msg,
+                        self.our_conversation_id().as_deref(),
+                        self.our_aci().as_deref(),
+                    ) {
                         obj.insert("lastMessageStatus".into(), Value::String(status_to_str(st).into()));
                     }
                 } else {
@@ -7563,7 +7891,9 @@ impl SignalDb {
         self.set_verified_explicit(&sid, &row.public_key, row.verified != 1)
     }
 
-    /// Set explicit verified state from `SyncMessage::Verified` (0=Default, 1=Verified, 2=Unverified).
+    /// Set explicit verified state (0=Default, 1=Verified, 2=Unverified).
+    /// NEVER overwrites a different stored `public_key` (preventing stale/delayed verification
+    /// updates from reverting a safety-number change back to an older key!).
     pub fn set_verified_state(
         &self,
         service_id: &str,
@@ -7572,6 +7902,16 @@ impl SignalDb {
     ) -> Result<Option<String>, CoreError> {
         let sid = normalize_service_id(service_id);
         let existing = self.load_identity_key(&sid);
+        if let (Some(ex), Some(ik)) = (
+            existing.as_ref(),
+            identity_key.filter(|b| !b.is_empty()),
+        ) && ex.public_key.as_slice() != ik
+        {
+            log::warn!(
+                "Refusing set_verified_state for {sid}: provided identity key does not match stored key"
+            );
+            return Ok(None);
+        }
         let pub_bytes = identity_key
             .filter(|b| !b.is_empty())
             .map(|b| b.to_vec())
@@ -9520,7 +9860,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         is_view_once: is_view_once_message_json(msg),
         expire_timer: to_u64(msg.get("expireTimer")).unwrap_or(0),
         expiration_start_timestamp: to_u64(msg.get("expirationStartTimestamp")),
-        status: compute_message_status(msg),
+        status: compute_message_status_for_self(msg, idx.our_id.as_deref(), idx.our_aci.as_deref()),
         error_text: msg
             .get("errors")
             .and_then(Value::as_array)
@@ -9543,7 +9883,11 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
     }
 }
 
-fn compute_message_status(msg: &Value) -> Option<MessageStatus> {
+fn compute_message_status_for_self(
+    msg: &Value,
+    self_convo_id: Option<&str>,
+    self_aci: Option<&str>,
+) -> Option<MessageStatus> {
     if msg.get("type").and_then(Value::as_str) != Some("outgoing") {
         return None;
     }
@@ -9551,10 +9895,29 @@ fn compute_message_status(msg: &Value) -> Option<MessageStatus> {
         return Some(MessageStatus::Error);
     }
     if let Some(map) = msg.get("sendStateByConversationId").and_then(Value::as_object) {
-        let vals: Vec<&str> = map
-            .values()
-            .filter_map(|v| v.get("status").and_then(Value::as_str))
+        let msg_cid = msg.get("conversationId").and_then(Value::as_str);
+        let is_note_to_self = msg_cid.is_some()
+            && self_convo_id.is_some()
+            && msg_cid == self_convo_id;
+        let is_self_key = |k: &str| {
+            self_convo_id.is_some_and(|sid| sid == k)
+                || self_aci.is_some_and(|aci| aci.eq_ignore_ascii_case(k))
+        };
+        // On non-Note-to-Self conversations, ignore our own self-sync entry in
+        // `sendStateByConversationId` so a failed linked-device sync never makes a delivered
+        // message appear as `MessageStatus::Error` or block Edit in the UI!
+        let peer_vals: Vec<&str> = map
+            .iter()
+            .filter(|(k, _)| is_note_to_self || !is_self_key(k))
+            .filter_map(|(_, v)| v.get("status").and_then(Value::as_str))
             .collect();
+        let vals: Vec<&str> = if !peer_vals.is_empty() || !is_note_to_self {
+            peer_vals
+        } else {
+            map.values()
+                .filter_map(|v| v.get("status").and_then(Value::as_str))
+                .collect()
+        };
         if vals.contains(&"Failed") {
             return Some(MessageStatus::Error);
         }
@@ -9658,6 +10021,35 @@ fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
     };
     for c in rows.flatten() {
         cols.insert(c);
+    }
+    cols
+}
+
+/// Return the leading column name of every non-partial plain B-tree index on `table`.
+fn table_indexed_leading_columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA index_list('{table}')")) else {
+        return cols;
+    };
+    let indexes: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(4)?)))
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    drop(stmt);
+    for (idx_name, partial) in indexes {
+        if partial != 0 {
+            continue;
+        }
+        let escaped = idx_name.replace('\'', "''");
+        if let Ok(mut istmt) = conn.prepare(&format!("PRAGMA index_info('{escaped}')"))
+            && let Ok(Some(col)) = istmt
+                .query_row([], |r| r.get::<_, Option<String>>(2))
+                .optional()
+                .map(Option::flatten)
+        {
+            cols.insert(col);
+        }
     }
     cols
 }
@@ -11552,5 +11944,101 @@ mod tests {
         assert_eq!(loaded_vn.2, b"OggS-test-voice-bytes");
         db_idx.delete_draft_voice_note(&vn.id);
         assert!(db_idx.list_draft_voice_notes().is_empty());
+
+        // 25. Round 15 C1: `set_verified_state` refuses to overwrite a different stored public key.
+        assert!(
+            db_idx
+                .set_verified_state(alice, Some(&old_pk), 0)
+                .unwrap()
+                .is_none(),
+            "stale verification update with old_pk must not overwrite rotated new_pk"
+        );
+        let id_after_stale = db_idx.load_identity_key(alice).unwrap();
+        assert_eq!(id_after_stale.public_key, new_pk);
+        assert_eq!(id_after_stale.verified, 2);
+
+        // 26. Round 15 C2: `set_conversation_draft` produces strictly monotonic `draftTimestamp`.
+        let dt1 = db_idx.set_conversation_draft(&alice_cid, "caption").unwrap().unwrap();
+        let dt2 = db_idx.set_conversation_draft(&alice_cid, "caption").unwrap().unwrap();
+        assert!(dt2 > dt1, "retyping identical caption must bump monotonic draftTimestamp");
+        assert!(db_idx.set_conversation_draft(&alice_cid, "").unwrap().is_none());
+
+        // 27. Round 15 H4: Concurrent full sync transcripts get distinct UUID IDs so an older
+        //     completion can never overwrite or delete a retry's replacement transcript.
+        let full_id_1 = db_idx
+            .record_pending_sync_transcript(our_aci, "m-r15-race", 9001, false, false, b"full-1")
+            .unwrap()
+            .unwrap();
+        let full_id_2 = db_idx
+            .record_pending_sync_transcript(our_aci, "m-r15-race", 9001, false, false, b"full-2")
+            .unwrap()
+            .unwrap();
+        assert_ne!(full_id_1, full_id_2);
+        db_idx.delete_pending_sync_transcript(&full_id_1);
+        assert!(
+            db_idx.has_pending_sync_transcript(&full_id_2),
+            "deleting older full transcript must NOT remove newer queued transcript"
+        );
+
+        // 28. Round 15 H8: Orphaned `aizu_pending_sync_transcripts` (e.g. Desktop deleted an
+        //     expired message while Aizu was closed) are purged even when `expired.is_empty()`!
+        let _ = db_idx.purge_expired_messages(now_ms()).unwrap();
+        assert!(
+            !db_idx.has_pending_sync_transcript(&full_id_2),
+            "purge_expired_messages must prune orphaned pending sync transcripts for missing messages"
+        );
+
+        // 29. Round 15 M1: Failed self-sync on a 1:1 DM must NOT turn a Delivered message into Error.
+        let self_cid_r15 = db_idx.ensure_direct_conversation(our_aci, Some("Me")).unwrap();
+        let m1_ts = now_ms();
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r15-self-failed",
+                    "conversationId": alice_cid,
+                    "type": "outgoing",
+                    "body": "delivered to alice, self sync failed",
+                    "sent_at": m1_ts,
+                    "timestamp": m1_ts,
+                    "received_at": m1_ts,
+                    "sendStateByConversationId": {
+                        &alice_cid: { "status": "Delivered", "updatedAt": m1_ts },
+                        &self_cid_r15: { "status": "Failed", "updatedAt": m1_ts }
+                    }
+                }),
+                false,
+            )
+            .unwrap();
+        let m1_wire = db_idx.get_message_by_id("m-r15-self-failed").unwrap().unwrap();
+        assert_eq!(
+            m1_wire.status,
+            Some(aizu_protocol::MessageStatus::Delivered),
+            "failed self-sync must not mark a delivered 1:1 message as Error"
+        );
+
+        // 30. Round 15 M2: `conversations(serviceId)` lookup uses exact B-tree index (NO SCAN!),
+        //     and batched `resolve_group_members_display_and_blocked` resolves names & blocks.
+        let plan: Vec<String> = db_idx
+            .conn
+            .prepare("EXPLAIN QUERY PLAN SELECT json FROM conversations WHERE serviceId = ?1 LIMIT 1")
+            .unwrap()
+            .query_map([alice], |r| r.get::<_, String>(3))
+            .unwrap()
+            .flatten()
+            .collect();
+        let plan_str = plan.join(" | ");
+        assert!(
+            plan_str.contains("USING INDEX conversations_serviceId"),
+            "expected B-tree index lookup on conversations_serviceId, got: {plan_str}"
+        );
+        assert!(
+            !plan_str.contains("SCAN"),
+            "exact serviceId query must NOT scan conversations: {plan_str}"
+        );
+        let (resolved_members, resolved_blocked) = db_idx.resolve_group_members_display_and_blocked(
+            &[alice.to_owned(), "dddddddd-dddd-4ddd-8ddd-dddddddddddd".to_owned()],
+        );
+        assert_eq!(resolved_members.len(), 2);
+        assert!(resolved_blocked.is_empty());
     }
 }

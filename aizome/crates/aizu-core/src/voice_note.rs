@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use aizu_protocol::{CoreError, CoreEvent, VoicePlaybackState, VoiceRecordingState};
@@ -286,10 +286,29 @@ impl FixedPcmRing {
 // PipeWire Voice Note Recorder & Player
 // ---------------------------------------------------------------------------
 
+/// RAII token tracking an in-flight submitted voice-note encode + SQLCipher draft persist so
+/// `NativeCore::shutdown()` waits for the recording to be durably persisted BEFORE `net.stop()`
+/// invalidates the account epoch or closes SQLCipher!
+pub struct VoiceFinishGuard {
+    tracker: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for VoiceFinishGuard {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.tracker.0.lock() {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.tracker.1.notify_all();
+            }
+        }
+    }
+}
+
 struct ActiveRecorder {
     recording_id: u64,
     conversation_id: String,
     quit_tx: pw::channel::Sender<()>,
+    capture_closed: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     capture_dead: Arc<AtomicBool>,
     capture_error: Arc<Mutex<Option<String>>>,
@@ -304,6 +323,7 @@ struct ActiveRecorder {
 /// subsequent `start_recording` for a second voice note can NEVER cancel or destroy the submitted one!
 pub struct TakenVoiceRecording {
     rec: ActiveRecorder,
+    finish_guard: Option<VoiceFinishGuard>,
 }
 
 impl TakenVoiceRecording {
@@ -313,6 +333,14 @@ impl TakenVoiceRecording {
 
     pub fn account_epoch(&self) -> u64 {
         self.rec.account_epoch
+    }
+
+    pub fn recording_id(&self) -> u64 {
+        self.rec.recording_id
+    }
+
+    pub fn take_finish_guard(&mut self) -> Option<VoiceFinishGuard> {
+        self.finish_guard.take()
     }
 }
 
@@ -333,6 +361,7 @@ pub enum EncodedVoiceNote {
 
 impl ActiveRecorder {
     fn shutdown(&mut self) {
+        self.capture_closed.store(true, Ordering::Release);
         let _ = self.quit_tx.send(());
         if let Some(t) = self.pw_thread.take() {
             let _ = t.join();
@@ -400,6 +429,8 @@ pub struct VoiceNoteManager {
     play_gen: AtomicU64,
     min_account_epoch: Arc<AtomicU64>,
     live_epoch: Mutex<Option<Arc<AtomicU64>>>,
+    shutting_down: Arc<AtomicBool>,
+    in_flight_finishes: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl VoiceNoteManager {
@@ -416,6 +447,45 @@ impl VoiceNoteManager {
             play_gen: AtomicU64::new(0),
             min_account_epoch: Arc::new(AtomicU64::new(0)),
             live_epoch: Mutex::new(None),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            in_flight_finishes: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Begin clean application shutdown: reject new recordings, stop any active un-submitted
+    /// capture/playback, and wait up to `timeout` for any already-submitted voice note to finish
+    /// Opus encoding and durably commit its `aizu_draft_voice_notes` row BEFORE `net.stop()` tears
+    /// down the account epoch and closes SQLCipher!
+    pub fn begin_shutdown_and_wait(&self, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.cancel_recording();
+        self.stop_playback();
+        let deadline = Instant::now() + timeout;
+        if let Ok(mut n) = self.in_flight_finishes.0.lock() {
+            while *n > 0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    log::warn!("voice_notes shutdown timed out with {} in-flight finish(es)", *n);
+                    break;
+                }
+                match self.in_flight_finishes.1.wait_timeout(n, rem) {
+                    Ok((guard, _)) => n = guard,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    fn acquire_finish_guard(&self) -> VoiceFinishGuard {
+        if let Ok(mut n) = self.in_flight_finishes.0.lock() {
+            *n = n.saturating_add(1);
+        }
+        VoiceFinishGuard {
+            tracker: Arc::clone(&self.in_flight_finishes),
         }
     }
 
@@ -470,6 +540,9 @@ impl VoiceNoteManager {
             .record_op
             .lock()
             .map_err(|_| core_err("voice recorder op lock poisoned".into()))?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(core_err("Shutting down".into()));
+        }
         if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before starting voice recording".into()));
         }
@@ -478,7 +551,8 @@ impl VoiceNoteManager {
         }
         self.min_rec_id.fetch_max(recording_id, Ordering::AcqRel);
         self.cancel_recording();
-        if !self.is_epoch_valid(account_epoch)
+        if self.shutting_down.load(Ordering::Acquire)
+            || !self.is_epoch_valid(account_epoch)
             || recording_id < self.min_rec_id.load(Ordering::Acquire)
         {
             return Err(core_err("Voice recording cancelled".into()));
@@ -486,6 +560,7 @@ impl VoiceNoteManager {
         let my_gen = self.rec_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let ring: Arc<Mutex<FixedPcmRing>> = Arc::new(Mutex::new(FixedPcmRing::with_capacity(48_000)));
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
+        let capture_closed = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let capture_dead = Arc::new(AtomicBool::new(false));
         let capture_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -493,6 +568,7 @@ impl VoiceNoteManager {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let ring_pw = Arc::clone(&ring);
+        let closed_pw = Arc::clone(&capture_closed);
         let dead_pw = Arc::clone(&capture_dead);
         let err_pw = Arc::clone(&capture_error);
         let dev = input_device.map(ToOwned::to_owned);
@@ -504,6 +580,7 @@ impl VoiceNoteManager {
                     quit_rx,
                     ready_tx.clone(),
                     ring_pw,
+                    closed_pw,
                     Arc::clone(&dead_pw),
                     Arc::clone(&err_pw),
                     dev.as_deref(),
@@ -553,6 +630,7 @@ impl VoiceNoteManager {
         // Companion non-RT thread drains the preallocated ring into `samples` and emits UI meter events.
         let ring_drain = Arc::clone(&ring);
         let samples_drain = Arc::clone(&samples);
+        let closed_drain = Arc::clone(&capture_closed);
         let stop_drain = Arc::clone(&stop_flag);
         let dead_drain = Arc::clone(&capture_dead);
         let err_drain = Arc::clone(&capture_error);
@@ -575,6 +653,7 @@ impl VoiceNoteManager {
                 let mut captured_samples: usize = 0;
                 loop {
                     let stopping = stop_drain.load(Ordering::Acquire);
+                    let closed = closed_drain.load(Ordering::Acquire);
                     scratch.clear();
                     if let Ok(mut rg) = ring_drain.lock() {
                         rg.drain_into(&mut scratch);
@@ -594,7 +673,7 @@ impl VoiceNoteManager {
                         }
                         accum_count += accepted;
                     }
-                    if !stopping && dead_drain.load(Ordering::Acquire) {
+                    if !stopping && !closed && dead_drain.load(Ordering::Acquire) {
                         // PipeWire stream failed mid-recording: NEVER throw away already-captured
                         // audio! Drain final samples, encode Ogg Opus, persist durably in SQLCipher
                         // (`aizu_draft_voice_notes`) if non-empty, clear recording UI, and notify!
@@ -611,7 +690,10 @@ impl VoiceNoteManager {
                         } else {
                             Vec::new()
                         };
-                        (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+                        (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                            recording_id,
+                            ..VoiceRecordingState::default()
+                        }));
                         let epoch_still_valid = || {
                             account_epoch >= min_epoch_drain.load(Ordering::Acquire)
                                 && live_epoch_drain
@@ -635,6 +717,7 @@ impl VoiceNoteManager {
                             if let Some(draft) = saved {
                                 if epoch_still_valid() {
                                     (on_ev)(CoreEvent::VoiceRecordingRecovered {
+                                        recording_id,
                                         draft,
                                         error: format!(
                                             "{err_msg} — captured audio saved as draft voice note"
@@ -653,10 +736,12 @@ impl VoiceNoteManager {
                     // the displayed duration at 5:00 with flat levels so audio is NEVER silently
                     // discarded while the UI claims to keep recording!
                     if captured_samples >= MAX_SAMPLES {
+                        closed_drain.store(true, Ordering::Release);
                         let _ = quit_cap.send(());
-                        if !stopping {
+                        if !stopping && !closed {
                             let flat_levels = vec![0u8; levels.len().max(1)];
                             (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                                recording_id,
                                 active: true,
                                 duration_ms: 300_000,
                                 levels: flat_levels,
@@ -667,7 +752,7 @@ impl VoiceNoteManager {
                     if stopping {
                         break;
                     }
-                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                    if !closed && last_emit.elapsed() >= Duration::from_millis(120) {
                         last_emit = Instant::now();
                         let lvl = if accum_count > 0 {
                             let rms = (accum_sq / accum_count as f32).sqrt();
@@ -685,6 +770,7 @@ impl VoiceNoteManager {
                         // rather than unbounded wall-clock elapsed time.
                         let dur_ms = ((captured_samples as u64) * 1000) / (SAMPLE_RATE as u64);
                         (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                            recording_id,
                             active: true,
                             duration_ms: dur_ms.min(300_000),
                             levels: levels.clone(),
@@ -696,6 +782,7 @@ impl VoiceNoteManager {
             .map_err(|e| core_err(format!("spawn voice drain thread: {e}")))?;
 
         let state = VoiceRecordingState {
+            recording_id,
             active: true,
             duration_ms: 0,
             levels: Vec::new(),
@@ -704,6 +791,7 @@ impl VoiceNoteManager {
             recording_id,
             conversation_id: conversation_id.to_owned(),
             quit_tx,
+            capture_closed,
             stop_flag,
             capture_dead,
             capture_error,
@@ -715,7 +803,8 @@ impl VoiceNoteManager {
         };
         let installed = {
             if let Ok(mut g) = self.recorder.lock() {
-                if self.rec_gen.load(Ordering::Acquire) != my_gen
+                if self.shutting_down.load(Ordering::Acquire)
+                    || self.rec_gen.load(Ordering::Acquire) != my_gen
                     || recording_id < self.min_rec_id.load(Ordering::Acquire)
                     || !self.is_epoch_valid(account_epoch)
                 {
@@ -740,8 +829,9 @@ impl VoiceNoteManager {
     }
 
     /// Synchronously detach the matching `ActiveRecorder` from `VoiceNoteManager` (microsecond
-    /// mutex `take()`, never joins threads!) so calling `Finish` followed immediately by `Start`
-    /// in another chat can NEVER allow the second `Start` to cancel/destroy the first recording!
+    /// mutex `take()`, never joins threads!) and immediately halt new PipeWire sample capture so
+    /// speech after clicking "Send Voice" is NEVER appended and a second `start_recording` can
+    /// NEVER cancel or destroy the submitted recording!
     pub fn take_recording(
         &self,
         expected_recording_id: Option<u64>,
@@ -766,7 +856,15 @@ impl VoiceNoteManager {
             g.take()
                 .ok_or_else(|| core_err("No active voice recording".into()))?
         };
-        Ok(TakenVoiceRecording { rec })
+        // Immediately stop PipeWire sample ingestion & signal the PipeWire mainloop to quit
+        // BEFORE returning, while keeping `drain_thread` alive to flush already-buffered audio!
+        rec.capture_closed.store(true, Ordering::Release);
+        let _ = rec.quit_tx.send(());
+        let finish_guard = self.acquire_finish_guard();
+        Ok(TakenVoiceRecording {
+            rec,
+            finish_guard: Some(finish_guard),
+        })
     }
 
     /// Shut down a previously taken recording handle and encode captured PCM to Ogg Opus in memory.
@@ -776,9 +874,13 @@ impl VoiceNoteManager {
         &self,
         mut taken: TakenVoiceRecording,
     ) -> Result<EncodedVoiceNote, CoreError> {
+        let rec_id = taken.rec.recording_id;
         let rec_epoch = taken.rec.account_epoch;
         taken.rec.shutdown();
-        (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+        (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+            recording_id: rec_id,
+            ..VoiceRecordingState::default()
+        }));
 
         if !self.is_epoch_valid(rec_epoch) {
             return Err(core_err("Account switched during voice recording".into()));
@@ -883,8 +985,12 @@ impl VoiceNoteManager {
             }
         });
         if let Some(mut rec) = rec {
+            let rid = rec.recording_id;
             rec.shutdown();
-            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                recording_id: rid,
+                ..VoiceRecordingState::default()
+            }));
         }
     }
 
@@ -895,8 +1001,12 @@ impl VoiceNoteManager {
             g.take()
         });
         if let Some(mut rec) = rec {
+            let rid = rec.recording_id;
             rec.shutdown();
-            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                recording_id: rid,
+                ..VoiceRecordingState::default()
+            }));
         }
     }
 
@@ -1137,6 +1247,7 @@ fn run_pw_record(
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
     ring: Arc<Mutex<FixedPcmRing>>,
+    capture_closed: Arc<AtomicBool>,
     capture_dead: Arc<AtomicBool>,
     capture_error: Arc<Mutex<Option<String>>>,
     input_device: Option<&str>,
@@ -1201,7 +1312,11 @@ fn run_pw_record(
                 return;
             }
             let buf = (*b).buffer;
-            if !buf.is_null() && (*buf).n_datas > 0 && !(*buf).datas.is_null() {
+            if !capture_closed.load(Ordering::Acquire)
+                && !buf.is_null()
+                && (*buf).n_datas > 0
+                && !(*buf).datas.is_null()
+            {
                 let d = &*(*buf).datas;
                 if !d.data.is_null() && !d.chunk.is_null() {
                     let chunk = &*d.chunk;
@@ -1385,5 +1500,26 @@ mod tests {
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
         assert!(decode_ogg_opus(&corrupted).is_err());
+    }
+
+    #[test]
+    fn shutdown_waits_for_in_flight_voice_finish_guard() {
+        let mgr = Arc::new(VoiceNoteManager::new(Arc::new(|_| {})));
+        let guard = mgr.acquire_finish_guard();
+        let finished = Arc::new(AtomicBool::new(false));
+        let fin_bg = Arc::clone(&finished);
+        let mgr_bg = Arc::clone(&mgr);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(mgr_bg.is_shutting_down());
+            fin_bg.store(true, Ordering::Release);
+            drop(guard);
+        });
+        mgr.begin_shutdown_and_wait(Duration::from_secs(2));
+        assert!(
+            finished.load(Ordering::Acquire),
+            "begin_shutdown_and_wait must wait for active voice finish guard before returning"
+        );
+        t.join().unwrap();
     }
 }

@@ -595,6 +595,8 @@ pub struct WireDraftVoiceNote {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceRecordingState {
+    #[serde(default)]
+    pub recording_id: u64,
     pub active: bool,
     pub duration_ms: u64,
     pub levels: Vec<u8>,
@@ -633,7 +635,7 @@ pub enum CoreEvent {
     VoiceRecordingState(VoiceRecordingState),
     /// Emitted when a mid-recording PipeWire failure occurs after capturing audio; the captured
     /// audio has already been encoded and saved durably in SQLCipher (`aizu_draft_voice_notes`).
-    VoiceRecordingRecovered { draft: WireDraftVoiceNote, error: String },
+    VoiceRecordingRecovered { recording_id: u64, draft: WireDraftVoiceNote, error: String },
     VoicePlaybackState(Option<VoicePlaybackState>),
     CoreError(String),
     Exited(Option<i32>),

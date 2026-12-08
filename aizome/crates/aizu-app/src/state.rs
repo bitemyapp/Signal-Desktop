@@ -115,6 +115,11 @@ pub struct StagedAttachment {
 #[derive(Clone, Debug, Default)]
 pub struct SavedDraft {
     pub text: String,
+    /// `true` once the user actually viewed/edited this conversation's text composer (or restored
+    /// a failed text send). `false` for attachment-only recovery entries (e.g. voice-note drafts
+    /// hydrated on boot before conversations load), so clean exit NEVER overwrites an existing
+    /// SQLCipher text draft with `""`!
+    pub text_touched: bool,
     pub attachments: Vec<StagedAttachment>,
     pub mode: ComposerMode,
     pub mentions: Vec<(String, String)>,
@@ -257,6 +262,7 @@ pub enum Msg {
     MessageSent {
         account_gen: u64,
         conversation_id: String,
+        submitted_draft_ts: Option<u64>,
         failed_draft: Option<SavedDraft>,
         result: Result<Option<WireMessage>, String>,
     },
@@ -266,7 +272,7 @@ pub enum Msg {
         message_id: String,
         original_body: String,
         attempted_body: String,
-        result: Result<(), String>,
+        result: Result<Option<String>, String>,
     },
     StartReply(String),
     StartEdit(String),
@@ -494,6 +500,10 @@ pub struct AizuState {
 
     pub composer: EditorContent,
     pub drafts: HashMap<String, SavedDraft>,
+    /// Monotonic SQLCipher `draftTimestamp` values currently held on disk ONLY as crash-recovery
+    /// snapshots for in-flight outgoing submissions (`ComposerSubmit`) — stripped from cached
+    /// `WireConversation` updates so switching chats or retyping identical text never races!
+    pub inflight_submit_draft_ts: HashMap<String, Vec<u64>>,
     /// Failed edit buffers preserved per conversation (`(message_id, original_body, attempted_body)`)
     /// so an offline or transient edit error never discards the user's replacement text!
     pub pending_failed_edits: HashMap<String, (String, String, String)>,
@@ -563,6 +573,7 @@ impl AizuState {
             in_chat_results: Vec::new(),
             composer: EditorContent::new(""),
             drafts: HashMap::new(),
+            inflight_submit_draft_ts: HashMap::new(),
             pending_failed_edits: HashMap::new(),
             active_mentions: Vec::new(),
             revealed_spoilers: HashSet::new(),

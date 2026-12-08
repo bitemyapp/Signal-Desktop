@@ -35,6 +35,17 @@ use crate::store::SignalDbStore;
 pub use crate::voice_note::TakenVoiceRecording;
 use crate::voice_note::{EncodedVoiceNote, VoiceNoteManager};
 
+/// Session-bound handle returned by `NativeCore::take_voice_recording` that retains its session
+/// `Arc`s and in-flight finish guard so `finish_taken_voice_recording_and_send` can ALWAYS encode
+/// and durably commit to `aizu_draft_voice_notes` even if `NativeCore::shutdown()` runs concurrently!
+pub struct TakenVoiceNote {
+    taken: TakenVoiceRecording,
+    voice_notes: Arc<VoiceNoteManager>,
+    net: Arc<SignalNet>,
+    db: Arc<Mutex<SignalDb>>,
+    temp_dir: PathBuf,
+}
+
 /// Attachment item submitted from the UI composer: either an on-disk file path or a durable
 /// SQLCipher-backed recovered voice note (`aizu_draft_voice_notes`) that preserves Signal's
 /// `VOICE_MESSAGE` flag and duration across retries and app restarts.
@@ -538,18 +549,30 @@ impl NativeCore {
 
     /// Synchronously detach the matching active recorder on the UI thread BEFORE clearing the UI
     /// recording controls, guaranteeing that starting a second voice note can NEVER destroy the one
-    /// just submitted!
+    /// just submitted and clean app shutdown waits for encoding + durable SQLCipher persistence!
     pub fn take_voice_recording(
         &self,
         expected_recording_id: Option<u64>,
         conversation_id: &str,
-    ) -> Result<TakenVoiceRecording, CoreError> {
-        let vn = {
+    ) -> Result<TakenVoiceNote, CoreError> {
+        let (vn, net, db, temp_dir) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
-            Arc::clone(&sess.voice_notes)
+            (
+                Arc::clone(&sess.voice_notes),
+                Arc::clone(&sess.net),
+                Arc::clone(&sess.db),
+                sess.temp_media.path().to_path_buf(),
+            )
         };
-        vn.take_recording(expected_recording_id, conversation_id)
+        let taken = vn.take_recording(expected_recording_id, conversation_id)?;
+        Ok(TakenVoiceNote {
+            taken,
+            voice_notes: vn,
+            net,
+            db,
+            temp_dir,
+        })
     }
 
     pub fn finish_voice_recording_and_send(
@@ -562,29 +585,27 @@ impl NativeCore {
             .map_err(|(msg, _)| core_err(msg))
     }
 
-    /// Encode and send a synchronously taken `TakenVoiceRecording`.
-    /// On same-account pre-persist send error OR mid-recording PipeWire interruption with captured
-    /// audio, persists the encoded Ogg Opus bytes durably into SQLCipher (`aizu_draft_voice_notes`)
-    /// so the recording survives clean app close & crashes and retries with full Signal voice-note
-    /// metadata (`VOICE_MESSAGE` flag + `duration_ms`). Always unlinks the `temp_media` copy!
+    /// Encode and send a synchronously taken `TakenVoiceNote`.
+    /// ALWAYS persists the encoded Ogg Opus bytes durably into SQLCipher (`aizu_draft_voice_notes`)
+    /// BEFORE releasing the shutdown finish guard or attempting network upload — so clean app close
+    /// during Opus encoding, crashes, PipeWire interruptions, or pre-persist send failures NEVER
+    /// lose the recording! The draft row is then atomically deleted inside `aizu_persist_outgoing_atomic`
+    /// when `save_message` commits!
     pub fn finish_taken_voice_recording_and_send(
         &self,
         op_epoch: u64,
-        taken: TakenVoiceRecording,
+        taken_note: TakenVoiceNote,
     ) -> Result<Option<WireMessage>, (String, Option<WireDraftVoiceNote>)> {
-        let (vn, net, db_arc, temp_dir) = {
-            let g = self
-                .session
-                .lock()
-                .map_err(|_| ("session poisoned".to_owned(), None))?;
-            let sess = g.as_ref().ok_or_else(|| (CoreError::Disconnected.to_string(), None))?;
-            (
-                Arc::clone(&sess.voice_notes),
-                Arc::clone(&sess.net),
-                Arc::clone(&sess.db),
-                sess.temp_media.path().to_path_buf(),
-            )
-        };
+        let TakenVoiceNote {
+            mut taken,
+            voice_notes: vn,
+            net,
+            db: db_arc,
+            temp_dir,
+        } = taken_note;
+        // Keep the finish guard alive across BOTH Opus encoding AND durable SQLCipher draft
+        // persistence so `NativeCore::shutdown()` never tears down the epoch/DB mid-encode!
+        let finish_guard = taken.take_finish_guard();
         let cid = taken.conversation_id().to_owned();
         let persist_durable_draft = |ogg_bytes: &[u8], duration_ms: u64| -> Option<WireDraftVoiceNote> {
             let db = db_arc.lock().ok()?;
@@ -595,6 +616,7 @@ impl NativeCore {
             db.save_draft_voice_note(&owner, &cid, duration_ms, ogg_bytes).ok()
         };
         if net.current_account_epoch() != op_epoch {
+            drop(finish_guard);
             return Err(("Account switched before finishing voice recording".into(), None));
         }
         let (ogg_bytes, duration_ms) = match vn
@@ -604,6 +626,7 @@ impl NativeCore {
             EncodedVoiceNote::Complete { ogg_bytes, duration_ms, .. } => (ogg_bytes, duration_ms),
             EncodedVoiceNote::Interrupted { ogg_bytes, duration_ms, error, .. } => {
                 let draft = persist_durable_draft(&ogg_bytes, duration_ms);
+                drop(finish_guard);
                 let msg = if draft.is_some() {
                     format!("{error} — captured audio saved as draft voice note")
                 } else {
@@ -612,16 +635,28 @@ impl NativeCore {
                 return Err((msg, draft));
             }
             EncodedVoiceNote::AlreadyRecovered => {
+                drop(finish_guard);
                 return Ok(None);
             }
         };
+
+        // Durably persist into `aizu_draft_voice_notes` FIRST while the shutdown guard keeps the
+        // account epoch & SQLCipher handle open, THEN release `finish_guard`!
+        let durable_draft = persist_durable_draft(&ogg_bytes, duration_ms);
+        drop(finish_guard);
+
+        // If the app is closing cleanly, the recording is already safely preserved in SQLCipher
+        // for automatic restoration on next launch — do NOT touch temp files or network!
+        if vn.is_shutting_down() {
+            return Ok(None);
+        }
 
         // Write temporary plaintext Ogg under `db_arc.lock()` fenced on `op_epoch` so an account
         // switch cannot recreate Account A media after wipe, then unlink unconditionally below.
         let ogg_path = {
             let _db_guard = db_arc
                 .lock()
-                .map_err(|_| ("db poisoned during voice note staging".to_owned(), None))?;
+                .map_err(|_| ("db poisoned during voice note staging".to_owned(), durable_draft.clone()))?;
             if net.current_account_epoch() != op_epoch {
                 return Err(("Account switched during voice note encoding".into(), None));
             }
@@ -633,9 +668,7 @@ impl NativeCore {
             ));
             if let Err(e) = fs::write(&p, &ogg_bytes) {
                 let _ = fs::remove_file(&p);
-                drop(_db_guard);
-                let draft = persist_durable_draft(&ogg_bytes, duration_ms);
-                return Err((format!("write voice note: {e}"), draft));
+                return Err((format!("write voice note: {e}"), durable_draft));
             }
             p
         };
@@ -646,7 +679,7 @@ impl NativeCore {
             content_type: Some("audio/ogg; codecs=opus".into()),
             is_voice_note: true,
             voice_duration_ms: Some(duration_ms),
-            draft_voice_note_id: None,
+            draft_voice_note_id: durable_draft.as_ref().map(|d| d.id.clone()),
         };
         let cid_send = cid.clone();
         let net_for_send = Arc::clone(&net);
@@ -671,7 +704,7 @@ impl NativeCore {
             Ok(w) => Ok(w),
             Err(e) => {
                 let draft = if net.current_account_epoch() == op_epoch {
-                    persist_durable_draft(&ogg_bytes, duration_ms)
+                    durable_draft.or_else(|| persist_durable_draft(&ogg_bytes, duration_ms))
                 } else {
                     None
                 };
@@ -737,7 +770,12 @@ impl NativeCore {
         }
     }
 
-    pub fn edit_message(&self, conversation_id: &str, message_id: &str, body: &str) -> Result<(), CoreError> {
+    pub fn edit_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        body: &str,
+    ) -> Result<Option<String>, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
         let mid = message_id.to_owned();
@@ -800,6 +838,17 @@ impl NativeCore {
         };
         net.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![convo.clone()]));
         Ok(convo)
+    }
+
+    /// Persist a conversation's crash-recovery draft text in SQLCipher and return its monotonic
+    /// `draftTimestamp` WITHOUT emitting `CoreEvent::ConversationsUpdated` (so submitting a caption
+    /// with attachments does not repopulate the cleared UI conversation cache!).
+    pub fn set_conversation_draft_silent(
+        &self,
+        id: &str,
+        draft: &str,
+    ) -> Result<Option<u64>, CoreError> {
+        self.with_db(|db| db.set_conversation_draft(id, draft))
     }
 
     pub fn search_messages(
@@ -1290,8 +1339,10 @@ impl NativeCore {
     pub fn shutdown(&self) {
         let sess = self.session.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = sess {
-            sess.voice_notes.cancel_recording();
-            sess.voice_notes.stop_playback();
+            // Wait for any already-submitted voice note to finish Opus encoding and commit its
+            // durable `aizu_draft_voice_notes` row BEFORE `net.stop()` tears down the epoch/DB!
+            sess.voice_notes
+                .begin_shutdown_and_wait(std::time::Duration::from_secs(5));
             self.rt.block_on(async {
                 sess.net.stop().await;
             });

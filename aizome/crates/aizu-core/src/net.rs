@@ -277,6 +277,10 @@ pub struct SignalNet {
     early_receipts: Mutex<std::collections::VecDeque<EarlyReceiptEntry>>,
     send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     group_send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-message async lock serializing linked-device sync transcript transmission (initial
+    /// send, retry, edit retry, and reconnect drain) so a retry cannot overtake an in-flight full
+    /// transcript or send a duplicate full transcript that Desktop would drop!
+    sync_transcript_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Synchronous per-peer lock (never held across `.await`) serializing Double Ratchet
     /// SessionRecord read-modify-write between incoming WebSocket decrypt and outgoing encrypt/prekeys.
     session_rmw_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -367,6 +371,7 @@ impl SignalNet {
             early_receipts: Mutex::new(std::collections::VecDeque::with_capacity(64)),
             send_locks: Mutex::new(HashMap::new()),
             group_send_locks: Mutex::new(HashMap::new()),
+            sync_transcript_locks: Mutex::new(HashMap::new()),
             session_rmw_locks: Mutex::new(HashMap::new()),
             prekey_upload_lock: tokio::sync::Mutex::new(()),
             initial_sync_lock: tokio::sync::Mutex::new(()),
@@ -658,6 +663,21 @@ impl SignalNet {
         }
     }
 
+    fn sync_transcript_lock(&self, message_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = message_id.to_owned();
+        if let Ok(mut map) = self.sync_transcript_locks.lock() {
+            if map.len() > 64 {
+                map.retain(|k, v| k == &key || Arc::strong_count(v) > 1);
+            }
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        } else {
+            Arc::new(tokio::sync::Mutex::new(()))
+        }
+    }
+
     pub fn incoming_call_policy(&self, source_sid: &str) -> IncomingCallPolicy {
         let Ok(db) = self.db.lock() else {
             return IncomingCallPolicy::NeedsPermission;
@@ -673,7 +693,9 @@ impl SignalNet {
         let Ok(db) = self.db.lock() else {
             return true;
         };
-        db.get_setting_bool("always-relay-calls", false) || !db.is_signal_connection(peer_sid)
+        db.get_setting_bool("always-relay-calls", false)
+            || db.get_setting_bool("alwaysRelayCalls", false)
+            || !db.is_signal_connection(peer_sid)
     }
 
     pub fn calls(&self) -> &Arc<CallManager> {
@@ -719,23 +741,12 @@ impl SignalNet {
             .unwrap_or("Group")
             .to_owned();
 
-        // Lightweight O(group_size) member & blocked resolution — NEVER calls
-        // `db.get_conversation(cid, true)` / `build_conversation_index()` (which scans every chat)!
-        let mut members: Vec<(String, String)> = Vec::new();
-        let mut blocked_members: HashSet<String> = HashSet::new();
-        if !is_inactive_group {
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut add_sid = |raw_sid: &str, members: &mut Vec<(String, String)>| {
-                let norm = normalize_service_id(raw_sid);
-                if norm.is_empty() || !seen.insert(norm.clone()) {
-                    return;
-                }
-                let (name, is_blocked) = db.resolve_member_display_and_blocked(&norm);
-                if is_blocked {
-                    blocked_members.insert(norm.clone());
-                }
-                members.push((norm, name));
-            };
+        // Batched O(M log N) indexed member & blocked resolution — loads `blocked-uuids` ONCE and
+        // queries ONLY exact indexed `WHERE serviceId = ?1` (NEVER `lower(...)` scans!).
+        let (members, blocked_members) = if is_inactive_group {
+            (Vec::new(), HashSet::new())
+        } else {
+            let mut raw_sids: Vec<String> = Vec::new();
             if let Some(arr) = convo.get("membersV2").and_then(Value::as_array) {
                 for m in arr {
                     if let Some(sid) = m
@@ -744,20 +755,21 @@ impl SignalNet {
                         .or_else(|| m.get("uuid"))
                         .and_then(Value::as_str)
                     {
-                        add_sid(sid, &mut members);
+                        raw_sids.push(sid.to_owned());
                     }
                 }
             }
-            if members.is_empty()
+            if raw_sids.is_empty()
                 && let Some(arr) = convo.get("members").and_then(Value::as_array)
             {
                 for m in arr {
                     if let Some(sid) = m.as_str() {
-                        add_sid(sid, &mut members);
+                        raw_sids.push(sid.to_owned());
                     }
                 }
             }
-        }
+            db.resolve_group_members_display_and_blocked(&raw_sids)
+        };
 
         Ok(crate::call::group::GroupCallContext {
             conversation_id: conversation_id.to_owned(),
@@ -1342,10 +1354,12 @@ impl SignalNet {
                         _ = this.pending_notify.notified() => {
                             this.drain_pending_envelopes().await;
                             this.drain_pending_sync_transcripts().await;
+                            this.drain_pending_body_attachments().await;
                         }
                         _ = tick.tick() => {
                             this.drain_pending_envelopes().await;
                             this.drain_pending_sync_transcripts().await;
+                            this.drain_pending_body_attachments().await;
                         }
                     }
                 }
@@ -2061,14 +2075,16 @@ impl SignalNet {
                         content.content,
                         Some(signalservice::content::Content::CallMessage(_))
                     );
-                    // Capture `pre_call_hide_ip` BEFORE clearing `discoveredUnregisteredAt` so an
-                    // incoming CallMessage::Offer from a previously unregistered contact still
-                    // forces TURN relay (matching Signal-Desktop `getSignalConnections.preload.ts:28`)!
+                    // Capture `pre_call_hide_ip` BEFORE any state changes and NEVER clear
+                    // `discoveredUnregisteredAt` on incoming CallMessages (e.g. an early IceUpdate
+                    // arriving before Offer must never clear the unregistered marker and defeat
+                    // relay-only calling!).
                     let pre_call_hide_ip = is_call_msg
                         && !sid.eq_ignore_ascii_case(&creds.aci)
-                        && (db.get_setting_bool("alwaysRelayCalls", false)
+                        && (db.get_setting_bool("always-relay-calls", false)
+                            || db.get_setting_bool("alwaysRelayCalls", false)
                             || !db.is_signal_connection(sid));
-                    if !sid.eq_ignore_ascii_case(&creds.aci) {
+                    if !is_call_msg && !sid.eq_ignore_ascii_case(&creds.aci) {
                         db.clear_service_id_unregistered(sid);
                     }
 
@@ -2530,7 +2546,7 @@ impl SignalNet {
         self: &Arc<Self>,
         creds: &AccountCredentials,
         account_epoch: u64,
-        dm: DataMessage,
+        mut dm: DataMessage,
         source_sid: Option<&str>,
         source_device: u32,
         sent_at: u64,
@@ -2723,6 +2739,11 @@ impl SignalNet {
                 }
             }
         }
+
+        // Partition any `text/x-signal-plain` long-message attachment out of normal attachments
+        // and attempt immediate bounded download BEFORE acquiring `self.db.lock()` (matching
+        // Signal-Desktop `processDataMessage.preload.ts:675` + `AttachmentDownloads.preload.ts:133`).
+        let (body_attachment_json, _) = self.resolve_incoming_long_body(&mut dm).await;
 
         let mut enqueue_delivery_receipt: Option<(String, Vec<u64>)> = None;
         let is_group_dm = dm.group_v2.is_some();
@@ -3117,6 +3138,7 @@ impl SignalNet {
         let body = dm.body.unwrap_or_default();
         if body.is_empty()
             && dm.attachments.is_empty()
+            && body_attachment_json.is_none()
             && dm.sticker.is_none()
             && dm.contact.is_empty()
         {
@@ -3140,28 +3162,7 @@ impl SignalNet {
         let wire_atts: Vec<Value> = dm
             .attachments
             .iter()
-            .map(|a| {
-                let cdn_key = match &a.attachment_identifier {
-                    Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => Some(k.clone()),
-                    Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnId(id)) => Some(id.to_string()),
-                    None => None,
-                };
-                json!({
-                    "contentType": a.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()),
-                    "fileName": a.file_name,
-                    "size": a.size,
-                    "width": a.width,
-                    "height": a.height,
-                    "caption": a.caption,
-                    "flags": a.flags.unwrap_or(0),
-                    "blurHash": a.blur_hash,
-                    "cdnKey": cdn_key,
-                    "cdnNumber": a.cdn_number.unwrap_or(2),
-                    "key": a.key.as_deref().map(|k| B64.encode(k)),
-                    "digest": a.digest.as_deref().map(|d| B64.encode(d)),
-                    "pending": true,
-                })
-            })
+            .map(attachment_pointer_to_json)
             .collect();
 
         let quote_val = dm.quote.map(|q| {
@@ -3309,6 +3310,9 @@ impl SignalNet {
             "attachments": wire_atts,
             "preview": preview_val,
         });
+        if let Some(ref ba) = body_attachment_json {
+            msg_obj["bodyAttachment"] = ba.clone();
+        }
         if let Some(st) = sticker_val {
             msg_obj["sticker"] = st;
         }
@@ -3413,6 +3417,14 @@ impl SignalNet {
             }
 
             let mut saved = db.save_message(&msg_obj, !is_outgoing_sync)?;
+            if body_attachment_json
+                .as_ref()
+                .and_then(|v| v.get("pending"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                db.record_pending_body_attachment(&creds.aci, &saved.id);
+            }
 
             // Apply buffered out-of-order `EditMessage`s using full BFS across ALL applied
             // revision timestamps so sibling edit branches & their descendants are never stranded
@@ -3630,7 +3642,7 @@ impl SignalNet {
         creds: &AccountCredentials,
         account_epoch: u64,
         source_sid: Option<&str>,
-        dm: DataMessage,
+        mut dm: DataMessage,
         target_ts: u64,
         edit_ts: u64,
         server_ts: u64,
@@ -3721,6 +3733,15 @@ impl SignalNet {
                 );
                 return false;
             }
+        }
+
+        // Partition any `text/x-signal-plain` long-edit attachment and attempt immediate bounded
+        // download BEFORE acquiring `self.db.lock()`. If the download fails transiently, re-attach
+        // the pending pointer to `dm.attachments` so BOTH `aizu_early_edits` buffering AND
+        // `apply_edit_to_existing_message` preserve it in `bodyAttachment` for reconnect hydration!
+        let (_, pending_body_ptr) = self.resolve_incoming_long_body(&mut dm).await;
+        if let Some(ptr) = pending_body_ptr {
+            dm.attachments.insert(0, ptr);
         }
 
         let mut enqueue_delivery_receipt: Option<(String, Vec<u64>)> = None;
@@ -4705,22 +4726,11 @@ impl SignalNet {
                     }
                 }
             }
-            Some(signalservice::sync_message::Content::Verified(ver)) => {
-                if let Some(aci) = extract_service_id(
-                    ver.destination_aci.as_deref(),
-                    ver.destination_aci_binary.as_deref(),
-                ) && let Ok(db) = self.db.lock()
-                {
-                    if self.current_account_epoch() != account_epoch {
-                        return false;
-                    }
-                    if let Ok(Some(cid)) =
-                        db.set_verified_state(&aci, ver.identity_key.as_deref(), ver.state.unwrap_or(0))
-                        && let Ok(c) = db.get_conversation(&cid, false)
-                    {
-                        self.emit_for_epoch(account_epoch, CoreEvent::ConversationsUpdated(vec![c]));
-                    }
-                }
+            Some(signalservice::sync_message::Content::Verified(_ver)) => {
+                // Match Signal-Desktop `ts/textsecure/MessageReceiver.preload.ts:3113-3117`:
+                // drop legacy `SyncMessage::Verified` so delayed verification syncs can NEVER
+                // revert a safety-number change back to an older identity key!
+                log::debug!("Dropping legacy SyncMessage::Verified (matches Signal Desktop)");
             }
             Some(signalservice::sync_message::Content::MessageRequestResponse(mrr)) => {
                 if let Ok(db) = self.db.lock() {
@@ -5265,9 +5275,11 @@ impl SignalNet {
 
     /// Attempt immediate delivery of a linked-device `SyncMessage::Sent` transcript that has ALREADY
     /// been persisted atomically inside `aizu_pending_sync_transcripts` (in the same SQLite
-    /// savepoint as finalizing the outgoing message/edit). On success, marks the message/edit synced
-    /// and deletes THAT specific `pending_id`; on failure (or crash beforehand), the durable row
-    /// remains in SQLCipher for automatic reconnect delivery!
+    /// savepoint as finalizing the outgoing message/edit). Serialized per `message_id` so a group
+    /// retry racing with an in-flight initial full transcript waits for it and automatically
+    /// upgrades `is_recipient_update = Some(true)` once the initial full transcript succeeds
+    /// (preventing linked Desktop from dropping the retry as a duplicate transcript!).
+    /// Returns `true` if delivered or no longer needed, `false` on transient send failure.
     #[allow(clippy::too_many_arguments)]
     async fn deliver_queued_sync_transcript(
         &self,
@@ -5278,23 +5290,76 @@ impl SignalNet {
         timestamp: u64,
         is_edit: bool,
         sync_content: &Content,
-    ) {
+    ) -> bool {
+        let msg_lock = self.sync_transcript_lock(message_id);
+        let _msg_guard = msg_lock.lock().await;
         if self.current_account_epoch() != op_epoch {
-            return;
+            return false;
         }
-        match self.send_sync_content(creds, sync_content, timestamp).await {
+        let already_synced = {
+            let Ok(db) = self.db.lock() else {
+                return false;
+            };
+            if self.current_account_epoch() != op_epoch {
+                return false;
+            }
+            if let Some(pid) = pending_id
+                && !db.has_pending_sync_transcript(pid)
+            {
+                return true;
+            }
+            if !db.is_message_alive_for_media(message_id, now_ms()) {
+                if let Some(pid) = pending_id {
+                    db.delete_pending_sync_transcript(pid);
+                }
+                return true;
+            }
+            db.is_message_or_edit_synced(message_id, timestamp, is_edit)
+        };
+        let mut effective_content = sync_content.clone();
+        if already_synced
+            && let Some(signalservice::content::Content::SyncMessage(ref mut sm)) =
+                effective_content.content
+            && let Some(signalservice::sync_message::Content::Sent(ref mut sent)) = sm.content
+            && sent.is_recipient_update != Some(true)
+        {
+            sent.is_recipient_update = Some(true);
+        }
+        match self.send_sync_content(creds, &effective_content, timestamp).await {
             Ok(()) => {
                 if let Ok(db) = self.db.lock()
                     && self.current_account_epoch() == op_epoch
                 {
                     if is_edit {
                         if let Some(mut cur_msg) = db.get_message_raw(message_id)
-                            && cur_msg.get("editMessageTimestamp").and_then(Value::as_u64)
-                                == Some(timestamp)
                             && let Some(obj) = cur_msg.as_object_mut()
                         {
-                            obj.insert("editSynced".into(), json!(true));
-                            let _ = db.update_message_json(message_id, &cur_msg, false);
+                            let mut changed = false;
+                            if obj.get("editMessageTimestamp").and_then(Value::as_u64)
+                                == Some(timestamp)
+                                && obj.get("editSynced").and_then(Value::as_bool) != Some(true)
+                            {
+                                obj.insert("editSynced".into(), json!(true));
+                                changed = true;
+                            }
+                            if let Some(hist) =
+                                obj.get_mut("editHistory").and_then(Value::as_array_mut)
+                            {
+                                for rev in hist.iter_mut() {
+                                    if rev.get("timestamp").and_then(Value::as_u64)
+                                        == Some(timestamp)
+                                        && rev.get("editSynced").and_then(Value::as_bool)
+                                            != Some(true)
+                                        && let Some(robj) = rev.as_object_mut()
+                                    {
+                                        robj.insert("editSynced".into(), json!(true));
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
+                                let _ = db.update_message_json(message_id, &cur_msg, false);
+                            }
                         }
                     } else {
                         let _ = db.mark_message_synced(message_id);
@@ -5303,12 +5368,14 @@ impl SignalNet {
                         db.delete_pending_sync_transcript(pid);
                     }
                 }
+                true
             }
             Err(e) => {
                 log::warn!(
                     "send_sync_content failed for {} (retained in durable sync queue for reconnect): {e}",
                     if is_edit { "edit" } else { "message" }
                 );
+                false
             }
         }
     }
@@ -5336,22 +5403,6 @@ impl SignalNet {
             if self.current_account_epoch() != op_epoch {
                 break;
             }
-            let alive = self
-                .db
-                .lock()
-                .ok()
-                .is_some_and(|db| {
-                    self.current_account_epoch() == op_epoch
-                        && db.is_message_alive_for_media(&row.message_id, now_ms())
-                });
-            if !alive {
-                if let Ok(db) = self.db.lock()
-                    && self.current_account_epoch() == op_epoch
-                {
-                    db.delete_pending_sync_transcript(&row.id);
-                }
-                continue;
-            }
             let Ok(content) = Content::decode(row.content_bytes.as_slice()) else {
                 if let Ok(db) = self.db.lock()
                     && self.current_account_epoch() == op_epoch
@@ -5360,29 +5411,243 @@ impl SignalNet {
                 }
                 continue;
             };
-            match self.send_sync_content(&creds, &content, row.timestamp).await {
-                Ok(()) => {
-                    if let Ok(db) = self.db.lock()
-                        && self.current_account_epoch() == op_epoch
-                    {
-                        if row.is_edit {
-                            if let Some(mut cur_msg) = db.get_message_raw(&row.message_id)
-                                && cur_msg.get("editMessageTimestamp").and_then(Value::as_u64)
-                                    == Some(row.timestamp)
-                                && let Some(obj) = cur_msg.as_object_mut()
-                            {
-                                obj.insert("editSynced".into(), json!(true));
-                                let _ = db.update_message_json(&row.message_id, &cur_msg, false);
-                            }
-                        } else {
-                            let _ = db.mark_message_synced(&row.message_id);
+            if !self
+                .deliver_queued_sync_transcript(
+                    &creds,
+                    op_epoch,
+                    Some(&row.id),
+                    &row.message_id,
+                    row.timestamp,
+                    row.is_edit,
+                    &content,
+                )
+                .await
+            {
+                break;
+            }
+        }
+    }
+
+    /// Partition any `text/x-signal-plain` body attachment out of `dm.attachments` (matching
+    /// Signal-Desktop `processDataMessage.preload.ts:675`), download its bounded UTF-8 text if
+    /// reachable (<= 64 KiB), and return `(body_attachment_json, optional_pending_pointer)`!
+    async fn resolve_incoming_long_body(
+        &self,
+        dm: &mut DataMessage,
+    ) -> (Option<Value>, Option<AttachmentPointer>) {
+        let (body_att, normal_atts) =
+            partition_body_and_normal_attachments(std::mem::take(&mut dm.attachments));
+        dm.attachments = normal_atts;
+        let Some(ptr) = body_att else {
+            return (None, None);
+        };
+        if ptr
+            .size
+            .is_some_and(|s| (s as usize) > Self::MAX_LONG_BODY_BYTES)
+        {
+            log::warn!("Ignoring oversized incoming text/x-signal-plain body attachment");
+            return (None, None);
+        }
+        let mut ptr_json = attachment_pointer_to_json(&ptr);
+        match self.download_long_text_body(&ptr).await {
+            Ok(full_text) => {
+                dm.body = Some(full_text);
+                ptr_json["pending"] = json!(false);
+                (Some(ptr_json), None)
+            }
+            Err(e) => {
+                log::warn!("Deferred incoming text/x-signal-plain download for retry: {e}");
+                ptr_json["pending"] = json!(true);
+                (Some(ptr_json), Some(ptr))
+            }
+        }
+    }
+
+    async fn download_long_text_body(&self, ptr: &AttachmentPointer) -> Result<String, CoreError> {
+        if ptr
+            .size
+            .is_some_and(|s| (s as usize) > Self::MAX_LONG_BODY_BYTES)
+        {
+            return Err(core_err("Long body attachment exceeds 64 KiB limit".into()));
+        }
+        // Ciphertext overhead is 16B IV + <=16B PKCS7 + 32B HMAC = 64B (allow small padding margin).
+        let plain = self
+            .download_attachment_pointer_bounded(ptr, Self::MAX_LONG_BODY_BYTES + 4096)
+            .await?;
+        if plain.len() > Self::MAX_LONG_BODY_BYTES {
+            return Err(core_err("Decoded long body exceeds 64 KiB limit".into()));
+        }
+        String::from_utf8(plain).map_err(|e| core_err(format!("Long body invalid UTF-8: {e}")))
+    }
+
+    /// Hydrate any deferred `text/x-signal-plain` `bodyAttachment` pointers on incoming messages
+    /// and edit revisions once online (matching Desktop `AttachmentDownloads.preload.ts:120-172`).
+    async fn drain_pending_body_attachments(&self) {
+        let op_epoch = self.current_account_epoch();
+        if self.auth_conn.read().await.is_none() {
+            return;
+        }
+        let Some(creds) = self.creds.read().await.clone() else {
+            return;
+        };
+        if self.current_account_epoch() != op_epoch {
+            return;
+        }
+        let mids = {
+            let Ok(db) = self.db.lock() else { return };
+            if self.current_account_epoch() != op_epoch {
+                return;
+            }
+            db.list_pending_body_attachments(&creds.aci, 8)
+        };
+        for mid in mids {
+            if self.current_account_epoch() != op_epoch {
+                break;
+            }
+            // Collect all pending `bodyAttachment` pointers on root and `editHistory` under DB lock.
+            let pending_ptrs: Vec<(Option<u64>, AttachmentPointer)> = {
+                let Ok(db) = self.db.lock() else { break };
+                if self.current_account_epoch() != op_epoch {
+                    break;
+                }
+                if !db.is_message_alive_for_media(&mid, now_ms()) {
+                    db.delete_pending_body_attachment(&mid);
+                    continue;
+                }
+                let Some(raw) = db.get_message_raw(&mid) else {
+                    db.delete_pending_body_attachment(&mid);
+                    continue;
+                };
+                let mut out = Vec::new();
+                if let Some(hist) = raw.get("editHistory").and_then(Value::as_array) {
+                    for rev in hist {
+                        if let Some(ba) = rev.get("bodyAttachment")
+                            && ba.get("pending").and_then(Value::as_bool) == Some(true)
+                            && let Some(ts) = rev.get("timestamp").and_then(Value::as_u64)
+                            && let Some(ptr) = json_to_attachment_pointer(ba)
+                        {
+                            out.push((Some(ts), ptr));
                         }
-                        db.delete_pending_sync_transcript(&row.id);
                     }
                 }
-                Err(e) => {
-                    log::debug!("Pending sync transcript retry deferred: {e}");
+                if let Some(ba) = raw.get("bodyAttachment")
+                    && ba.get("pending").and_then(Value::as_bool) == Some(true)
+                    && let Some(ptr) = json_to_attachment_pointer(ba)
+                {
+                    let root_ts = raw
+                        .get("editMessageTimestamp")
+                        .or_else(|| raw.get("sent_at"))
+                        .and_then(Value::as_u64);
+                    if !out.iter().any(|(t, _)| *t == root_ts) {
+                        out.push((None, ptr));
+                    }
+                }
+                if out.is_empty() {
+                    db.delete_pending_body_attachment(&mid);
+                    continue;
+                }
+                out
+            };
+
+            let mut resolved: Vec<(Option<u64>, String)> = Vec::new();
+            let mut any_failed = false;
+            for (rev_ts, ptr) in pending_ptrs {
+                match self.download_long_text_body(&ptr).await {
+                    Ok(text) => resolved.push((rev_ts, text)),
+                    Err(e) => {
+                        log::debug!("Pending bodyAttachment download deferred for {mid}: {e}");
+                        any_failed = true;
+                    }
+                }
+            }
+            if resolved.is_empty() {
+                if any_failed {
                     break;
+                }
+                continue;
+            }
+            if let Ok(db) = self.db.lock()
+                && self.current_account_epoch() == op_epoch
+                && db.is_message_alive_for_media(&mid, now_ms())
+                && let Some(mut raw) = db.get_message_raw(&mid)
+                && let Some(obj) = raw.as_object_mut()
+            {
+                let latest_ts = obj
+                    .get("editMessageTimestamp")
+                    .or_else(|| obj.get("sent_at"))
+                    .and_then(Value::as_u64);
+                for (rev_ts, full_text) in resolved {
+                    match rev_ts {
+                        Some(ts) => {
+                            if let Some(hist) =
+                                obj.get_mut("editHistory").and_then(Value::as_array_mut)
+                            {
+                                for rev in hist.iter_mut() {
+                                    if rev.get("timestamp").and_then(Value::as_u64) == Some(ts)
+                                        && let Some(robj) = rev.as_object_mut()
+                                    {
+                                        robj.insert("body".into(), json!(full_text));
+                                        if let Some(ba) = robj
+                                            .get_mut("bodyAttachment")
+                                            .and_then(Value::as_object_mut)
+                                        {
+                                            ba.insert("pending".into(), json!(false));
+                                        }
+                                    }
+                                }
+                            }
+                            if latest_ts == Some(ts) {
+                                obj.insert("body".into(), json!(full_text));
+                                if let Some(ba) = obj
+                                    .get_mut("bodyAttachment")
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    ba.insert("pending".into(), json!(false));
+                                }
+                            }
+                        }
+                        None => {
+                            obj.insert("body".into(), json!(full_text));
+                            if let Some(ba) = obj
+                                .get_mut("bodyAttachment")
+                                .and_then(Value::as_object_mut)
+                            {
+                                ba.insert("pending".into(), json!(false));
+                            }
+                        }
+                    }
+                }
+                let still_pending = obj
+                    .get("bodyAttachment")
+                    .and_then(|v| v.get("pending"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || obj
+                        .get("editHistory")
+                        .and_then(Value::as_array)
+                        .is_some_and(|h| {
+                            h.iter().any(|r| {
+                                r.get("bodyAttachment")
+                                    .and_then(|v| v.get("pending"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true)
+                            })
+                        });
+                let cid = obj
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if let Ok(updated) = db.update_message_json(&mid, &raw, false) {
+                    if !still_pending {
+                        db.delete_pending_body_attachment(&mid);
+                    }
+                    if let Some(ref c_id) = cid {
+                        db.refresh_conversation_last_message(c_id);
+                        if let Ok(convo) = db.get_conversation(c_id, false) {
+                            self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![convo]));
+                        }
+                    }
+                    self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(updated));
                 }
             }
         }
@@ -6053,7 +6318,7 @@ impl SignalNet {
         conversation_id: &str,
         message_id: &str,
         new_body: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Option<String>, CoreError> {
         let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
@@ -6399,7 +6664,7 @@ impl SignalNet {
                     || crate::db::is_view_once_message_json(&msg)
                 {
                     self.purge_sent_content_with_db(&db, message_id);
-                    return Ok(());
+                    return Ok(None);
                 }
                 let orig_ts = msg
                     .get("timestamp")
@@ -6441,6 +6706,11 @@ impl SignalNet {
                         && !q.is_null()
                     {
                         orig_entry["quote"] = q;
+                    }
+                    if let Some(ba) = msg.get("bodyAttachment").cloned()
+                        && !ba.is_null()
+                    {
+                        orig_entry["bodyAttachment"] = ba;
                     }
                     vec![orig_entry]
                 };
@@ -6507,6 +6777,7 @@ impl SignalNet {
                     obj.insert("body".into(), Value::String(new_body.to_owned()));
                     obj.insert("bodyRanges".into(), json!([]));
                     obj.insert("preview".into(), json!([]));
+                    obj.remove("bodyAttachment");
                     obj.insert("editHistory".into(), Value::Array(history));
                     obj.insert("editMessageTimestamp".into(), json!(now));
                     obj.insert("editMessageReceivedAt".into(), json!(now));
@@ -6632,9 +6903,13 @@ impl SignalNet {
             .await;
         }
         if let Some(err) = partial_delivery_err {
-            return Err(err);
+            // Revision 1 IS already committed locally with failed recipients + Retry button;
+            // return `Ok(Some(warning))` so the UI informs the user to click Retry WITHOUT
+            // reopening `ComposerMode::Edit` (which would send revision 2 targeting revision 1
+            // and strand recipients who missed revision 1!).
+            return Ok(Some(sanitize_user_error(&err.to_string())));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub async fn delete_message(&self, message_id: &str, for_everyone: bool) -> Result<(), CoreError> {
@@ -12654,6 +12929,14 @@ impl SignalNet {
         &self,
         ptr: &AttachmentPointer,
     ) -> Result<Vec<u8>, CoreError> {
+        self.download_attachment_pointer_bounded(ptr, 64 * 1024 * 1024).await
+    }
+
+    async fn download_attachment_pointer_bounded(
+        &self,
+        ptr: &AttachmentPointer,
+        max_ciphertext_bytes: usize,
+    ) -> Result<Vec<u8>, CoreError> {
         let cdn_key = match &ptr.attachment_identifier {
             Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => k.clone(),
             Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnId(id)) => id.to_string(),
@@ -12672,19 +12955,30 @@ impl SignalNet {
         };
         let encoded_key = url_encode_simple(&cdn_key);
         let url = format!("{base_url}/attachments/{encoded_key}");
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let mut resp = tokio::time::timeout(Duration::from_secs(10), self.http.get(&url).send())
             .await
+            .map_err(|_| core_err("CDN pointer download timed out".into()))?
             .map_err(|e| core_err(format!("CDN pointer download failed: {}", format_reqwest_error_safe(e))))?;
         if !resp.status().is_success() {
             return Err(core_err(format!("CDN pointer download HTTP {}", resp.status())));
         }
-        let ct = resp
-            .bytes()
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_ciphertext_bytes as u64)
+        {
+            return Err(core_err("CDN pointer payload exceeds maximum size".into()));
+        }
+        let mut ct = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| core_err(format!("read CDN pointer body: {}", format_reqwest_error_safe(e))))?;
+            .map_err(|e| core_err(format!("read CDN pointer body: {}", format_reqwest_error_safe(e))))?
+        {
+            if ct.len().saturating_add(chunk.len()) > max_ciphertext_bytes {
+                return Err(core_err("CDN pointer payload exceeds maximum size".into()));
+            }
+            ct.extend_from_slice(&chunk);
+        }
         let expected_size = ptr.size.map(|s| s as usize);
         decrypt_attachment_v2(&ct, keys, digest, expected_size)
             .map_err(|e| core_err(format!("decrypt CDN pointer: {e}")))
@@ -13669,8 +13963,23 @@ fn apply_edit_to_existing_message(
         {
             orig_entry["quote"] = q;
         }
+        if let Some(ba) = msg.get("bodyAttachment").cloned()
+            && !ba.is_null()
+        {
+            orig_entry["bodyAttachment"] = ba;
+        }
         vec![orig_entry]
     };
+
+    // Partition any `text/x-signal-plain` pointer from this edit's `dm.attachments` so even if
+    // the CDN fetch was deferred (or this edit was replayed from `aizu_early_edits`), the pointer
+    // is preserved in `edited_rev["bodyAttachment"]` (and root `msg["bodyAttachment"]` when latest)
+    // rather than lost!
+    let (edit_body_att_ptr, _) = partition_body_and_normal_attachments(dm.attachments);
+    let edit_body_att_json = edit_body_att_ptr
+        .filter(|p| p.size.is_none_or(|s| (s as usize) <= SignalNet::MAX_LONG_BODY_BYTES))
+        .map(|p| attachment_pointer_to_json(&p));
+    let edit_has_pending_body_att = edit_body_att_json.is_some();
 
     let new_body = dm.body.unwrap_or_default();
     let new_ranges = Value::Array(proto_body_ranges_to_json(&dm.body_ranges));
@@ -13782,6 +14091,9 @@ fn apply_edit_to_existing_message(
     if let Some(q) = preserved_quote {
         edited_rev["quote"] = q;
     }
+    if let Some(ba) = edit_body_att_json {
+        edited_rev["bodyAttachment"] = ba;
+    }
 
     let prepended_as_latest = history
         .first()
@@ -13835,6 +14147,13 @@ fn apply_edit_to_existing_message(
         } else {
             obj.remove("quote");
         }
+        if let Some(ba) = latest.get("bodyAttachment").cloned()
+            && !ba.is_null()
+        {
+            obj.insert("bodyAttachment".into(), ba);
+        } else {
+            obj.remove("bodyAttachment");
+        }
         obj.insert("editHistory".into(), Value::Array(history));
         obj.insert("editMessageTimestamp".into(), json!(latest_ts));
         obj.insert("editMessageReceivedAt".into(), json!(latest_recv));
@@ -13886,10 +14205,99 @@ fn apply_edit_to_existing_message(
         db.shift_edit_history_attachment_indices_from(mid, inserted_idx as i64)?;
     }
     let updated = db.update_message_json(mid, &msg, false)?;
+    if edit_has_pending_body_att {
+        db.record_pending_body_attachment(&creds.aci, mid);
+    }
     // Match Signal-Desktop: insert ONE row per edit using `conversationId`, propagating errors!
     let read_status = if is_outgoing_sync { 0 } else { 1 };
     db.record_edited_message_row(mid, cid, eff_edit_ts, read_status)?;
     Ok(Some(updated))
+}
+
+/// Partition Signal's `text/x-signal-plain` long-message attachment out of normal attachments
+/// (matching Signal-Desktop `ts/util/Attachment.std.ts:764-805`).
+fn partition_body_and_normal_attachments(
+    attachments: Vec<AttachmentPointer>,
+) -> (Option<AttachmentPointer>, Vec<AttachmentPointer>) {
+    let mut body_att: Option<AttachmentPointer> = None;
+    let mut normal: Vec<AttachmentPointer> = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let is_long_plain = att
+            .content_type
+            .as_deref()
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("text/x-signal-plain"));
+        if is_long_plain {
+            if body_att.is_none() {
+                body_att = Some(att);
+            }
+        } else {
+            normal.push(att);
+        }
+    }
+    (body_att, normal)
+}
+
+fn attachment_pointer_to_json(a: &AttachmentPointer) -> Value {
+    let cdn_key = match &a.attachment_identifier {
+        Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => Some(k.clone()),
+        Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnId(id)) => {
+            Some(id.to_string())
+        }
+        None => None,
+    };
+    json!({
+        "contentType": a.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()),
+        "fileName": a.file_name,
+        "size": a.size,
+        "width": a.width,
+        "height": a.height,
+        "caption": a.caption,
+        "flags": a.flags.unwrap_or(0),
+        "blurHash": a.blur_hash,
+        "cdnKey": cdn_key,
+        "cdnNumber": a.cdn_number.unwrap_or(2),
+        "key": a.key.as_deref().map(|k| B64.encode(k)),
+        "digest": a.digest.as_deref().map(|d| B64.encode(d)),
+        "pending": true,
+    })
+}
+
+fn json_to_attachment_pointer(v: &Value) -> Option<AttachmentPointer> {
+    let cdn_key = v
+        .get("cdnKey")
+        .or_else(|| v.get("transitCdnKey"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let key = v
+        .get("key")
+        .and_then(Value::as_str)
+        .and_then(|k| B64.decode(k.trim()).ok())
+        .filter(|b| !b.is_empty())?;
+    let digest = v
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|d| B64.decode(d.trim()).ok());
+    let cdn_number = v
+        .get("cdnNumber")
+        .or_else(|| v.get("transitCdnNumber"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .or(Some(2));
+    Some(AttachmentPointer {
+        content_type: v
+            .get("contentType")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        key: Some(key),
+        size: v.get("size").and_then(Value::as_u64).map(|s| s as u32),
+        digest,
+        cdn_number,
+        attachment_identifier: Some(
+            signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key),
+        ),
+        ..Default::default()
+    })
 }
 
 fn proto_previews_to_json(previews: Vec<signalservice::Preview>) -> Vec<Value> {
@@ -17523,5 +17931,131 @@ mod tests {
             0,
             "SignalNet::stop() must close event_gate for all prior epochs"
         );
+
+        // 14. Round 15 C1: Legacy `SyncMessage::Verified` is dropped (matches Desktop) and MUST
+        //     NOT overwrite a rotated identity key back to an older key + DEFAULT!
+        let r15_peer = "efefefef-efef-4efe-8efe-efefefefefef";
+        let k1 = vec![0x11u8; 33];
+        let k2 = vec![0x22u8; 33];
+        {
+            let db = db_arc.lock().unwrap();
+            db.save_identity_key(r15_peer, &k1).unwrap();
+            db.set_verified_explicit(r15_peer, &k1, true).unwrap();
+            db.save_identity_key(r15_peer, &k2).unwrap();
+            assert_eq!(db.load_identity_key(r15_peer).unwrap().verified, 2);
+        }
+        let stale_ver_sync = signalservice::SyncMessage {
+            content: Some(signalservice::sync_message::Content::Verified(
+                signalservice::Verified {
+                    destination_aci: Some(r15_peer.to_owned()),
+                    identity_key: Some(k1.clone()),
+                    state: Some(0), // DEFAULT
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let _ = net
+            .handle_sync_message(&creds, epoch, stale_ver_sync, now_ms(), now_ms(), None, None)
+            .await;
+        {
+            let db = db_arc.lock().unwrap();
+            let cur = db.load_identity_key(r15_peer).unwrap();
+            assert_eq!(cur.public_key, k2, "legacy SyncMessage::Verified must not revert rotated key");
+            assert_eq!(cur.verified, 2, "rotated key must stay UNVERIFIED");
+        }
+
+        // 15. Round 15 H3: `partition_body_and_normal_attachments` separates `text/x-signal-plain`
+        //     from normal attachments, and `apply_edit_to_existing_message` preserves `bodyAttachment`
+        //     on short-to-long edits AND records `aizu_pending_body_attachments`!
+        let long_ptr = AttachmentPointer {
+            content_type: Some("text/x-signal-plain".into()),
+            key: Some(vec![0x55; 64]),
+            size: Some(3000),
+            digest: Some(vec![0x66; 32]),
+            cdn_number: Some(2),
+            attachment_identifier: Some(
+                signalservice::attachment_pointer::AttachmentIdentifier::CdnKey("long-key-1".into()),
+            ),
+            ..Default::default()
+        };
+        let img_ptr = AttachmentPointer {
+            content_type: Some("image/png".into()),
+            key: Some(vec![0x77; 64]),
+            size: Some(500),
+            cdn_number: Some(2),
+            attachment_identifier: Some(
+                signalservice::attachment_pointer::AttachmentIdentifier::CdnKey("img-key-1".into()),
+            ),
+            ..Default::default()
+        };
+        let (part_body, part_normal) =
+            partition_body_and_normal_attachments(vec![long_ptr.clone(), img_ptr]);
+        assert!(part_body.is_some());
+        assert_eq!(part_normal.len(), 1);
+        assert_eq!(part_normal[0].content_type.as_deref(), Some("image/png"));
+
+        let short_ts = now_ms().saturating_sub(10_000);
+        let edit_long_ts = short_ts + 2000;
+        {
+            let db = db_arc.lock().unwrap();
+            db.save_message(
+                &json!({
+                    "id": "m-r15-short-to-long",
+                    "conversationId": alice_cid,
+                    "type": "incoming",
+                    "sourceServiceId": alice,
+                    "body": "short original",
+                    "sent_at": short_ts,
+                    "timestamp": short_ts,
+                    "received_at": short_ts,
+                    "attachments": [],
+                }),
+                false,
+            )
+            .unwrap();
+            let edit_dm = DataMessage {
+                body: Some("preview-2048".into()),
+                attachments: vec![long_ptr],
+                timestamp: Some(edit_long_ts),
+                ..Default::default()
+            };
+            let edited = apply_edit_to_existing_message(
+                &db,
+                &creds,
+                &alice_cid,
+                "m-r15-short-to-long",
+                Some(alice),
+                edit_dm,
+                short_ts,
+                edit_long_ts,
+                edit_long_ts,
+                false,
+                None,
+            )
+            .unwrap()
+            .expect("edit applied");
+            assert_eq!(edited.attachments.len(), 0, "text/x-signal-plain must not appear as normal attachment");
+            let raw = db.get_message_raw("m-r15-short-to-long").unwrap();
+            assert_eq!(
+                raw.get("bodyAttachment").and_then(|v| v.get("cdnKey")).and_then(Value::as_str),
+                Some("long-key-1"),
+                "root message must preserve bodyAttachment pointer for short-to-long edit"
+            );
+            let hist_ba = raw
+                .get("editHistory")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|r| r.get("bodyAttachment"))
+                .and_then(|v| v.get("cdnKey"))
+                .and_then(Value::as_str);
+            assert_eq!(hist_ba, Some("long-key-1"));
+            assert!(
+                db.list_pending_body_attachments(&creds.aci, 10)
+                    .iter()
+                    .any(|id| id == "m-r15-short-to-long"),
+                "pending short-to-long edit must be queued in aizu_pending_body_attachments"
+            );
+        }
     }
 }

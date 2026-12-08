@@ -120,6 +120,7 @@ enum CallCmd {
 struct PendingCallEntry {
     received_at: Instant,
     cmds: Vec<CallCmd>,
+    hide_ip: bool,
 }
 
 const PENDING_EARLY_TTL: Duration = Duration::from_secs(15);
@@ -635,6 +636,16 @@ impl CallManager {
         let source_norm = normalize_service_id(&source_sid);
         let our_aci_norm = normalize_service_id(&creds.aci);
 
+        // Match Signal-Desktop `MessageReceiver.preload.ts:2840-2848`: drop ALL incoming calling
+        // messages (Offer, Answer, IceUpdate, Hangup, Busy, Opaque group MediaKey/Leaving) from
+        // blocked senders before dispatch!
+        if !source_norm.eq_ignore_ascii_case(&our_aci_norm)
+            && matches!(net.incoming_call_policy(&source_norm), IncomingCallPolicy::Blocked)
+        {
+            log::debug!("dropping incoming CallMessage from blocked sender");
+            return;
+        }
+
         // 1. Incoming Offer
         if let Some(offer) = call_msg.offer {
             let Some(call_id) = offer.id else { return };
@@ -721,10 +732,14 @@ impl CallManager {
                 return;
             }
 
-            // Replay any early IceUpdate / Hangup messages that arrived before this Offer.
-            for early_cmd in self.take_pending_early(call_id, &source_norm, &our_aci_norm) {
+            // Replay any early IceUpdate / Hangup messages (and any early `hide_ip` privacy
+            // decision captured before this Offer arrived).
+            let (early_cmds, early_hide_ip) =
+                self.take_pending_early(call_id, &source_norm, &our_aci_norm);
+            for early_cmd in early_cmds {
                 let _ = cmd_tx.send(early_cmd);
             }
+            let effective_pre_call_hide_ip = pre_call_hide_ip || early_hide_ip;
 
             let is_video_call = offer.r#type == Some(1); // OFFER_VIDEO_CALL
             let mgr = Arc::clone(self);
@@ -736,7 +751,7 @@ impl CallManager {
                     source_norm,
                     source_device,
                     is_video_call,
-                    pre_call_hide_ip,
+                    effective_pre_call_hide_ip,
                     remote_v4,
                     cmd_rx,
                 )
@@ -780,7 +795,7 @@ impl CallManager {
             for (cid, cands) in by_call {
                 let cmd = CallCmd::RemoteIce { source_device_id: source_device, cands };
                 if let Some(early) = self.send_or_return_early(cid, &source_norm, false, &our_aci_norm, cmd) {
-                    self.buffer_pending_early(cid, &source_norm, early);
+                    self.buffer_pending_early(cid, &source_norm, early, pre_call_hide_ip);
                 }
             }
         }
@@ -797,7 +812,7 @@ impl CallManager {
                 hangup_device_id: hangup.device_id.filter(|&d| d != 0),
             };
             if let Some(early) = self.send_or_return_early(call_id, &source_norm, true, &our_aci_norm, cmd) {
-                self.buffer_pending_early(call_id, &source_norm, early);
+                self.buffer_pending_early(call_id, &source_norm, early, pre_call_hide_ip);
             }
             return;
         }
@@ -1088,7 +1103,7 @@ impl CallManager {
         .await;
     }
 
-    fn buffer_pending_early(&self, call_id: u64, source_sid: &str, cmd: CallCmd) {
+    fn buffer_pending_early(&self, call_id: u64, source_sid: &str, cmd: CallCmd, hide_ip: bool) {
         let Ok(mut map) = self.pending_early.lock() else { return };
         let now = Instant::now();
         map.retain(|_, v| now.duration_since(v.received_at) <= PENDING_EARLY_TTL);
@@ -1105,21 +1120,30 @@ impl CallManager {
         let entry = map.entry(key).or_insert_with(|| PendingCallEntry {
             received_at: now,
             cmds: Vec::new(),
+            hide_ip: false,
         });
         entry.received_at = now;
+        entry.hide_ip |= hide_ip;
         if entry.cmds.len() < 32 {
             entry.cmds.push(cmd);
         }
     }
 
-    fn take_pending_early(&self, call_id: u64, peer_sid: &str, our_aci: &str) -> Vec<CallCmd> {
+    fn take_pending_early(
+        &self,
+        call_id: u64,
+        peer_sid: &str,
+        our_aci: &str,
+    ) -> (Vec<CallCmd>, bool) {
         let Ok(mut map) = self.pending_early.lock() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let now = Instant::now();
         map.retain(|_, v| now.duration_since(v.received_at) <= PENDING_EARLY_TTL);
         let mut out = Vec::new();
+        let mut hide_ip = false;
         if let Some(e) = map.remove(&(call_id, normalize_service_id(peer_sid))) {
+            hide_ip |= e.hide_ip;
             out.extend(e.cmds);
         }
         if !peer_sid.eq_ignore_ascii_case(our_aci)
@@ -1127,7 +1151,7 @@ impl CallManager {
         {
             out.extend(e.cmds);
         }
-        out
+        (out, hide_ip)
     }
 
     pub fn accept_call(&self, call_id: u64, with_video: bool) -> Result<(), CoreError> {
@@ -4389,7 +4413,7 @@ mod tests {
             CallCmd::RemoteIce { source_device_id: 1, cands: vec![cand] },
         );
         assert!(early_ice.is_some());
-        mgr.buffer_pending_early(call_id, peer, early_ice.unwrap());
+        mgr.buffer_pending_early(call_id, peer, early_ice.unwrap(), true);
 
         let early_sync = mgr.send_or_return_early(
             call_id,
@@ -4404,13 +4428,16 @@ mod tests {
             },
         );
         assert!(early_sync.is_some());
-        mgr.buffer_pending_early(call_id, our, early_sync.unwrap());
+        mgr.buffer_pending_early(call_id, our, early_sync.unwrap(), false);
 
-        let replayed = mgr.take_pending_early(call_id, peer, our);
+        let (replayed, early_hide_ip) = mgr.take_pending_early(call_id, peer, our);
+        assert!(early_hide_ip, "early peer IceUpdate hide_ip decision must survive until Offer");
         assert_eq!(replayed.len(), 2);
         assert!(matches!(replayed[0], CallCmd::RemoteIce { .. }));
         assert!(matches!(replayed[1], CallCmd::RemoteHangup { is_self_sync: true, .. }));
-        assert!(mgr.take_pending_early(call_id, peer, our).is_empty());
+        let (empty, hide_after) = mgr.take_pending_early(call_id, peer, our);
+        assert!(empty.is_empty());
+        assert!(!hide_after);
 
         // M5: hangup_call and decline_call must clear ActiveCallSlot::Reserving.
         *mgr.active.lock().unwrap() = Some(ActiveCallSlot::Reserving { call_id: 99 });

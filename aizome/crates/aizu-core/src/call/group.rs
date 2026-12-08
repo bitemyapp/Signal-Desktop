@@ -2065,7 +2065,9 @@ fn apply_remote_media_key(
     let sender_norm = crate::db::normalize_service_id(sender_sid);
     if !sender_norm.eq_ignore_ascii_case(our_aci) && blocked_members.contains(&sender_norm) {
         log::debug!("ignoring group call MediaKey from blocked member");
-        frame_crypto.remove_receive_secret(demux_id);
+        // NEVER evict `frame_crypto` receive secrets for an unverified `demux_id` here — a
+        // blocked sender could spoof an unblocked participant's `demux_id` to silence them!
+        // `apply_membership_snapshot` already evicts keys owned by blocked members.
         return false;
     }
     let member_name = members
@@ -3012,8 +3014,25 @@ mod tests {
             .collect();
         assert_eq!(revoked_non_joiners, vec![alice.to_owned()]);
 
-        // 6. Round 14 H2: `apply_remote_media_key` MUST reject MediaKeys from blocked group
-        //    members and evict any existing receive secret for their demux_id!
+        // 6. Round 14 H2 + Round 15 H2: `apply_remote_media_key` MUST reject MediaKeys from blocked
+        //    group members AND must NEVER evict an unblocked participant's receive secret if the
+        //    blocked sender spoofs that participant's `demux_id`!
+        let bob_demux = 0x555u32;
+        let bob_secret = [0x77u8; 32];
+        assert!(apply_remote_media_key(
+            &mut remotes,
+            &mut crypto,
+            &blocked_group.members,
+            &blocked_group.blocked_members,
+            our_aci,
+            bob,
+            bob_demux,
+            0,
+            bob_secret,
+        ));
+        let mut bob_sender_crypto = FrameCryptoContext::new(bob_secret);
+        let encrypted_bob_frame = bob_sender_crypto.encrypt_frame(b"hello from bob");
+
         assert!(
             !apply_remote_media_key(
                 &mut remotes,
@@ -3021,12 +3040,17 @@ mod tests {
                 &blocked_group.members,
                 &blocked_group.blocked_members,
                 our_aci,
-                alice,
-                0x200,
-                1,
+                alice, // blocked!
+                bob_demux, // spoofing Bob's demux_id!
+                2,
                 [0x44; 32],
             ),
             "blocked group member MediaKey must be rejected"
+        );
+        assert_eq!(
+            crypto.decrypt_frame(bob_demux, &encrypted_bob_frame).as_deref(),
+            Some(b"hello from bob".as_slice()),
+            "blocked sender spoofing Bob's demux_id must NEVER evict Bob's receive secret"
         );
     }
 }

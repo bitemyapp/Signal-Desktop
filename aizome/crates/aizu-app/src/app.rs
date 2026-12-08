@@ -288,7 +288,8 @@ impl AizuApp {
     }
 
     /// Persist a conversation's normalized draft text to SQLCipher synchronously when it changed
-    /// (updating cached `draft` AND monotonic `draft_timestamp` from SQLCipher!).
+    /// (updating cached `draft` AND monotonic `draft_timestamp` from SQLCipher without bouncing a
+    /// stale `ConversationsUpdated` event back into the UI!).
     fn persist_conversation_draft_text(&mut self, cid: &str, raw_text: &str) {
         if self.state.options.demo {
             return;
@@ -310,8 +311,8 @@ impl AizuApp {
                 .state
                 .core
                 .as_ref()
-                .and_then(|core| core.set_conversation_state(cid, json!({ "draft": normalized })).ok())
-                .and_then(|w| w.draft_timestamp);
+                .and_then(|core| core.set_conversation_draft_silent(cid, normalized).ok())
+                .flatten();
             if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
                 c.draft = (!normalized.is_empty()).then_some(normalized.to_owned());
                 c.draft_timestamp = if normalized.is_empty() { None } else { updated_ts };
@@ -364,47 +365,42 @@ impl AizuApp {
         }
     }
 
-    /// Persist the active chat's normal/reply composer draft AND any stowed/inactive drafts in
-    /// `self.state.drafts` to SQLCipher synchronously before exit (never persisting `ComposerMode::Edit`!).
-    fn persist_active_draft_before_exit(&self) {
-        if self.state.options.demo {
+    /// Persist the active chat's normal/reply composer draft AND any user-touched stowed/inactive
+    /// drafts in `self.state.drafts` to SQLCipher synchronously before exit or relinking (never
+    /// persisting `ComposerMode::Edit`, and NEVER letting attachment-only recovery entries such as
+    /// boot-restored voice notes overwrite an existing SQLCipher text draft with `""`!).
+    fn persist_active_draft_before_exit(&mut self) {
+        if self.state.options.demo || self.state.core.is_none() {
             return;
         }
-        let Some(core) = self.state.core.as_ref() else {
-            return;
-        };
-        let persist_one = |cid: &str, draft_text: &str| {
-            let normalized = if draft_text.trim().is_empty() {
-                ""
-            } else {
-                draft_text
-            };
-            let prev = self
-                .state
-                .conversations
-                .iter()
-                .find(|c| c.id == cid)
-                .and_then(|c| c.draft.as_deref())
-                .unwrap_or("");
-            if normalized != prev {
-                let _ = core.set_conversation_state(cid, json!({ "draft": normalized }));
-            }
-        };
-        if let Some(cid) = self.state.active_conversation_id.as_deref() {
+        if let Some(cid) = self.state.active_conversation_id.clone() {
             if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
-                if let Some(stowed) = self.state.drafts.get(cid) {
-                    persist_one(cid, &stowed.text);
+                if let Some(stowed_text) = self
+                    .state
+                    .drafts
+                    .get(&cid)
+                    .filter(|d| d.text_touched)
+                    .map(|d| d.text.clone())
+                {
+                    self.persist_conversation_draft_text(&cid, &stowed_text);
                 }
             } else {
                 let draft_text = self.state.composer.text();
-                persist_one(cid, &draft_text);
+                self.persist_conversation_draft_text(&cid, &draft_text);
             }
         }
-        for (cid, draft) in &self.state.drafts {
-            if self.state.active_conversation_id.as_deref() == Some(cid.as_str()) {
-                continue;
-            }
-            persist_one(cid, &draft.text);
+        let inactive_touched: Vec<(String, String)> = self
+            .state
+            .drafts
+            .iter()
+            .filter(|(cid, d)| {
+                d.text_touched
+                    && self.state.active_conversation_id.as_deref() != Some(cid.as_str())
+            })
+            .map(|(cid, d)| (cid.clone(), d.text.clone()))
+            .collect();
+        for (cid, text) in inactive_touched {
+            self.persist_conversation_draft_text(&cid, &text);
         }
     }
 
@@ -418,6 +414,7 @@ impl AizuApp {
         };
         let saved = SavedDraft {
             text: self.state.composer.text(),
+            text_touched: true,
             attachments: std::mem::take(&mut self.state.staged_attachments),
             mode: std::mem::take(&mut self.state.composer_mode),
             mentions: std::mem::take(&mut self.state.active_mentions),
@@ -457,6 +454,7 @@ impl AizuApp {
         self.state.loading_older = false;
         self.state.composer = EditorContent::new("");
         self.state.drafts.clear();
+        self.state.inflight_submit_draft_ts.clear();
         self.state.pending_failed_edits.clear();
         self.state.composer_mode = ComposerMode::Normal;
         self.state.active_mentions.clear();
@@ -503,7 +501,13 @@ impl AizuApp {
                 Self::unlink_temp_attachments(&prev_atts);
                 // If an ordinary/reply draft was stowed before entering Edit mode, persist it to
                 // SQLCipher now so switching chats during an edit never loses that draft on exit!
-                if let Some(stowed_text) = self.state.drafts.get(&prev_id).map(|d| d.text.clone()) {
+                if let Some(stowed_text) = self
+                    .state
+                    .drafts
+                    .get(&prev_id)
+                    .filter(|d| d.text_touched)
+                    .map(|d| d.text.clone())
+                {
                     self.persist_conversation_draft_text(&prev_id, &stowed_text);
                 }
             } else {
@@ -512,11 +516,19 @@ impl AizuApp {
                     .state
                     .drafts
                     .get(&prev_id)
+                    .filter(|d| d.text_touched)
                     .map(|d| d.text.clone())
-                    .or_else(|| self.state.conversations.iter().find(|c| c.id == prev_id).and_then(|c| c.draft.clone()))
+                    .or_else(|| {
+                        self.state
+                            .conversations
+                            .iter()
+                            .find(|c| c.id == prev_id)
+                            .and_then(|c| c.draft.clone())
+                    })
                     .unwrap_or_default();
                 let saved = SavedDraft {
                     text: draft_text.clone(),
+                    text_touched: true,
                     attachments: prev_atts,
                     mode: prev_mode,
                     mentions: prev_mentions,
@@ -539,9 +551,9 @@ impl AizuApp {
                         .core
                         .as_ref()
                         .and_then(|core| {
-                            core.set_conversation_state(&prev_id, json!({ "draft": normalized_draft })).ok()
+                            core.set_conversation_draft_silent(&prev_id, &normalized_draft).ok()
                         })
-                        .and_then(|w| w.draft_timestamp);
+                        .flatten();
                     if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == prev_id) {
                         c.draft = (!normalized_draft.is_empty()).then_some(normalized_draft.clone());
                         c.draft_timestamp = if normalized_draft.is_empty() { None } else { updated_ts };
@@ -552,20 +564,29 @@ impl AizuApp {
 
         // Restore full draft for newly selected conversation (taking ownership of staged_attachments
         // so active chat attachments are never duplicated between `drafts` and `staged_attachments`).
-        let next_draft = self
+        // If `next_draft` was an attachment-only recovery entry (`!text_touched`, e.g. a voice-note
+        // draft restored on boot), hydrate its text from SQLCipher `convo.draft` so we NEVER discard
+        // an existing saved text draft!
+        let convo_saved_text = self
             .state
-            .drafts
-            .remove(&id)
-            .unwrap_or_else(|| SavedDraft {
-                text: self
-                    .state
-                    .conversations
-                    .iter()
-                    .find(|c| c.id == id)
-                    .and_then(|c| c.draft.clone())
-                    .unwrap_or_default(),
+            .conversations
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.draft.clone())
+            .unwrap_or_default();
+        let next_draft = match self.state.drafts.remove(&id) {
+            Some(mut d) => {
+                if !d.text_touched && d.text.is_empty() {
+                    d.text = convo_saved_text;
+                }
+                d
+            }
+            None => SavedDraft {
+                text: convo_saved_text,
+                text_touched: true,
                 ..Default::default()
-            });
+            },
+        };
 
         self.state.active_conversation_id = Some(id.clone());
         self.state.composer = EditorContent::new(&next_draft.text);
@@ -636,7 +657,21 @@ impl AizuApp {
         });
     }
 
-    fn upsert_conversation(&mut self, incoming: WireConversation) {
+    fn strip_inflight_submit_draft(&self, convo: &mut WireConversation) {
+        if let Some(ts) = convo.draft_timestamp
+            && self
+                .state
+                .inflight_submit_draft_ts
+                .get(&convo.id)
+                .is_some_and(|v| v.contains(&ts))
+        {
+            convo.draft = None;
+            convo.draft_timestamp = None;
+        }
+    }
+
+    fn upsert_conversation(&mut self, mut incoming: WireConversation) {
+        self.strip_inflight_submit_draft(&mut incoming);
         if let Some(existing) = self.state.conversations.iter_mut().find(|c| c.id == incoming.id) {
             let prev_members = existing.members.clone();
             *existing = incoming;
@@ -1034,6 +1069,9 @@ impl Program for AizuApp {
                 }
             },
             Msg::StartLinkingNewDevice => {
+                // Flush active & stowed unsaved text drafts to SQLCipher BEFORE linking starts so
+                // relinking the same account never discards what the user was typing!
+                self.persist_active_draft_before_exit();
                 self.state.overlay = Overlay::None;
                 if let Some(core) = self.state.core.clone() {
                     self.state.phase = Phase::Linking {
@@ -1119,6 +1157,13 @@ impl Program for AizuApp {
                 CoreEvent::LinkingState(st) => {
                     if st.step.eq_ignore_ascii_case("Done") || st.step.eq_ignore_ascii_case("Complete") {
                         self.state.phase = Phase::Ready;
+                        if let Some(core) = self.state.core.clone()
+                            && let Ok(saved_vns) = core.list_draft_voice_notes()
+                        {
+                            for vn in saved_vns {
+                                self.attach_recovered_voice_note(vn);
+                            }
+                        }
                         self.load_conversations(cx);
                         cx.send(Msg::SaveNativeKeyringBinding);
                     } else if matches!(self.state.phase, Phase::Linking { .. }) {
@@ -1200,15 +1245,22 @@ impl Program for AizuApp {
                     }
                 }
                 CoreEvent::VoiceRecordingState(st) => {
-                    // Drop late active meter ticks after the UI already finished or cancelled the recording.
-                    if !st.active || self.state.voice_recording_id.is_some() {
+                    // Gate by `recording_id` so late ticks or inactive states from a previous
+                    // (submitted/interrupted) recording can NEVER hide a newer live recording!
+                    let matches_current = st.recording_id == 0
+                        || self.state.voice_recording_id == Some(st.recording_id);
+                    if matches_current && (!st.active || self.state.voice_recording_id.is_some()) {
                         self.state.voice_recording = st;
                     }
                 }
-                CoreEvent::VoiceRecordingRecovered { draft, error } => {
-                    self.state.voice_recording = Default::default();
-                    self.state.voice_recording_conversation_id = None;
-                    self.state.voice_recording_id = None;
+                CoreEvent::VoiceRecordingRecovered { recording_id, draft, error } => {
+                    // Only clear live recording UI controls if this recovery belongs to the
+                    // CURRENT live recording — NEVER clear a newer second live recording!
+                    if self.state.voice_recording_id == Some(recording_id) {
+                        self.state.voice_recording = Default::default();
+                        self.state.voice_recording_conversation_id = None;
+                        self.state.voice_recording_id = None;
+                    }
                     self.attach_recovered_voice_note(draft);
                     self.state.status_banner = Some((error, true));
                 }
@@ -1266,7 +1318,10 @@ impl Program for AizuApp {
                     return;
                 }
                 match result {
-                    Ok(list) => {
+                    Ok(mut list) => {
+                        for c in &mut list {
+                            self.strip_inflight_submit_draft(c);
+                        }
                         if self.state.provenance.self_id.is_none()
                             && let Some(nts) = list.iter().find(|c| c.is_note_to_self)
                         {
@@ -1730,16 +1785,20 @@ impl Program for AizuApp {
                                 c.last_message_status = Some("delivered".into());
                             }
                         } else if let Some(core) = self.state.core.clone() {
-                            // 1. Durably persist any newly typed non-empty draft to SQLCipher BEFORE
-                            //    attachment read/encryption starts so a crash during attachment prep
-                            //    NEVER loses the user's caption!
-                            // 2. Capture the exact monotonic `draftTimestamp` and pass it into
-                            //    `aizu_persist_outgoing_atomic` so clearing happens atomically with
-                            //    `save_message` and NEVER erases a newer draft (even identical text)!
+                            // 1. Durably persist any newly typed non-empty draft to SQLCipher
+                            //    SILENTLY (no `ConversationsUpdated` bouncing the cleared text back
+                            //    into `self.state.conversations`!) BEFORE attachment prep begins.
+                            // 2. Track `expected_draft_ts` in `inflight_submit_draft_ts` so even an
+                            //    unrelated `ConversationsUpdated` (incoming msg / mark_read) cannot
+                            //    repopulate the cleared UI draft while attachment prep is in flight:
+                            //    - switching away with empty composer leaves the crash-recovery caption
+                            //      intact in SQLCipher;
+                            //    - retyping identical text still writes a strictly newer `draftTimestamp`
+                            //      so `aizu_persist_outgoing_atomic` NEVER erases the newly typed draft!
                             let expected_draft_ts = if !trimmed.is_empty() {
-                                core.set_conversation_state(&cid, json!({ "draft": &trimmed }))
+                                core.set_conversation_draft_silent(&cid, &trimmed)
                                     .ok()
-                                    .and_then(|w| w.draft_timestamp)
+                                    .flatten()
                             } else {
                                 self.state
                                     .conversations
@@ -1747,73 +1806,161 @@ impl Program for AizuApp {
                                     .find(|c| c.id == cid)
                                     .and_then(|c| c.draft_timestamp)
                             };
+                            if let Some(ts) = expected_draft_ts {
+                                self.state
+                                    .inflight_submit_draft_ts
+                                    .entry(cid.clone())
+                                    .or_default()
+                                    .push(ts);
+                            }
                             if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
                                 c.draft = None;
                                 c.draft_timestamp = None;
                             }
                             let op_epoch = core.current_account_epoch();
                             let account_gen = self.state.account_gen;
-                            let composer_atts: Vec<aizu_core::ComposerAttachment> = staged
-                                .iter()
-                                .map(|s| {
-                                    if let Some(ref did) = s.draft_voice_note_id {
-                                        aizu_core::ComposerAttachment::DraftVoiceNote {
-                                            draft_id: did.clone(),
-                                            duration_ms: s.duration_ms.unwrap_or(100),
-                                        }
-                                    } else {
-                                        aizu_core::ComposerAttachment::FilePath(s.path.clone())
-                                    }
-                                })
-                                .collect();
-                            let temp_paths: Vec<PathBuf> =
-                                staged.iter().filter(|s| s.is_temp).map(|s| s.path.clone()).collect();
-                            let staged_backup = staged;
-                            let mode_backup = mode;
+                            // Per Signal protocol & Signal-Desktop (`processDataMessage.preload.ts:680`
+                            // + `Attachment.std.ts:848`), a voice note MUST be the sole attachment in
+                            // its own `DataMessage` — otherwise Desktop drops every attachment after
+                            // the first voice note! Partition voice notes into standalone sends.
+                            let (voice_notes, regular_staged): (Vec<StagedAttachment>, Vec<StagedAttachment>) =
+                                staged
+                                    .into_iter()
+                                    .partition(|s| s.is_voice_note || s.draft_voice_note_id.is_some());
                             let mentions = std::mem::take(&mut self.state.active_mentions);
-                            let cid_clone = cid.clone();
-                            cx.spawn(move || {
-                                let res = core
-                                    .send_message_with_options_for_epoch(
-                                        op_epoch,
-                                        &cid_clone,
-                                        &trimmed,
-                                        quote_id.as_deref(),
-                                        &composer_atts,
-                                        &mentions,
-                                        expected_draft_ts,
-                                    )
-                                    .map_err(|e| e.to_string());
-                                let failed_draft = if res.is_ok() {
-                                    for tp in temp_paths {
-                                        let _ = fs::remove_file(tp);
+                            let has_regular_msg = !trimmed.is_empty() || !regular_staged.is_empty();
+                            let mut pending_draft_ts = expected_draft_ts;
+                            let mut pending_quote_id = quote_id;
+                            let mut pending_mode_backup = mode;
+
+                            if has_regular_msg {
+                                let core_reg = core.clone();
+                                let cid_reg = cid.clone();
+                                let reg_quote = pending_quote_id.take();
+                                let reg_draft_ts = pending_draft_ts.take();
+                                let reg_mode = std::mem::replace(&mut pending_mode_backup, ComposerMode::Normal);
+                                let composer_atts: Vec<aizu_core::ComposerAttachment> = regular_staged
+                                    .iter()
+                                    .map(|s| aizu_core::ComposerAttachment::FilePath(s.path.clone()))
+                                    .collect();
+                                let temp_paths: Vec<PathBuf> = regular_staged
+                                    .iter()
+                                    .filter(|s| s.is_temp)
+                                    .map(|s| s.path.clone())
+                                    .collect();
+                                cx.spawn(move || {
+                                    let res = core_reg
+                                        .send_message_with_options_for_epoch(
+                                            op_epoch,
+                                            &cid_reg,
+                                            &trimmed,
+                                            reg_quote.as_deref(),
+                                            &composer_atts,
+                                            &mentions,
+                                            reg_draft_ts,
+                                        )
+                                        .map_err(|e| e.to_string());
+                                    let failed_draft = if res.is_ok() {
+                                        for tp in temp_paths {
+                                            let _ = fs::remove_file(tp);
+                                        }
+                                        None
+                                    } else {
+                                        let has_text = !trimmed.is_empty();
+                                        Some(SavedDraft {
+                                            text: trimmed,
+                                            text_touched: has_text,
+                                            attachments: regular_staged,
+                                            mode: reg_mode,
+                                            mentions,
+                                        })
+                                    };
+                                    Msg::MessageSent {
+                                        account_gen,
+                                        conversation_id: cid_reg,
+                                        submitted_draft_ts: reg_draft_ts,
+                                        failed_draft,
+                                        result: res,
                                     }
-                                    None
+                                });
+                            }
+
+                            for vn in voice_notes {
+                                let core_vn = core.clone();
+                                let cid_vn = cid.clone();
+                                let vn_quote = pending_quote_id.take();
+                                let vn_draft_ts = pending_draft_ts.take();
+                                let vn_mode = std::mem::replace(&mut pending_mode_backup, ComposerMode::Normal);
+                                let composer_att = if let Some(ref did) = vn.draft_voice_note_id {
+                                    aizu_core::ComposerAttachment::DraftVoiceNote {
+                                        draft_id: did.clone(),
+                                        duration_ms: vn.duration_ms.unwrap_or(100),
+                                    }
                                 } else {
-                                    Some(SavedDraft {
-                                        text: trimmed,
-                                        attachments: staged_backup,
-                                        mode: mode_backup,
-                                        mentions,
-                                    })
+                                    aizu_core::ComposerAttachment::FilePath(vn.path.clone())
                                 };
-                                Msg::MessageSent {
-                                    account_gen,
-                                    conversation_id: cid_clone,
-                                    failed_draft,
-                                    result: res,
-                                }
-                            });
+                                let temp_path = vn.is_temp.then(|| vn.path.clone());
+                                cx.spawn(move || {
+                                    let res = core_vn
+                                        .send_message_with_options_for_epoch(
+                                            op_epoch,
+                                            &cid_vn,
+                                            "",
+                                            vn_quote.as_deref(),
+                                            &[composer_att],
+                                            &[],
+                                            vn_draft_ts,
+                                        )
+                                        .map_err(|e| e.to_string());
+                                    let failed_draft = if res.is_ok() {
+                                        if let Some(tp) = temp_path {
+                                            let _ = fs::remove_file(tp);
+                                        }
+                                        None
+                                    } else {
+                                        Some(SavedDraft {
+                                            text: String::new(),
+                                            text_touched: false,
+                                            attachments: vec![vn],
+                                            mode: vn_mode,
+                                            mentions: Vec::new(),
+                                        })
+                                    };
+                                    Msg::MessageSent {
+                                        account_gen,
+                                        conversation_id: cid_vn,
+                                        submitted_draft_ts: vn_draft_ts,
+                                        failed_draft,
+                                        result: res,
+                                    }
+                                });
+                            }
                         }
                     }
                 }
             }
-            Msg::MessageSent { account_gen, conversation_id, failed_draft, result } => {
+            Msg::MessageSent {
+                account_gen,
+                conversation_id,
+                submitted_draft_ts,
+                failed_draft,
+                result,
+            } => {
                 if account_gen != self.state.account_gen {
                     if let Some(draft) = failed_draft {
                         Self::unlink_temp_attachments(&draft.attachments);
                     }
                     return;
+                }
+                if let Some(ts) = submitted_draft_ts
+                    && let Some(vec) = self.state.inflight_submit_draft_ts.get_mut(&conversation_id)
+                {
+                    if let Some(pos) = vec.iter().position(|&t| t == ts) {
+                        vec.remove(pos);
+                    }
+                    if vec.is_empty() {
+                        self.state.inflight_submit_draft_ts.remove(&conversation_id);
+                    }
                 }
                 match result {
                     Ok(Some(msg)) => {
@@ -1825,8 +1972,10 @@ impl Program for AizuApp {
                         // Restore/merge FULL unsent draft (text, staged attachments, reply mode,
                         // AND mentions) when sending failed before persisting a retryable message
                         // row — NEVER discard text or unlink temp attachments if the user already
-                        // started composing another message!
+                        // started composing another message, and NEVER overwrite an existing
+                        // SQLCipher text draft when a standalone voice note fails!
                         if let Some(mut draft) = failed_draft {
+                            let draft_has_text = draft.text_touched || !draft.text.is_empty();
                             let is_active_chat = self.state.active_conversation_id.as_deref()
                                 == Some(conversation_id.as_str());
                             let in_edit_mode =
@@ -1854,21 +2003,27 @@ impl Program for AizuApp {
                                 {
                                     self.state.composer_mode = draft.mode;
                                 }
-                                let active_text = self.state.composer.text();
-                                self.persist_conversation_draft_text(&conversation_id, &active_text);
+                                if draft_has_text {
+                                    let active_text = self.state.composer.text();
+                                    self.persist_conversation_draft_text(&conversation_id, &active_text);
+                                }
                             } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
                                 && !draft.is_empty()
                             {
                                 // Either the user switched to another chat OR is currently editing
                                 // an older message in this chat — stow/merge into `self.state.drafts`
-                                // (NEVER into an active Edit buffer!) and persist text to SQLCipher!
-                                let merged_text = if let Some(existing) =
+                                // (NEVER into an active Edit buffer!) and persist text ONLY when
+                                // the failed draft actually carried text!
+                                let persist_text = if let Some(existing) =
                                     self.state.drafts.get_mut(&conversation_id)
                                 {
-                                    if existing.text.trim().is_empty() {
-                                        existing.text = draft.text;
-                                    } else if !draft.text.is_empty() {
-                                        existing.text = format!("{}\n{}", draft.text, existing.text);
+                                    if draft_has_text {
+                                        if existing.text.trim().is_empty() {
+                                            existing.text = draft.text;
+                                        } else if !draft.text.is_empty() {
+                                            existing.text = format!("{}\n{}", draft.text, existing.text);
+                                        }
+                                        existing.text_touched = true;
                                     }
                                     if !draft.attachments.is_empty() {
                                         draft.attachments.append(&mut existing.attachments);
@@ -1883,13 +2038,15 @@ impl Program for AizuApp {
                                     {
                                         existing.mode = draft.mode;
                                     }
-                                    existing.text.clone()
+                                    draft_has_text.then(|| existing.text.clone())
                                 } else {
-                                    let t = draft.text.clone();
+                                    let t = draft_has_text.then(|| draft.text.clone());
                                     self.state.drafts.insert(conversation_id.clone(), draft);
                                     t
                                 };
-                                self.persist_conversation_draft_text(&conversation_id, &merged_text);
+                                if let Some(merged_text) = persist_text {
+                                    self.persist_conversation_draft_text(&conversation_id, &merged_text);
+                                }
                             } else {
                                 // Chat no longer exists — clean up temp attachments.
                                 Self::unlink_temp_attachments(&draft.attachments);
@@ -1910,22 +2067,36 @@ impl Program for AizuApp {
                 if account_gen != self.state.account_gen {
                     return;
                 }
-                if let Err(e) = result {
-                    // Never discard the user's edited text when an edit fails before persisting!
-                    if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str())
-                        && !matches!(self.state.composer_mode, ComposerMode::Edit { .. })
-                    {
-                        self.stow_active_draft_before_edit();
-                        self.state.composer_mode =
-                            ComposerMode::Edit { message_id, original_body };
-                        self.state.composer = EditorContent::new(&attempted_body);
-                        cx.focus("composer-input");
-                    } else if self.state.conversations.iter().any(|c| c.id == conversation_id) {
-                        self.state
-                            .pending_failed_edits
-                            .insert(conversation_id, (message_id, original_body, attempted_body));
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(partial_warn)) => {
+                        // Revision 1 was ALREADY committed locally with failed recipients + Retry
+                        // button — NEVER reopen `ComposerMode::Edit` (which would create rev 2
+                        // targeting rev 1 and strand recipients who missed rev 1!).
+                        self.state.status_banner = Some((
+                            format!(
+                                "Edit partially delivered ({partial_warn}) — click Retry on the message to resend to remaining recipients."
+                            ),
+                            true,
+                        ));
                     }
-                    self.state.status_banner = Some((format!("Failed to edit message: {e}"), true));
+                    Err(e) => {
+                        // Never discard the user's edited text when an edit fails BEFORE committing!
+                        if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str())
+                            && !matches!(self.state.composer_mode, ComposerMode::Edit { .. })
+                        {
+                            self.stow_active_draft_before_edit();
+                            self.state.composer_mode =
+                                ComposerMode::Edit { message_id, original_body };
+                            self.state.composer = EditorContent::new(&attempted_body);
+                            cx.focus("composer-input");
+                        } else if self.state.conversations.iter().any(|c| c.id == conversation_id) {
+                            self.state
+                                .pending_failed_edits
+                                .insert(conversation_id, (message_id, original_body, attempted_body));
+                        }
+                        self.state.status_banner = Some((format!("Failed to edit message: {e}"), true));
+                    }
                 }
             }
 
@@ -3036,6 +3207,7 @@ impl Program for AizuApp {
                         Msg::MessageSent {
                             account_gen,
                             conversation_id: target,
+                            submitted_draft_ts: None,
                             failed_draft: None,
                             result: res,
                         }
@@ -3132,6 +3304,7 @@ impl Program for AizuApp {
                 if self.state.options.demo {
                     self.state.voice_recording_id = Some(1);
                     self.state.voice_recording = aizu_protocol::VoiceRecordingState {
+                        recording_id: 1,
                         active: true,
                         duration_ms: 1400,
                         levels: vec![18, 42, 65, 50, 74, 30, 58],
@@ -3229,12 +3402,14 @@ impl Program for AizuApp {
                             Ok(w) => Msg::MessageSent {
                                 account_gen,
                                 conversation_id: cid,
+                                submitted_draft_ts: None,
                                 failed_draft: None,
                                 result: Ok(w),
                             },
                             Err((err, recovered_draft)) => {
                                 let failed_draft = recovered_draft.map(|d| SavedDraft {
                                     text: String::new(),
+                                    text_touched: false,
                                     attachments: vec![Self::staged_from_draft_voice_note(&d)],
                                     mode: ComposerMode::Normal,
                                     mentions: Vec::new(),
@@ -3242,6 +3417,7 @@ impl Program for AizuApp {
                                 Msg::MessageSent {
                                     account_gen,
                                     conversation_id: cid,
+                                    submitted_draft_ts: None,
                                     failed_draft,
                                     result: Err(err),
                                 }
