@@ -314,6 +314,7 @@ impl AizuApp {
         &mut self,
         cid: &str,
         raw_text: &str,
+        mentions: &[(String, String)],
         extra_sub_ids: &[String],
     ) -> bool {
         if self.state.options.demo {
@@ -327,13 +328,22 @@ impl AizuApp {
         } else {
             raw_text
         };
-        let prev = self
+        let normalized_mentions: Vec<(String, String)> = if normalized.is_empty() {
+            Vec::new()
+        } else {
+            mentions
+                .iter()
+                .filter(|(n, a)| !n.is_empty() && !a.is_empty())
+                .map(|(n, a)| (n.clone(), a.to_lowercase()))
+                .collect()
+        };
+        let (prev, prev_mentions) = self
             .state
             .conversations
             .iter()
             .find(|c| c.id == cid)
-            .and_then(|c| c.draft.as_deref())
-            .unwrap_or("");
+            .map(|c| (c.draft.as_deref().unwrap_or(""), c.draft_mentions.as_slice()))
+            .unwrap_or(("", &[]));
         let mut all_sub_ids: Vec<String> = self
             .state
             .stale_submission_ids
@@ -345,13 +355,21 @@ impl AizuApp {
                 all_sub_ids.push(sid.clone());
             }
         }
-        if normalized == prev && all_sub_ids.is_empty() {
+        if normalized == prev
+            && normalized_mentions.as_slice() == prev_mentions
+            && all_sub_ids.is_empty()
+        {
             return true;
         }
         let res = if all_sub_ids.is_empty() {
-            core.set_conversation_draft_silent(cid, normalized)
+            core.set_conversation_draft_silent(cid, normalized, &normalized_mentions)
         } else {
-            core.set_conversation_draft_and_delete_submissions(cid, normalized, &all_sub_ids)
+            core.set_conversation_draft_and_delete_submissions(
+                cid,
+                normalized,
+                &normalized_mentions,
+                &all_sub_ids,
+            )
         };
         match res {
             Ok(updated_ts) => {
@@ -359,6 +377,7 @@ impl AizuApp {
                 if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
                     c.draft = (!normalized.is_empty()).then_some(normalized.to_owned());
                     c.draft_timestamp = if normalized.is_empty() { None } else { updated_ts };
+                    c.draft_mentions = normalized_mentions;
                 }
                 true
             }
@@ -374,8 +393,13 @@ impl AizuApp {
         }
     }
 
-    fn persist_conversation_draft_text(&mut self, cid: &str, raw_text: &str) -> bool {
-        self.persist_conversation_draft_text_with_subs(cid, raw_text, &[])
+    fn persist_conversation_draft_text(
+        &mut self,
+        cid: &str,
+        raw_text: &str,
+        mentions: &[(String, String)],
+    ) -> bool {
+        self.persist_conversation_draft_text_with_subs(cid, raw_text, mentions, &[])
     }
 
     /// Match Signal-Desktop `Attachment.std.ts:807-850` + `net.rs::mime_for_path`:
@@ -523,25 +547,26 @@ impl AizuApp {
         let mut all_ok = true;
         if let Some(cid) = self.state.active_conversation_id.clone() {
             if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
-                if let Some(stowed_text) = self
+                if let Some((stowed_text, stowed_mentions)) = self
                     .state
                     .drafts
                     .get(&cid)
                     .filter(|d| d.text_touched)
-                    .map(|d| d.text.clone())
+                    .map(|d| (d.text.clone(), d.mentions.clone()))
                 {
-                    if !self.persist_conversation_draft_text(&cid, &stowed_text) {
+                    if !self.persist_conversation_draft_text(&cid, &stowed_text, &stowed_mentions) {
                         all_ok = false;
                     }
                 }
             } else {
                 let draft_text = self.state.composer.text();
-                if !self.persist_conversation_draft_text(&cid, &draft_text) {
+                let draft_mentions = self.state.active_mentions.clone();
+                if !self.persist_conversation_draft_text(&cid, &draft_text, &draft_mentions) {
                     all_ok = false;
                 }
             }
         }
-        let inactive_touched: Vec<(String, String)> = self
+        let inactive_touched: Vec<(String, String, Vec<(String, String)>)> = self
             .state
             .drafts
             .iter()
@@ -549,10 +574,10 @@ impl AizuApp {
                 d.text_touched
                     && self.state.active_conversation_id.as_deref() != Some(cid.as_str())
             })
-            .map(|(cid, d)| (cid.clone(), d.text.clone()))
+            .map(|(cid, d)| (cid.clone(), d.text.clone(), d.mentions.clone()))
             .collect();
-        for (cid, text) in inactive_touched {
-            if !self.persist_conversation_draft_text(&cid, &text) {
+        for (cid, text, mentions) in inactive_touched {
+            if !self.persist_conversation_draft_text(&cid, &text, &mentions) {
                 all_ok = false;
             }
         }
@@ -565,20 +590,20 @@ impl AizuApp {
             .cloned()
             .collect();
         for cid in remaining_stale_cids {
-            let text = self
+            let (text, mentions) = self
                 .state
                 .drafts
                 .get(&cid)
-                .map(|d| d.text.clone())
+                .map(|d| (d.text.clone(), d.mentions.clone()))
                 .or_else(|| {
                     self.state
                         .conversations
                         .iter()
                         .find(|c| c.id == cid)
-                        .and_then(|c| c.draft.clone())
+                        .map(|c| (c.draft.clone().unwrap_or_default(), c.draft_mentions.clone()))
                 })
                 .unwrap_or_default();
-            if !self.persist_conversation_draft_text(&cid, &text) {
+            if !self.persist_conversation_draft_text(&cid, &text, &mentions) {
                 all_ok = false;
             }
         }
@@ -694,7 +719,7 @@ impl AizuApp {
             mode: std::mem::take(&mut self.state.composer_mode),
             mentions: std::mem::take(&mut self.state.active_mentions),
         };
-        let persisted_ok = self.persist_conversation_draft_text(&cid, &saved.text);
+        let persisted_ok = self.persist_conversation_draft_text(&cid, &saved.text, &saved.mentions);
         if !saved.is_empty() || !persisted_ok {
             self.state.drafts.insert(cid, saved);
         } else {
@@ -743,6 +768,7 @@ impl AizuApp {
         self.state.voice_playback = None;
         self.state.group_rename_draft = None;
         self.state.staged_attachments.clear();
+        self.state.pending_clipboard_pastes = 0;
         self.state.emoji_popover_open = false;
         self.state.last_typing_sent = None;
         self.state.in_chat_search_open = false;
@@ -779,18 +805,19 @@ impl AizuApp {
                 Self::unlink_temp_attachments(&prev_atts);
                 // If an ordinary/reply draft was stowed before entering Edit mode, persist it to
                 // SQLCipher now so switching chats during an edit never loses that draft on exit!
-                if let Some(stowed_text) = self
+                if let Some((stowed_text, stowed_mentions)) = self
                     .state
                     .drafts
                     .get(&prev_id)
                     .filter(|d| d.text_touched)
-                    .map(|d| d.text.clone())
+                    .map(|d| (d.text.clone(), d.mentions.clone()))
                 {
-                    self.persist_conversation_draft_text(&prev_id, &stowed_text);
+                    self.persist_conversation_draft_text(&prev_id, &stowed_text, &stowed_mentions);
                 }
             } else {
                 let draft_text = self.state.composer.text();
-                let persisted_ok = self.persist_conversation_draft_text(&prev_id, &draft_text);
+                let persisted_ok =
+                    self.persist_conversation_draft_text(&prev_id, &draft_text, &prev_mentions);
                 let saved = SavedDraft {
                     text: draft_text,
                     text_touched: true,
@@ -813,23 +840,27 @@ impl AizuApp {
         // If `next_draft` was an attachment-only recovery entry (`!text_touched`, e.g. a voice-note
         // draft restored on boot), hydrate its text from SQLCipher `convo.draft` so we NEVER discard
         // an existing saved text draft!
-        let convo_saved_text = self
+        let (convo_saved_text, convo_saved_mentions) = self
             .state
             .conversations
             .iter()
             .find(|c| c.id == id)
-            .and_then(|c| c.draft.clone())
+            .map(|c| (c.draft.clone().unwrap_or_default(), c.draft_mentions.clone()))
             .unwrap_or_default();
         let next_draft = match self.state.drafts.remove(&id) {
             Some(mut d) => {
                 if !d.text_touched && d.text.is_empty() {
                     d.text = convo_saved_text;
+                    if d.mentions.is_empty() {
+                        d.mentions = convo_saved_mentions;
+                    }
                 }
                 d
             }
             None => SavedDraft {
                 text: convo_saved_text,
                 text_touched: true,
+                mentions: convo_saved_mentions,
                 ..Default::default()
             },
         };
@@ -1309,6 +1340,25 @@ impl Program for AizuApp {
                 }
             },
             Msg::StartLinkingNewDevice => {
+                // Veto starting linking while a voice recording or clipboard paste read is active
+                // (Round 20 C1 / M7) so backing out of the QR screen can NEVER destroy in-progress
+                // audio or drop a completing pasted image!
+                if self.state.voice_recording.active {
+                    self.state.overlay = Overlay::None;
+                    self.state.status_banner = Some((
+                        "Finish or cancel the active voice recording before linking a device.".into(),
+                        true,
+                    ));
+                    return;
+                }
+                if self.state.pending_clipboard_pastes > 0 {
+                    self.state.overlay = Overlay::None;
+                    self.state.status_banner = Some((
+                        "Wait a moment for the clipboard image paste to finish before linking.".into(),
+                        true,
+                    ));
+                    return;
+                }
                 // Flush active & stowed unsaved text drafts AND staged clipboard attachments into
                 // SQLCipher BEFORE entering `Phase::Linking`; veto linking if persistence fails
                 // (e.g. disk full) so completing a same-account relink (`AccountSwitched`) can
@@ -1808,6 +1858,8 @@ impl Program for AizuApp {
                     return;
                 };
                 let account_gen = self.state.account_gen;
+                self.state.pending_clipboard_pastes =
+                    self.state.pending_clipboard_pastes.saturating_add(1);
                 static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
                 let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
                 let clip = cx.clipboard_read();
@@ -1843,6 +1895,8 @@ impl Program for AizuApp {
                 });
             }
             Msg::ClipboardImageReady(Some((account_gen, target_cid, path, file_name, size_bytes))) => {
+                self.state.pending_clipboard_pastes =
+                    self.state.pending_clipboard_pastes.saturating_sub(1);
                 if account_gen != self.state.account_gen {
                     let _ = fs::remove_file(&path);
                     return;
@@ -1864,18 +1918,21 @@ impl Program for AizuApp {
                     && self.state.active_conversation_id.as_deref() == Some(target_cid.as_str())
                 {
                     self.state.staged_attachments.push(att);
-                } else if matches!(self.state.phase, Phase::Ready)
+                } else if matches!(self.state.phase, Phase::Ready | Phase::Linking { .. })
                     && self.state.conversations.iter().any(|c| c.id == target_cid)
                 {
-                    // If the user switched conversations OR opened `Edit` mode while the paste
-                    // read was completing, append to the stowed ordinary draft for `target_cid`
-                    // so closing/saving Edit restores the pasted image instead of deleting it!
+                    // If the user switched conversations, opened `Edit` mode, or opened `Linking`
+                    // while the paste read was completing, append to the stowed ordinary draft
+                    // for `target_cid` so backing out or closing Edit preserves the pasted image!
                     self.state.drafts.entry(target_cid).or_default().attachments.push(att);
                 } else {
                     let _ = fs::remove_file(att.path);
                 }
             }
-            Msg::ClipboardImageReady(None) => {}
+            Msg::ClipboardImageReady(None) => {
+                self.state.pending_clipboard_pastes =
+                    self.state.pending_clipboard_pastes.saturating_sub(1);
+            }
             Msg::ComposerSubmit => {
                 let Some(cid) = self.state.active_conversation_id.clone() else {
                     return;
@@ -2094,6 +2151,7 @@ impl Program for AizuApp {
                         if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
                             c.draft = None;
                             c.draft_timestamp = None;
+                            c.draft_mentions.clear();
                         }
                         sid
                     }
@@ -2551,9 +2609,11 @@ impl Program for AizuApp {
                                 }
                                 if draft_has_text {
                                     let active_text = self.state.composer.text();
+                                    let active_mentions = self.state.active_mentions.clone();
                                     let _ = self.persist_conversation_draft_text_with_subs(
                                         &conversation_id,
                                         &active_text,
+                                        &active_mentions,
                                         &sub_ids,
                                     );
                                     handled_submission = true;
@@ -2561,7 +2621,7 @@ impl Program for AizuApp {
                             } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
                                 && !draft.is_empty()
                             {
-                                let persist_text = if let Some(existing) =
+                                let persist_info = if let Some(existing) =
                                     self.state.drafts.get_mut(&conversation_id)
                                 {
                                     if draft_has_text {
@@ -2585,16 +2645,17 @@ impl Program for AizuApp {
                                     {
                                         existing.mode = draft.mode;
                                     }
-                                    draft_has_text.then(|| existing.text.clone())
+                                    draft_has_text.then(|| (existing.text.clone(), existing.mentions.clone()))
                                 } else {
-                                    let t = draft_has_text.then(|| draft.text.clone());
+                                    let info = draft_has_text.then(|| (draft.text.clone(), draft.mentions.clone()));
                                     self.state.drafts.insert(conversation_id.clone(), draft);
-                                    t
+                                    info
                                 };
-                                if let Some(merged_text) = persist_text {
+                                if let Some((merged_text, merged_mentions)) = persist_info {
                                     let _ = self.persist_conversation_draft_text_with_subs(
                                         &conversation_id,
                                         &merged_text,
+                                        &merged_mentions,
                                         &sub_ids,
                                     );
                                     handled_submission = true;
@@ -3610,6 +3671,7 @@ impl Program for AizuApp {
                                 last_message_author: None,
                                 draft: None,
                                 draft_timestamp: None,
+                                draft_mentions: Vec::new(),
                                 active_at: Some(now_ms),
                                 member_count: 0,
                                 about: None,
@@ -3671,6 +3733,7 @@ impl Program for AizuApp {
                                 last_message_author: None,
                                 draft: None,
                                 draft_timestamp: None,
+                                draft_mentions: Vec::new(),
                                 active_at: Some(now_ms),
                                 member_count: count,
                                 about: None,

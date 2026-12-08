@@ -563,18 +563,20 @@ impl NativeCore {
         self.begin_submission_draft_with_stale(op_epoch, conversation_id, body, clear_convo_draft, &[])
     }
 
-    /// Atomically persist `draft_text` into `conversations.json["draft"]` AND delete all
+    /// Atomically persist `draft_text` + `mentions` into `conversations.json` AND delete all
     /// `submission_ids` from `aizu_pending_submissions` in ONE SQLCipher savepoint!
     pub fn set_conversation_draft_and_delete_submissions(
         &self,
         conversation_id: &str,
         draft_text: &str,
+        mentions: &[(String, String)],
         submission_ids: &[String],
     ) -> Result<Option<u64>, CoreError> {
         self.with_db(|db| {
-            db.set_conversation_draft_and_delete_submissions(
+            db.set_conversation_draft_with_mentions_and_delete_submissions(
                 conversation_id,
                 draft_text,
+                mentions,
                 submission_ids,
             )
         })
@@ -856,7 +858,7 @@ impl NativeCore {
                 db.save_draft_voice_note(&owner, &cid, duration_ms, ogg_bytes)
                     .map_err(|e| e.to_string())
             };
-        if net.current_account_epoch() != op_epoch {
+        if net.current_account_epoch() != op_epoch && !is_same_owner_still_active() {
             drop(finish_guard);
             return Err(("Account switched before finishing voice recording".into(), None));
         }
@@ -1144,15 +1146,16 @@ impl NativeCore {
         Ok(convo)
     }
 
-    /// Persist a conversation's crash-recovery draft text in SQLCipher and return its monotonic
-    /// `draftTimestamp` WITHOUT emitting `CoreEvent::ConversationsUpdated` (so submitting a caption
-    /// with attachments does not repopulate the cleared UI conversation cache!).
+    /// Persist a conversation's crash-recovery draft text & mention mappings in SQLCipher and
+    /// return its monotonic `draftTimestamp` WITHOUT emitting `CoreEvent::ConversationsUpdated`
+    /// (so submitting a caption with attachments does not repopulate the cleared UI conversation cache!).
     pub fn set_conversation_draft_silent(
         &self,
         id: &str,
         draft: &str,
+        mentions: &[(String, String)],
     ) -> Result<Option<u64>, CoreError> {
-        self.with_db(|db| db.set_conversation_draft(id, draft))
+        self.with_db(|db| db.set_conversation_draft_with_mentions(id, draft, mentions))
     }
 
     pub fn search_messages(
@@ -1659,7 +1662,11 @@ impl NativeCore {
         if let Ok(guard) = self.session.lock()
             && let Some(sess) = guard.as_ref()
         {
-            sess.voice_notes.cancel_recording();
+            if sess.voice_notes.is_recording_active() {
+                return Err(core_err(
+                    "Finish or cancel the active voice recording before linking a device.".into(),
+                ));
+            }
             sess.voice_notes.stop_playback();
         }
         let net = self.net()?;

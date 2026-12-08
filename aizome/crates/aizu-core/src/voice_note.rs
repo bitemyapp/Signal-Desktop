@@ -441,14 +441,14 @@ pub struct VoiceNoteManager {
     /// `recorder`/`playback` locks so relink / shutdown teardown can NEVER race with an in-flight
     /// Account A audio decode, PipeWire startup, or Ogg file write!
     rec_gen: AtomicU64,
-    next_rec_id: AtomicU64,
+    next_rec_id: Arc<AtomicU64>,
     min_rec_id: AtomicU64,
     play_gen: AtomicU64,
     min_account_epoch: Arc<AtomicU64>,
     live_epoch: Mutex<Option<Arc<AtomicU64>>>,
     shutting_down: Arc<AtomicBool>,
     in_flight_finishes: Arc<(Mutex<usize>, Condvar)>,
-    unsaved_recordings: Mutex<Vec<UnsavedVoiceRecording>>,
+    unsaved_recordings: Arc<Mutex<Vec<UnsavedVoiceRecording>>>,
 }
 
 impl VoiceNoteManager {
@@ -460,15 +460,19 @@ impl VoiceNoteManager {
             recorder: Mutex::new(None),
             playback: Mutex::new(None),
             rec_gen: AtomicU64::new(0),
-            next_rec_id: AtomicU64::new(1),
+            next_rec_id: Arc::new(AtomicU64::new(1)),
             min_rec_id: AtomicU64::new(0),
             play_gen: AtomicU64::new(0),
             min_account_epoch: Arc::new(AtomicU64::new(0)),
             live_epoch: Mutex::new(None),
             shutting_down: Arc::new(AtomicBool::new(false)),
             in_flight_finishes: Arc::new((Mutex::new(0), Condvar::new())),
-            unsaved_recordings: Mutex::new(Vec::new()),
+            unsaved_recordings: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn is_recording_active(&self) -> bool {
+        self.recorder.lock().ok().is_some_and(|g| g.is_some())
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -740,8 +744,16 @@ impl VoiceNoteManager {
         let recovered_once = Arc::new(AtomicBool::new(false));
         let recovered_drain = Arc::clone(&recovered_once);
         let cid_drain = conversation_id.to_owned();
+        let owner_aci_drain = db_arc
+            .lock()
+            .ok()
+            .and_then(|db| db.our_aci())
+            .map(|s| s.to_lowercase());
         let min_epoch_drain = Arc::clone(&self.min_account_epoch);
         let live_epoch_drain = self.live_epoch.lock().ok().and_then(|g| g.clone());
+        let finishes_drain = Arc::clone(&self.in_flight_finishes);
+        let unsaved_drain = Arc::clone(&self.unsaved_recordings);
+        let next_id_drain = Arc::clone(&self.next_rec_id);
         let quit_cap = quit_tx.clone();
         let on_ev = Arc::clone(&self.on_event);
         let drain_thread = std::thread::Builder::new()
@@ -778,8 +790,15 @@ impl VoiceNoteManager {
                     }
                     if !stopping && !closed && dead_drain.load(Ordering::Acquire) {
                         // PipeWire stream failed mid-recording: NEVER throw away already-captured
-                        // audio! Drain final samples, encode Ogg Opus, persist durably in SQLCipher
-                        // (`aizu_draft_voice_notes`) if non-empty, clear recording UI, and notify!
+                        // audio! Acquire a `VoiceFinishGuard` so clean shutdown waits for Opus
+                        // encoding + SQLCipher persistence (or in-memory retention on disk-full,
+                        // Round 20 C2) before tearing down the DB!
+                        if let Ok(mut n) = finishes_drain.0.lock() {
+                            *n = n.saturating_add(1);
+                        }
+                        let _drain_finish_guard = VoiceFinishGuard {
+                            tracker: Arc::clone(&finishes_drain),
+                        };
                         let err_msg = err_drain
                             .lock()
                             .ok()
@@ -803,31 +822,78 @@ impl VoiceNoteManager {
                                     .as_ref()
                                     .is_none_or(|le| le.load(Ordering::Acquire) == account_epoch)
                         };
+                        let same_owner_still_active = || {
+                            let Some(ref expected) = owner_aci_drain else {
+                                return false;
+                            };
+                            db_arc
+                                .lock()
+                                .ok()
+                                .and_then(|db| db.our_aci())
+                                .is_some_and(|cur| cur.eq_ignore_ascii_case(expected))
+                        };
                         if !pcm.is_empty()
-                            && epoch_still_valid()
+                            && (epoch_still_valid() || same_owner_still_active())
                             && let Ok(ogg_bytes) = encode_ogg_opus(&pcm)
                         {
                             let dur_ms = (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64))
                                 .clamp(100, 300_000);
-                            let saved = db_arc.lock().ok().and_then(|db| {
-                                if !epoch_still_valid() {
-                                    return None;
+                            let save_res: Result<aizu_protocol::WireDraftVoiceNote, String> =
+                                match db_arc.lock() {
+                                    Ok(db) => {
+                                        if !epoch_still_valid() {
+                                            Err("Account relink in progress".into())
+                                        } else if let Some(owner) = db.our_aci() {
+                                            db.save_draft_voice_note(
+                                                &owner,
+                                                &cid_drain,
+                                                dur_ms,
+                                                &ogg_bytes,
+                                            )
+                                            .map_err(|e| e.to_string())
+                                        } else {
+                                            Err("Not linked (missing local ACI)".into())
+                                        }
+                                    }
+                                    Err(_) => Err("database mutex poisoned".into()),
+                                };
+                            match save_res {
+                                Ok(draft) => {
+                                    if epoch_still_valid() {
+                                        (on_ev)(CoreEvent::VoiceRecordingRecovered {
+                                            recording_id,
+                                            draft,
+                                            error: format!(
+                                                "{err_msg} — captured audio saved as draft voice note"
+                                            ),
+                                        });
+                                    }
+                                    break;
                                 }
-                                let owner = db.our_aci()?;
-                                db.save_draft_voice_note(&owner, &cid_drain, dur_ms, &ogg_bytes)
-                                    .ok()
-                            });
-                            if let Some(draft) = saved {
-                                if epoch_still_valid() {
-                                    (on_ev)(CoreEvent::VoiceRecordingRecovered {
-                                        recording_id,
-                                        draft,
-                                        error: format!(
-                                            "{err_msg} — captured audio saved as draft voice note"
-                                        ),
-                                    });
+                                Err(db_err) => {
+                                    if (epoch_still_valid() || same_owner_still_active())
+                                        && let Some(owner_aci) = owner_aci_drain.clone()
+                                    {
+                                        let uid = next_id_drain.fetch_add(1, Ordering::AcqRel);
+                                        if let Ok(mut list) = unsaved_drain.lock() {
+                                            list.push(UnsavedVoiceRecording {
+                                                id: uid,
+                                                op_epoch: account_epoch,
+                                                owner_aci,
+                                                conversation_id: cid_drain.clone(),
+                                                duration_ms: dur_ms,
+                                                ogg_bytes,
+                                                last_error: db_err.clone(),
+                                            });
+                                        }
+                                    }
+                                    if epoch_still_valid() {
+                                        (on_ev)(CoreEvent::CoreError(format!(
+                                            "{err_msg} (failed to save draft voice note: {db_err}) — recording retained in memory; free disk space before closing."
+                                        )));
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
                         if epoch_still_valid() {
@@ -985,9 +1051,9 @@ impl VoiceNoteManager {
             ..VoiceRecordingState::default()
         }));
 
-        if !self.is_epoch_valid(rec_epoch) {
-            return Err(core_err("Account switched during voice recording".into()));
-        }
+        // Do NOT drop captured audio here just because a same-account relink advanced `prep_epoch`
+        // while encoding (Round 20 C1): return the encoded Ogg Opus bytes so the caller can retain
+        // them by `owner_aci` on same-account relink or discard them on a different-account switch!
         let was_dead = taken.rec.capture_dead.load(Ordering::Acquire);
         let pcm = if !taken.rec.recovered_once.swap(true, Ordering::AcqRel) {
             taken
@@ -1014,9 +1080,6 @@ impl VoiceNoteManager {
         }
         let duration_ms = (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)).clamp(100, 300_000);
         let ogg_bytes = encode_ogg_opus(&pcm).map_err(core_err)?;
-        if !self.is_epoch_valid(rec_epoch) {
-            return Err(core_err("Account switched during voice note encoding".into()));
-        }
         if was_dead {
             let msg = taken
                 .rec

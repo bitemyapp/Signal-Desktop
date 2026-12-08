@@ -78,12 +78,13 @@ pub fn parse_contacts_sync_stream(bytes: &[u8]) -> Vec<SyncedContactEntry> {
 }
 
 /// Convert incoming protobuf `BodyRange` entries into Signal-Desktop-compatible JSON objects.
+/// Matches Desktop `processDataMessage.preload.ts:781`: an omitted `start` defaults to UTF-16 offset `0`.
 pub fn proto_body_ranges_to_json(ranges: &[BodyRange]) -> Vec<Value> {
     ranges
         .iter()
         .filter_map(|r| {
-            let start = r.start?;
-            let length = r.length?;
+            let start = r.start.unwrap_or(0);
+            let length = r.length.filter(|&l| l > 0)?;
             match &r.associated_value {
                 Some(signalservice::body_range::AssociatedValue::MentionAci(aci)) => Some(json!({
                     "start": start,
@@ -126,25 +127,121 @@ pub fn proto_body_ranges_to_json(ranges: &[BodyRange]) -> Vec<Value> {
 ///
 /// And replaces each `@DisplayName` matching `mentions` with `U+FFFC` + a `MentionAci` `BodyRange`
 /// using exact UTF-16 code-unit offsets (matching Signal iOS/Android/Desktop).
-/// Find the byte offset of the matching closing `delim` in `s`, skipping nested `**` pairs when
-/// searching for a single `*` italic delimiter.
+/// Find the byte offset of the matching closing `delim` in `s`:
+/// - When `delim != "`"`, skips over paired backtick code spans (`` `...` ``) so literal
+///   delimiters inside monospace code (e.g. `` ||`a || b`|| ``) NEVER prematurely close an outer
+///   spoiler/bold/italic/strikethrough span (Round 20 H11)!
+/// - When `delim == "*"`, also skips nested `**` bold delimiters.
 fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
-    if delim != "*" {
-        return s.find(delim);
+    if delim == "`" {
+        return s.find('`');
     }
     let bytes = s.as_bytes();
+    let dbytes = delim.as_bytes();
     let mut j = 0usize;
-    while j < bytes.len() {
-        if bytes[j] == b'*' {
+    while j + dbytes.len() <= bytes.len() {
+        if bytes[j] == b'`' {
+            // Skip over paired inline code span `` `...` `` if a closing backtick exists.
+            if let Some(rel_close) = s[j + 1..].find('`') {
+                j = j + 1 + rel_close + 1;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if delim == "*" && bytes[j] == b'*' {
             if j + 1 < bytes.len() && bytes[j + 1] == b'*' {
                 j += 2;
                 continue;
             }
             return Some(j);
         }
+        if &bytes[j..j + dbytes.len()] == dbytes {
+            return Some(j);
+        }
         j += 1;
     }
     None
+}
+
+/// Render a privacy-safe OS notification preview from a message's `body` + UTF-16 `body_ranges`,
+/// matching Signal-Desktop `getNotificationTextForMessage.preload.ts:71` + `BodyRange.std.ts:631`:
+/// - Replaces every `BodyRangeKind::Spoiler` span with `"■■■■"` so OS notifications NEVER disclose
+///   hidden spoiler text (Round 20 H9).
+/// - Outside spoiler spans, replaces `U+FFFC` mention placeholders with `@DisplayName`.
+pub fn format_notification_body(body: &str, ranges: &[WireBodyRange]) -> String {
+    if body.is_empty() || ranges.is_empty() {
+        return body.to_owned();
+    }
+    let total_u16 = body.encode_utf16().count() as u32;
+    let mut spoilers: Vec<(u32, u32)> = Vec::new();
+    let mut mentions: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    for r in ranges {
+        if r.length == 0 || r.start >= total_u16 {
+            continue;
+        }
+        let end = r.start.saturating_add(r.length).min(total_u16);
+        match r.kind {
+            BodyRangeKind::Spoiler => spoilers.push((r.start, end)),
+            BodyRangeKind::Mention => {
+                if let Some(name) = r
+                    .mention_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                {
+                    let clean = name.trim_start_matches('@');
+                    mentions.insert(r.start, format!("@{clean}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if spoilers.is_empty() && mentions.is_empty() {
+        return body.to_owned();
+    }
+    spoilers.sort_unstable();
+    let mut merged_spoilers: Vec<(u32, u32)> = Vec::with_capacity(spoilers.len());
+    for (s, e) in spoilers {
+        if let Some(last) = merged_spoilers.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged_spoilers.push((s, e));
+        }
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut u16_pos = 0u32;
+    let mut sp_idx = 0usize;
+    let mut in_spoiler = false;
+    for ch in body.chars() {
+        let ch_len = ch.len_utf16() as u32;
+        while sp_idx < merged_spoilers.len() && merged_spoilers[sp_idx].1 <= u16_pos {
+            sp_idx += 1;
+            in_spoiler = false;
+        }
+        if sp_idx < merged_spoilers.len()
+            && u16_pos >= merged_spoilers[sp_idx].0
+            && u16_pos < merged_spoilers[sp_idx].1
+        {
+            if !in_spoiler {
+                out.push_str("■■■■");
+                in_spoiler = true;
+            }
+        } else {
+            in_spoiler = false;
+            if ch == MENTION_PLACEHOLDER
+                && let Some(m) = mentions.get(&u16_pos)
+            {
+                out.push_str(m);
+            } else {
+                out.push(ch);
+            }
+        }
+        u16_pos += ch_len;
+    }
+    out
 }
 
 /// Recursively encode `input` into `out` + UTF-16 `BodyRange`s, supporting nested styles (e.g.
@@ -856,5 +953,78 @@ mod tests {
             Some((Some(0), Some(12))),
             "coalesced monospace span must preserve exact original bounds (editable={editable:?}, re_ranges={re_ranges:?})"
         );
+    }
+
+    #[test]
+    fn round20_rich_text_omitted_start_zero_monospace_or_spoiler_and_notification_masking() {
+        // 1. Round 20 H10: proto BodyRange omitting `start` MUST default to offset 0!
+        let wire_ranges = vec![BodyRange {
+            start: None,
+            length: Some(6),
+            associated_value: Some(signalservice::body_range::AssociatedValue::Style(
+                signalservice::body_range::Style::Spoiler as i32,
+            )),
+        }];
+        let json_ranges = proto_body_ranges_to_json(&wire_ranges);
+        assert_eq!(json_ranges.len(), 1, "BodyRange with omitted start must not be dropped");
+        assert_eq!(json_ranges[0]["start"], 0);
+        assert_eq!(json_ranges[0]["length"], 6);
+
+        // 2. Round 20 H11: Desktop message with `a || b` marked BOTH Monospace & Spoiler MUST
+        //    keep its Spoiler range when editing an unrelated trailing word!
+        let body = "a || b trailing";
+        let ranges = vec![
+            WireBodyRange {
+                start: 0,
+                length: 6, // "a || b"
+                kind: BodyRangeKind::Monospace,
+                mention_aci: None,
+                mention_name: None,
+            },
+            WireBodyRange {
+                start: 0,
+                length: 6, // "a || b"
+                kind: BodyRangeKind::Spoiler,
+                mention_aci: None,
+                mention_name: None,
+            },
+        ];
+        let (editable, edit_mentions) = decode_rich_text_for_editing(body, &ranges);
+        let edited = editable.replace("trailing", "updated");
+        let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+        assert_eq!(re_body, "a || b updated");
+        assert!(
+            re_ranges.iter().any(|r| {
+                r.start == Some(0)
+                    && r.length == Some(6)
+                    && matches!(
+                        r.associated_value,
+                        Some(signalservice::body_range::AssociatedValue::Style(3))
+                    )
+            }),
+            "spoiler over monospace `a || b` must survive edit (editable={editable:?}, re_ranges={re_ranges:?})"
+        );
+
+        // 3. Round 20 H9: OS notification text MUST mask spoilers with "■■■■" and expand mentions!
+        let notif_body = format!("hey {MENTION_PLACEHOLDER} secret123 ok");
+        let notif_ranges = vec![
+            WireBodyRange {
+                start: 4,
+                length: 1,
+                kind: BodyRangeKind::Mention,
+                mention_aci: Some("11111111-1111-4111-8111-111111111111".into()),
+                mention_name: Some("Alice".into()),
+            },
+            WireBodyRange {
+                start: 6,
+                length: 9,
+                kind: BodyRangeKind::Spoiler,
+                mention_aci: None,
+                mention_name: None,
+            },
+        ];
+        let rendered = format_notification_body(&notif_body, &notif_ranges);
+        assert_eq!(rendered, "hey @Alice ■■■■ ok");
+        assert!(!rendered.contains("secret123"));
     }
 }

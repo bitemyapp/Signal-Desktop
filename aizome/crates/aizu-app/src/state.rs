@@ -524,6 +524,9 @@ pub struct AizuState {
     pub group_rename_draft: Option<String>,
     pub composer_mode: ComposerMode,
     pub staged_attachments: Vec<StagedAttachment>,
+    /// Number of in-flight asynchronous clipboard image reads (`Msg::ComposerPasteNonText`)
+    /// so linking cannot drop an image whose paste read is still completing (Round 20 M7).
+    pub pending_clipboard_pastes: usize,
     pub emoji_popover_open: bool,
     pub last_typing_sent: Option<Instant>,
 
@@ -592,6 +595,7 @@ impl AizuState {
             group_rename_draft: None,
             composer_mode: ComposerMode::Normal,
             staged_attachments: Vec::new(),
+            pending_clipboard_pastes: 0,
             emoji_popover_open: false,
             last_typing_sent: None,
             inspector_open: false,

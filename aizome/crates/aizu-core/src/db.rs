@@ -1695,6 +1695,7 @@ impl SignalDb {
                 "aizu_early_edits",
                 "aizu_pending_sync_transcripts",
                 "aizu_pending_body_attachments",
+                "aizu_unfetchable_long_messages",
                 "aizu_pending_submissions",
                 "aizu_draft_voice_notes",
                 "aizu_draft_attachments",
@@ -1829,6 +1830,12 @@ impl SignalDb {
                     created_at INTEGER NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_retry_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS aizu_unfetchable_long_messages (
+                    message_id TEXT NOT NULL,
+                    edit_history_index INTEGER NOT NULL,
+                    owner_aci TEXT NOT NULL,
+                    PRIMARY KEY (message_id, edit_history_index)
                 );
                 CREATE TABLE IF NOT EXISTS aizu_pending_submissions (
                     id TEXT PRIMARY KEY NOT NULL,
@@ -2036,6 +2043,7 @@ impl SignalDb {
                 "aizu_early_edits",
                 "aizu_pending_sync_transcripts",
                 "aizu_pending_body_attachments",
+                "aizu_unfetchable_long_messages",
                 "aizu_pending_submissions",
                 "aizu_draft_voice_notes",
                 "aizu_draft_attachments",
@@ -3114,13 +3122,21 @@ impl SignalDb {
             } else {
                 "ma.attachmentType = 'long-message' AND COALESCE(ma.pending, 0) = 1".to_owned()
             };
+            let unfetchable_filter = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+                " AND NOT EXISTS (
+                    SELECT 1 FROM aizu_unfetchable_long_messages u
+                    WHERE u.message_id = ma.messageId AND u.edit_history_index = ma.editHistoryIndex
+                )"
+            } else {
+                ""
+            };
             let backfill_sql = format!(
                 "INSERT OR IGNORE INTO aizu_pending_body_attachments
                  (message_id, owner_aci, created_at, attempts, next_retry_at)
                  SELECT DISTINCT ma.messageId, ?1, ?2, 0, 0
                  FROM message_attachments ma
                  INNER JOIN messages m ON m.id = ma.messageId
-                 WHERE {cond}"
+                 WHERE {cond}{unfetchable_filter}"
             );
             let _ = self.conn.execute(&backfill_sql, params![&owner_norm, now]);
         }
@@ -3262,7 +3278,7 @@ impl SignalDb {
         self.begin_submission_draft_with_stale(conversation_id, body, clear_convo_draft, &[])
     }
 
-    /// Atomically persist `draft_text` into `conversations.json["draft"]` AND delete all
+    /// Atomically persist `draft_text` + optional `mentions` into `conversations.json` AND delete all
     /// `submission_ids` from `aizu_pending_submissions` inside ONE SQLite savepoint — eliminating
     /// any crash window between restoring a failed submission and removing its journal row!
     pub fn set_conversation_draft_and_delete_submissions(
@@ -3271,8 +3287,23 @@ impl SignalDb {
         draft_text: &str,
         submission_ids: &[String],
     ) -> Result<Option<u64>, CoreError> {
+        self.set_conversation_draft_with_mentions_and_delete_submissions(
+            conversation_id,
+            draft_text,
+            &[],
+            submission_ids,
+        )
+    }
+
+    pub fn set_conversation_draft_with_mentions_and_delete_submissions(
+        &self,
+        conversation_id: &str,
+        draft_text: &str,
+        mentions: &[(String, String)],
+        submission_ids: &[String],
+    ) -> Result<Option<u64>, CoreError> {
         self.in_savepoint("aizu_restore_submission_draft", || {
-            let ts = self.set_conversation_draft(conversation_id, draft_text)?;
+            let ts = self.set_conversation_draft_with_mentions(conversation_id, draft_text, mentions)?;
             if table_exists(&self.conn, "aizu_pending_submissions") {
                 for sid in submission_ids {
                     if !sid.is_empty() {
@@ -3385,6 +3416,12 @@ impl SignalDb {
             .is_ok()
     }
 
+    /// Monotonic counter incremented on every local explicit verification change so an older
+    /// in-flight Storage Service manifest pull can NEVER overwrite a newer local change (R20 H1).
+    pub fn current_verify_seq(&self) -> u64 {
+        self.load_item_u64("aizuVerifySeq").unwrap_or(0)
+    }
+
     /// Record Aizu's own Storage Service lookup hint (`aizuStorageIdHint`, `aizuStorageVersionHint`)
     /// after uploading an updated `ContactRecord`.
     /// CRITICAL (Round 19 H3/H4): NEVER overwrite Desktop's `storageID`/`storageVersion` or clear
@@ -3406,8 +3443,14 @@ impl SignalDb {
             && let Some(mut c) = self.get_conversation_raw(&cid)
             && let Some(obj) = c.as_object_mut()
         {
-            obj.insert("aizuStorageIdHint".into(), json!(storage_id_b64));
-            obj.insert("aizuStorageVersionHint".into(), json!(storage_version));
+            let prev_vhint = obj
+                .get("aizuStorageVersionHint")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if storage_version >= prev_vhint {
+                obj.insert("aizuStorageIdHint".into(), json!(storage_id_b64));
+                obj.insert("aizuStorageVersionHint".into(), json!(storage_version));
+            }
             obj.remove("aizuStorageSyncOnly");
             self.upsert_conversation_raw(&cid, &c)?;
         }
@@ -3417,7 +3460,9 @@ impl SignalDb {
     /// Apply a remote Signal Storage Service `ContactRecord`'s verification state (`0=DEFAULT`,
     /// `1=VERIFIED`, `2=UNVERIFIED`) matching Signal-Desktop `storageRecordOps.preload.ts:1747-1774`:
     /// updates local `identityKeys.verified` + `conversations.json["verified"]` whenever:
+    /// - No local verification change occurred since `pull_start_verify_seq` (R20 H1), AND
     /// - No un-uploaded local verification change (`verified:<sid>`) is currently queued (R19 H2), AND
+    /// - `storage_version` is NOT older than `aizuStorageVersionHint` (R20 H1), AND
     /// - We have no local identity key OR our stored `publicKey` matches `remote_pk` (never overwriting
     ///   a newer rotated identity key!).
     /// Stores Aizu's lookup hint in `aizuStorageIdHint` WITHOUT mutating Desktop's `storageID` or
@@ -3429,14 +3474,28 @@ impl SignalDb {
         remote_verified: u8,
         storage_id_b64: &str,
         storage_version: u64,
+        pull_start_verify_seq: u64,
     ) -> Result<Option<WireConversation>, CoreError> {
         if self.read_only || remote_pk.is_empty() {
+            return Ok(None);
+        }
+        if self.current_verify_seq() != pull_start_verify_seq {
             return Ok(None);
         }
         let sid = normalize_service_id(service_id);
         // Never let a remote Storage Service pull clobber a local verification change that is
         // still queued for upload in `aizu_pending_sync_transcripts` (Round 19 H2)!
         if self.has_pending_sync_transcript_for_message(&format!("verified:{sid}")) {
+            return Ok(None);
+        }
+        let convo_cid_and_raw = self
+            .find_conversation_id_by_service_id(&sid)
+            .and_then(|cid| self.get_conversation_raw(&cid).map(|c| (cid, c)));
+        if let Some((_, ref c)) = convo_cid_and_raw
+            && let Some(prev_vhint) = c.get("aizuStorageVersionHint").and_then(Value::as_u64)
+            && storage_version < prev_vhint
+        {
+            // Reject stale older manifest version BEFORE touching identityKeys or conversations (R20 H1)!
             return Ok(None);
         }
         let existing_id = self.load_identity_key(&sid);
@@ -3467,31 +3526,31 @@ impl SignalDb {
                 self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
                 changed = true;
             }
-            if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
-                && let Some(mut c) = self.get_conversation_raw(&cid)
-                && let Some(obj) = c.as_object_mut()
-            {
-                let convo_prev_ver = obj.get("verified").and_then(Value::as_u64);
-                let convo_prev_hint = obj.get("aizuStorageIdHint").and_then(Value::as_str);
-                let convo_prev_vhint = obj.get("aizuStorageVersionHint").and_then(Value::as_u64);
-                if convo_prev_ver != Some(remote_verified as u64)
-                    || convo_prev_hint != Some(storage_id_b64)
-                    || convo_prev_vhint != Some(storage_version)
-                {
-                    if convo_prev_ver != Some(remote_verified as u64) {
-                        changed = true;
+            if let Some((ref cid, ref orig_c)) = convo_cid_and_raw {
+                let mut c = orig_c.clone();
+                if let Some(obj) = c.as_object_mut() {
+                    let convo_prev_ver = obj.get("verified").and_then(Value::as_u64);
+                    let convo_prev_hint = obj.get("aizuStorageIdHint").and_then(Value::as_str);
+                    let convo_prev_vhint = obj.get("aizuStorageVersionHint").and_then(Value::as_u64);
+                    if convo_prev_ver != Some(remote_verified as u64)
+                        || convo_prev_hint != Some(storage_id_b64)
+                        || convo_prev_vhint != Some(storage_version)
+                    {
+                        if convo_prev_ver != Some(remote_verified as u64) {
+                            changed = true;
+                        }
+                        obj.insert("verified".into(), json!(remote_verified));
+                        obj.insert("aizuStorageIdHint".into(), json!(storage_id_b64));
+                        obj.insert("aizuStorageVersionHint".into(), json!(storage_version));
+                        self.upsert_conversation_raw(cid, &c)?;
                     }
-                    obj.insert("verified".into(), json!(remote_verified));
-                    obj.insert("aizuStorageIdHint".into(), json!(storage_id_b64));
-                    obj.insert("aizuStorageVersionHint".into(), json!(storage_version));
-                    self.upsert_conversation_raw(&cid, &c)?;
                 }
             }
             Ok(())
         })?;
         if changed
-            && let Some(cid) = self.find_conversation_id_by_service_id(&sid)
-            && let Ok(convo) = self.get_conversation(&cid, false)
+            && let Some((ref cid, _)) = convo_cid_and_raw
+            && let Ok(convo) = self.get_conversation(cid, false)
         {
             return Ok(Some(convo));
         }
@@ -3581,6 +3640,7 @@ impl SignalDb {
         &self,
         owner_aci: &str,
         limit: usize,
+        include_verified: bool,
     ) -> Vec<PendingSyncTranscript> {
         if self.read_only || !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
             return Vec::new();
@@ -3590,14 +3650,24 @@ impl SignalDb {
             "DELETE FROM aizu_pending_sync_transcripts WHERE lower(owner_aci) != lower(?1)",
             [&owner_norm],
         );
+        // Filter out `verified:%` directly in SQL when no storage key is installed so >=16
+        // deferred verifications can NEVER starve ordinary Sent transcripts behind `LIMIT` (R20 M1)!
+        let sql = if include_verified {
+            "SELECT id, message_id, timestamp, is_edit, content_bytes
+             FROM aizu_pending_sync_transcripts
+             WHERE lower(owner_aci) = lower(?1)
+             ORDER BY created_at ASC, rowid ASC
+             LIMIT ?2"
+        } else {
+            "SELECT id, message_id, timestamp, is_edit, content_bytes
+             FROM aizu_pending_sync_transcripts
+             WHERE lower(owner_aci) = lower(?1)
+               AND message_id NOT LIKE 'verified:%'
+             ORDER BY created_at ASC, rowid ASC
+             LIMIT ?2"
+        };
         self.conn
-            .prepare(
-                "SELECT id, message_id, timestamp, is_edit, content_bytes
-                 FROM aizu_pending_sync_transcripts
-                 WHERE lower(owner_aci) = lower(?1)
-                 ORDER BY created_at ASC, rowid ASC
-                 LIMIT ?2",
-            )
+            .prepare(sql)
             .ok()
             .and_then(|mut stmt| {
                 stmt.query_map(params![&owner_norm, limit as i64], |r| {
@@ -4155,7 +4225,7 @@ impl SignalDb {
                             .map(normalize_service_id)
                             .filter(|sid| {
                                 !sid.is_empty()
-                                    && !sid.starts_with("pni:")
+                                    && !sid.to_ascii_uppercase().starts_with("PNI:")
                                     && pni_norm.as_deref() != Some(sid.as_str())
                             })
                     })
@@ -4212,20 +4282,17 @@ impl SignalDb {
             } else {
                 m.remove("name");
             }
-            // Match Desktop `contactSync.preload.ts:87-105`: apply `expireTimer` ONLY during
-            // initial sync (and respect monotonic `expireTimerVersion` when already set!).
+            // Match Desktop `contactSync.preload.ts:87-105` + `conversations.preload.ts:5128-5141`:
+            // apply `expireTimer` ONLY during initial sync, unconditionally resetting stale local
+            // `expireTimerVersion` so same-account relinks after primary re-registration always
+            // adopt the primary's authoritative timer even if its version number reset (R20 H6)!
+            let _ = is_new_convo;
             if is_initial_sync
                 && let Some(t) = expire_timer
             {
-                let cur_ver = m
-                    .get("expireTimerVersion")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
                 let incoming_ver = expire_timer_version.unwrap_or(1);
-                if is_new_convo || cur_ver == 0 || incoming_ver >= cur_ver {
-                    m.insert("expireTimer".into(), json!(t));
-                    m.insert("expireTimerVersion".into(), json!(incoming_ver));
-                }
+                m.insert("expireTimer".into(), json!(t));
+                m.insert("expireTimerVersion".into(), json!(incoming_ver));
             }
             if let Some(pos) = inbox_position {
                 if pos > 0 {
@@ -4248,6 +4315,13 @@ impl SignalDb {
                     av["localKey"] = Value::String(lk.to_owned());
                 }
                 m.insert("avatar".into(), av);
+            } else if let Some(removed_av) = m.remove("avatar") {
+                // Match Desktop `contactSync.preload.ts:72-82`: removing an address-book avatar on
+                // the primary clears `avatar` locally (while preserving `profileAvatar`, R20 L1).
+                old_avatar = removed_av
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
             }
         }
         self.in_savepoint("aizu_upsert_contact_from_sync", || {
@@ -4255,9 +4329,22 @@ impl SignalDb {
                 && let Some(mut stale_obj) = self.get_conversation_raw(stale_cid)
                 && let Some(stale_m) = stale_obj.as_object_mut()
             {
-                // Detach the recycled phone number from the previous owner's conversation so
-                // future E.164 lookups point to the new owner without altering the old chat's ACI.
+                // Match Desktop `ConversationController.preload.ts:107-130`: detach BOTH the
+                // recycled phone number (`e164`) AND its associated `pni` from the previous
+                // owner's conversation so PNI-addressed transcripts never land in the old chat
+                // (R20 H7), without altering the old chat's ACI!
                 stale_m.remove("e164");
+                let old_pni = stale_m
+                    .remove("pni")
+                    .and_then(|v| v.as_str().map(normalize_service_id));
+                if let Some(ref pni_val) = old_pni
+                    && stale_m
+                        .get("serviceId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| normalize_service_id(s) == *pni_val)
+                {
+                    stale_m.remove("serviceId");
+                }
                 self.upsert_conversation_raw(stale_cid, &stale_obj)?;
             }
             self.upsert_conversation_raw(&cid, &obj)?;
@@ -5385,6 +5472,17 @@ impl SignalDb {
     /// Lightweight draft-only persistence returning the monotonic `draftTimestamp` (or `None` when
     /// cleared) WITHOUT building `ConvoIndex` or emitting `ConversationsUpdated`.
     pub fn set_conversation_draft(&self, id: &str, draft: &str) -> Result<Option<u64>, CoreError> {
+        self.set_conversation_draft_with_mentions(id, draft, &[])
+    }
+
+    /// Persist a conversation's crash-recovery draft text AND selected mention `(display_name, aci)`
+    /// mappings into `conversations.json` so clean restarts preserve `@mention` recipients (R20 M8)!
+    pub fn set_conversation_draft_with_mentions(
+        &self,
+        id: &str,
+        draft: &str,
+        mentions: &[(String, String)],
+    ) -> Result<Option<u64>, CoreError> {
         let mut val = self
             .get_conversation_raw(id)
             .ok_or_else(|| core_err(format!("Conversation not found: {id}")))?;
@@ -5394,12 +5492,27 @@ impl SignalDb {
         let ts_out = if draft.is_empty() {
             obj.remove("draft");
             obj.remove("draftTimestamp");
+            obj.remove("aizuDraftMentions");
             None
         } else {
             let prev_ts = obj.get("draftTimestamp").and_then(Value::as_u64).unwrap_or(0);
             let next_ts = now_ms().max(prev_ts.saturating_add(1));
             obj.insert("draft".into(), Value::String(draft.to_owned()));
             obj.insert("draftTimestamp".into(), json!(next_ts));
+            if mentions.is_empty() {
+                obj.remove("aizuDraftMentions");
+            } else {
+                let encoded: Vec<Value> = mentions
+                    .iter()
+                    .filter(|(n, a)| !n.is_empty() && !a.is_empty())
+                    .map(|(n, a)| json!([n, a.to_lowercase()]))
+                    .collect();
+                if encoded.is_empty() {
+                    obj.remove("aizuDraftMentions");
+                } else {
+                    obj.insert("aizuDraftMentions".into(), Value::Array(encoded));
+                }
+            }
             Some(next_ts)
         };
         self.upsert_conversation_raw(id, &val)?;
@@ -6399,10 +6512,19 @@ impl SignalDb {
         };
         let path_col = if cols.contains("path") { "path" } else { "NULL" };
         let cdn_id_col = if cols.contains("cdnId") { "cdnId" } else { "NULL" };
+        let unfetchable_filter = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            " AND NOT EXISTS (
+                SELECT 1 FROM aizu_unfetchable_long_messages u
+                WHERE u.message_id = message_attachments.messageId
+                  AND u.edit_history_index = message_attachments.editHistoryIndex
+            )"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT editHistoryIndex, contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}, {path_col}, {cdn_id_col}
              FROM message_attachments
-             WHERE messageId = ?1 AND attachmentType = 'long-message'
+             WHERE messageId = ?1 AND attachmentType = 'long-message'{unfetchable_filter}
              ORDER BY editHistoryIndex ASC, orderInMessage ASC"
         );
         if let Ok(mut stmt) = self.conn.prepare(&sql)
@@ -6446,10 +6568,22 @@ impl SignalDb {
         out
     }
 
-    /// Clear `pending = 0` (or remove hydrated row) on a normalized `message_attachments`
-    /// `long-message` row at `edit_history_index` (`-1` for root, `>= 0` for `editHistory[idx]`)
-    /// after Aizu hydrates or permanently resolves its text!
-    pub fn clear_long_message_attachment_row(&self, message_id: &str, edit_history_index: i64) {
+    /// Resolve a normalized `message_attachments` `long-message` row at `edit_history_index`
+    /// (`-1` for root, `>= 0` for `editHistory[idx]`):
+    /// - When `hydrated == true` (full text was downloaded and committed into `messages.json`),
+    ///   delete the normalized `long-message` row cleanly (matching Desktop).
+    /// - When `hydrated == false` (transit CDN permanently failed, e.g. HTTP 404), check whether
+    ///   Desktop's row carries a remote/local Backup recovery locator (`plaintextHash` + `key`/`localKey`,
+    ///   `backupMediaName`, `backupCdnNumber`, or `localBackupPath`, R20 H8). If so, PRESERVE
+    ///   Desktop's `message_attachments` row untouched for handoff and record it in
+    ///   `aizu_unfetchable_long_messages` so Aizu stops retrying the dead transit pointer!
+    pub fn clear_long_message_attachment_row(
+        &self,
+        message_id: &str,
+        edit_history_index: i64,
+        hydrated: bool,
+        owner_aci: &str,
+    ) {
         if self.read_only
             || !self.has_message_attachments
             || !table_exists(&self.conn, "message_attachments")
@@ -6460,11 +6594,60 @@ impl SignalDb {
         if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
             return;
         }
+        if !hydrated {
+            let mut backup_preds: Vec<&str> = Vec::new();
+            if cols.contains("backupMediaName") {
+                backup_preds.push("COALESCE(backupMediaName, '') != ''");
+            }
+            if cols.contains("backupCdnNumber") {
+                backup_preds.push("backupCdnNumber IS NOT NULL");
+            }
+            if cols.contains("localBackupPath") {
+                backup_preds.push("COALESCE(localBackupPath, '') != ''");
+            }
+            if cols.contains("plaintextHash") && cols.contains("key") {
+                backup_preds.push("(COALESCE(plaintextHash, '') != '' AND COALESCE(key, '') != '')");
+            }
+            if cols.contains("plaintextHash") && cols.contains("localKey") {
+                backup_preds.push("(COALESCE(plaintextHash, '') != '' AND COALESCE(localKey, '') != '')");
+            }
+            if !backup_preds.is_empty() {
+                let check_sql = format!(
+                    "SELECT 1 FROM message_attachments
+                     WHERE messageId = ?1 AND editHistoryIndex = ?2 AND attachmentType = 'long-message'
+                       AND ({})
+                     LIMIT 1",
+                    backup_preds.join(" OR ")
+                );
+                let has_backup_locator = self
+                    .conn
+                    .query_row(&check_sql, params![message_id, edit_history_index], |_| Ok(()))
+                    .is_ok();
+                if has_backup_locator {
+                    if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+                        let _ = self.conn.execute(
+                            "INSERT OR IGNORE INTO aizu_unfetchable_long_messages
+                             (message_id, edit_history_index, owner_aci)
+                             VALUES (?1, ?2, ?3)",
+                            params![message_id, edit_history_index, normalize_service_id(owner_aci)],
+                        );
+                    }
+                    return;
+                }
+            }
+        }
         let _ = self.conn.execute(
             "DELETE FROM message_attachments
              WHERE messageId = ?1 AND editHistoryIndex = ?2 AND attachmentType = 'long-message'",
             params![message_id, edit_history_index],
         );
+        if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_unfetchable_long_messages
+                 WHERE message_id = ?1 AND edit_history_index = ?2",
+                params![message_id, edit_history_index],
+            );
+        }
     }
 
     /// Load a normalized Signal-Desktop root `long-message` (`bodyAttachment`) row from
@@ -8112,7 +8295,7 @@ impl SignalDb {
     }
 
     /// Verify a message still exists, is not deleted/erased/view-once, and has not expired
-    /// (used under `db.lock()` right before publishing downloaded media to disk!).
+    /// (used under `db.lock()` right before publishing downloaded incoming media to disk!).
     pub fn is_message_alive_for_media(&self, message_id: &str, now: u64) -> bool {
         let Some(raw) = self.get_message_raw(message_id) else {
             return false;
@@ -8120,6 +8303,22 @@ impl SignalDb {
         if raw.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
             || raw.get("isErased").and_then(Value::as_bool).unwrap_or(false)
             || is_view_once_message_json(&raw)
+            || is_message_expired_json(&raw, now)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Verify an outgoing message is still eligible for initial transmission or retry:
+    /// exists, not deleted for everyone, not erased, and not expired — while ALLOWING unerased
+    /// outgoing view-once messages (whose attachment stays intact until delivery succeeds, R20 M3)!
+    pub fn is_outgoing_message_alive_for_send(&self, message_id: &str, now: u64) -> bool {
+        let Some(raw) = self.get_message_raw(message_id) else {
+            return false;
+        };
+        if raw.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
+            || raw.get("isErased").and_then(Value::as_bool).unwrap_or(false)
             || is_message_expired_json(&raw, now)
         {
             return false;
@@ -8949,6 +9148,8 @@ impl SignalDb {
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
         self.in_savepoint("aizu_set_verified_explicit", || {
+            let next_verify_seq = self.current_verify_seq().saturating_add(1);
+            self.put_item("aizuVerifySeq", &json!(next_verify_seq))?;
             self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
             if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
                 && let Some(mut c) = self.get_conversation_raw(&cid)
@@ -10690,6 +10891,25 @@ fn serialize_conversation(attrs: &Value, idx: &ConvoIndex, include_members: bool
         last_message_author: attrs.get("lastMessageAuthor").and_then(Value::as_str).map(ToOwned::to_owned),
         draft: attrs.get("draft").and_then(Value::as_str).map(ToOwned::to_owned),
         draft_timestamp: to_u64(attrs.get("draftTimestamp")),
+        draft_mentions: attrs
+            .get("aizuDraftMentions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|pair| {
+                        let a = pair.as_array()?;
+                        if a.len() == 2 {
+                            let name = a[0].as_str()?.to_owned();
+                            let aci = a[1].as_str()?.to_lowercase();
+                            if !name.is_empty() && !aci.is_empty() {
+                                return Some((name, aci));
+                            }
+                        }
+                        None
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         active_at: to_u64(attrs.get("active_at")),
         member_count,
         about: attrs.get("about").and_then(Value::as_str).map(ToOwned::to_owned),
@@ -10913,8 +11133,8 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         .into_iter()
         .flatten()
         .filter_map(|r| {
-            let start = to_u32(r.get("start"))?;
-            let length = to_u32(r.get("length"))?;
+            let start = to_u32(r.get("start")).unwrap_or(0);
+            let length = to_u32(r.get("length")).filter(|&l| l > 0)?;
             if let Some(aci) = r.get("mentionAci").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 let name = if idx.is_self_id(aci) {
                     "You".to_owned()
@@ -12992,11 +13212,11 @@ mod tests {
                 params![ten_days_ago, &ru1],
             )
             .unwrap();
-        let pending = db_idx.list_pending_sync_transcripts(our_aci, 10);
+        let pending = db_idx.list_pending_sync_transcripts(our_aci, 10, true);
         assert_eq!(pending.len(), 2, "live transcripts older than 7 days must be retained");
         db_idx.delete_message_local("m-r13-edit-ru").unwrap();
         assert!(
-            db_idx.list_pending_sync_transcripts(our_aci, 10).is_empty(),
+            db_idx.list_pending_sync_transcripts(our_aci, 10, true).is_empty(),
             "local delete must purge queued sync transcripts for deleted message"
         );
         // Expiring disappearing message MUST also purge `aizu_pending_sync_transcripts` (H6).
@@ -13021,11 +13241,11 @@ mod tests {
         db_idx
             .record_pending_sync_transcript(our_aci, "m-r14-exp-sync", exp_ts, false, false, b"exp-sync")
             .unwrap();
-        assert_eq!(db_idx.list_pending_sync_transcripts(our_aci, 10).len(), 1);
+        assert_eq!(db_idx.list_pending_sync_transcripts(our_aci, 10, true).len(), 1);
         let purged_exp = db_idx.purge_expired_messages(now_ms()).unwrap();
         assert!(purged_exp.iter().any(|(m, _)| m == "m-r14-exp-sync"));
         assert!(
-            db_idx.list_pending_sync_transcripts(our_aci, 10).is_empty(),
+            db_idx.list_pending_sync_transcripts(our_aci, 10, true).is_empty(),
             "expired disappearing message must purge its queued sync transcript"
         );
 
@@ -13520,7 +13740,7 @@ mod tests {
             long_map.get(&-1).and_then(|v| v.get("cdnKey")).and_then(Value::as_str),
             Some("cdn-long-key-1")
         );
-        db_idx.clear_long_message_attachment_row("m-r17-norm-long", -1);
+        db_idx.clear_long_message_attachment_row("m-r17-norm-long", -1, true, our_aci);
         assert!(db_idx.load_all_long_message_attachments_json("m-r17-norm-long").is_empty());
 
         // 41. Round 17 M4: `is_conversation_accepted_for_receipt` treats system address-book
@@ -13714,6 +13934,7 @@ mod tests {
             Some(true),
             "pre-existing Desktop needsStorageServiceSync must NOT be cleared by Aizu verify upload"
         );
+        let m8_seq = db_idx.current_verify_seq();
         let cleared_convo = db_idx
             .apply_contact_verification_from_storage_service(
                 m8_peer,
@@ -13721,6 +13942,7 @@ mod tests {
                 0,
                 "c3RvcmFnZS1pZDI=",
                 43,
+                m8_seq,
             )
             .unwrap();
         assert!(cleared_convo.is_some());

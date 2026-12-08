@@ -105,6 +105,8 @@ pub struct WireConversation {
     #[serde(default)]
     pub draft_timestamp: Option<u64>,
     #[serde(default)]
+    pub draft_mentions: Vec<(String, String)>,
+    #[serde(default)]
     pub active_at: Option<u64>,
     #[serde(default)]
     pub member_count: u32,
