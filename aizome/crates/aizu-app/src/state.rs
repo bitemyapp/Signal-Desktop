@@ -262,7 +262,7 @@ pub enum Msg {
     MessageSent {
         account_gen: u64,
         conversation_id: String,
-        submitted_draft_ts: Option<u64>,
+        submission_id: Option<String>,
         failed_draft: Option<SavedDraft>,
         result: Result<Option<WireMessage>, String>,
     },
@@ -500,10 +500,6 @@ pub struct AizuState {
 
     pub composer: EditorContent,
     pub drafts: HashMap<String, SavedDraft>,
-    /// Monotonic SQLCipher `draftTimestamp` values currently held on disk ONLY as crash-recovery
-    /// snapshots for in-flight outgoing submissions (`ComposerSubmit`) — stripped from cached
-    /// `WireConversation` updates so switching chats or retyping identical text never races!
-    pub inflight_submit_draft_ts: HashMap<String, Vec<u64>>,
     /// Failed edit buffers preserved per conversation (`(message_id, original_body, attempted_body)`)
     /// so an offline or transient edit error never discards the user's replacement text!
     pub pending_failed_edits: HashMap<String, (String, String, String)>,
@@ -573,7 +569,6 @@ impl AizuState {
             in_chat_results: Vec::new(),
             composer: EditorContent::new(""),
             drafts: HashMap::new(),
-            inflight_submit_draft_ts: HashMap::new(),
             pending_failed_edits: HashMap::new(),
             active_mentions: Vec::new(),
             revealed_spoilers: HashSet::new(),

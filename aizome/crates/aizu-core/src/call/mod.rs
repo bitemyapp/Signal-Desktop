@@ -608,12 +608,12 @@ impl CallManager {
     /// messages from racing ahead of `Offer`). Only async network setup is spawned after
     /// the call slot has been atomically mutated.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_incoming_call_message(
         self: &Arc<Self>,
         net: Arc<SignalNet>,
         creds: AccountCredentials,
         source_sid: String,
+        source_e164: Option<String>,
         source_device: u32,
         call_msg: CallMessage,
         message_age_ms: u64,
@@ -638,9 +638,12 @@ impl CallManager {
 
         // Match Signal-Desktop `MessageReceiver.preload.ts:2840-2848`: drop ALL incoming calling
         // messages (Offer, Answer, IceUpdate, Hangup, Busy, Opaque group MediaKey/Leaving) from
-        // blocked senders before dispatch!
+        // blocked senders (by ACI OR sealed-sender certificate E.164) before dispatch!
         if !source_norm.eq_ignore_ascii_case(&our_aci_norm)
-            && matches!(net.incoming_call_policy(&source_norm), IncomingCallPolicy::Blocked)
+            && matches!(
+                net.incoming_call_policy_with_e164(&source_norm, source_e164.as_deref()),
+                IncomingCallPolicy::Blocked
+            )
         {
             log::debug!("dropping incoming CallMessage from blocked sender");
             return;

@@ -304,7 +304,7 @@ impl NativeCore {
         quote_message_id: Option<&str>,
         attachments: &[ComposerAttachment],
         mentions: &[(String, String)],
-        expected_draft_ts: Option<u64>,
+        submission_id: Option<&str>,
     ) -> Result<Option<WireMessage>, CoreError> {
         let (net, db_arc, temp_dir) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
@@ -382,6 +382,7 @@ impl NativeCore {
             && atts[0].is_voice_note;
         let top_voice_dur = is_pure_voice_note.then(|| atts[0].voice_duration_ms).flatten();
         let mentions = mentions.to_vec();
+        let sub_id = submission_id.map(ToOwned::to_owned);
         let res = self.rt.block_on(async move {
             net.send_text_message_with_options(
                 &cid,
@@ -393,7 +394,7 @@ impl NativeCore {
                 is_pure_voice_note,
                 top_voice_dur,
                 Some(op_epoch),
-                expected_draft_ts,
+                sub_id.as_deref(),
             )
             .await
         });
@@ -401,6 +402,36 @@ impl NativeCore {
             let _ = fs::remove_file(p);
         }
         res
+    }
+
+    /// Durably record an isolated per-submission caption in `aizu_pending_submissions` (and
+    /// optionally clear `conversations.json["draft"]`) in ONE atomic SQLCipher savepoint BEFORE
+    /// spawning an outgoing send worker. Multiple concurrent submissions in the same chat each
+    /// hold their own independent row so neither clobbers the other or races with newly typed text!
+    pub fn begin_submission_draft(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        body: &str,
+        clear_convo_draft: bool,
+    ) -> Result<Option<String>, CoreError> {
+        let (db_arc, net) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (Arc::clone(&sess.db), Arc::clone(&sess.net))
+        };
+        let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+        if net.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed before recording submission draft".into()));
+        }
+        db.begin_submission_draft(conversation_id, body, clear_convo_draft)
+    }
+
+    pub fn delete_pending_submission(&self, submission_id: &str) {
+        let _ = self.with_db(|db| {
+            db.delete_pending_submission(submission_id);
+            Ok(())
+        });
     }
 
     pub fn list_draft_voice_notes(&self) -> Result<Vec<WireDraftVoiceNote>, CoreError> {
@@ -607,14 +638,18 @@ impl NativeCore {
         // persistence so `NativeCore::shutdown()` never tears down the epoch/DB mid-encode!
         let finish_guard = taken.take_finish_guard();
         let cid = taken.conversation_id().to_owned();
-        let persist_durable_draft = |ogg_bytes: &[u8], duration_ms: u64| -> Option<WireDraftVoiceNote> {
-            let db = db_arc.lock().ok()?;
-            if net.current_account_epoch() != op_epoch {
-                return None;
-            }
-            let owner = db.our_aci()?;
-            db.save_draft_voice_note(&owner, &cid, duration_ms, ogg_bytes).ok()
-        };
+        let persist_durable_draft =
+            |ogg_bytes: &[u8], duration_ms: u64| -> Result<WireDraftVoiceNote, String> {
+                let db = db_arc.lock().map_err(|_| "db poisoned".to_owned())?;
+                if net.current_account_epoch() != op_epoch {
+                    return Err("Account switched before saving voice note draft".to_owned());
+                }
+                let owner = db
+                    .our_aci()
+                    .ok_or_else(|| "Not linked (missing local ACI)".to_owned())?;
+                db.save_draft_voice_note(&owner, &cid, duration_ms, ogg_bytes)
+                    .map_err(|e| e.to_string())
+            };
         if net.current_account_epoch() != op_epoch {
             drop(finish_guard);
             return Err(("Account switched before finishing voice recording".into(), None));
@@ -625,12 +660,17 @@ impl NativeCore {
         {
             EncodedVoiceNote::Complete { ogg_bytes, duration_ms, .. } => (ogg_bytes, duration_ms),
             EncodedVoiceNote::Interrupted { ogg_bytes, duration_ms, error, .. } => {
-                let draft = persist_durable_draft(&ogg_bytes, duration_ms);
+                let draft_res = persist_durable_draft(&ogg_bytes, duration_ms);
                 drop(finish_guard);
-                let msg = if draft.is_some() {
-                    format!("{error} — captured audio saved as draft voice note")
-                } else {
-                    error
+                let (msg, draft) = match draft_res {
+                    Ok(d) => (
+                        format!("{error} — captured audio saved as draft voice note"),
+                        Some(d),
+                    ),
+                    Err(db_err) => (
+                        format!("{error} (failed to save draft voice note: {db_err})"),
+                        None,
+                    ),
                 };
                 return Err((msg, draft));
             }
@@ -642,14 +682,21 @@ impl NativeCore {
 
         // Durably persist into `aizu_draft_voice_notes` FIRST while the shutdown guard keeps the
         // account epoch & SQLCipher handle open, THEN release `finish_guard`!
-        let durable_draft = persist_durable_draft(&ogg_bytes, duration_ms);
+        let durable_draft_res = persist_durable_draft(&ogg_bytes, duration_ms);
         drop(finish_guard);
 
-        // If the app is closing cleanly, the recording is already safely preserved in SQLCipher
-        // for automatic restoration on next launch — do NOT touch temp files or network!
+        // If the app is closing cleanly, ONLY succeed when the durable SQLCipher draft row actually
+        // committed; surface any persistence error (e.g. disk full) instead of silently succeeding!
         if vn.is_shutting_down() {
-            return Ok(None);
+            return match durable_draft_res {
+                Ok(_) => Ok(None),
+                Err(e) => {
+                    log::error!("Failed to persist voice note draft during clean shutdown: {e}");
+                    Err((format!("Failed to persist voice note during shutdown: {e}"), None))
+                }
+            };
         }
+        let durable_draft = durable_draft_res.ok();
 
         // Write temporary plaintext Ogg under `db_arc.lock()` fenced on `op_epoch` so an account
         // switch cannot recreate Account A media after wipe, then unlink unconditionally below.
@@ -704,7 +751,7 @@ impl NativeCore {
             Ok(w) => Ok(w),
             Err(e) => {
                 let draft = if net.current_account_epoch() == op_epoch {
-                    durable_draft.or_else(|| persist_durable_draft(&ogg_bytes, duration_ms))
+                    durable_draft.or_else(|| persist_durable_draft(&ogg_bytes, duration_ms).ok())
                 } else {
                     None
                 };
@@ -1096,27 +1143,37 @@ impl NativeCore {
             .rt
             .block_on(net.credentials())
             .ok_or_else(|| core_err("Not linked".into()))?;
-        let (remote_sid_str, verified) = {
+        let (remote_sid_str, remote_sid, verified) = {
             let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
             let c = db
                 .get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
+            // Match Signal-Desktop `ts/util/safetyNumber.preload.ts:34`: safety numbers are
+            // strictly ACI-based (`isAciString`); never fingerprint a PNI-only contact!
             let sid = c
-                .get("serviceId")
-                .or_else(|| c.get("aci"))
+                .get("aci")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| c.get("serviceId").and_then(Value::as_str).filter(|s| !s.is_empty()))
                 .ok_or_else(|| core_err("Safety numbers only apply to 1:1 chats".into()))?
                 .to_owned();
+            let parsed = ServiceId::parse_from_service_id_string(&sid)
+                .ok_or_else(|| core_err("Invalid remote ACI".into()))?;
+            if !matches!(parsed, ServiceId::Aci(_)) {
+                return Err(core_err(
+                    "Safety numbers require the contact's Signal ACI (not available for PNI-only contacts)."
+                        .into(),
+                ));
+            }
             let id_row = db
                 .load_identity_key(&sid)
                 .ok_or_else(|| core_err("No stored identity key for this contact yet".into()))?;
-            (sid, id_row)
+            (sid, parsed, id_row)
         };
+        let _ = remote_sid_str;
 
         let local_sid = ServiceId::parse_from_service_id_string(&creds.aci)
             .ok_or_else(|| core_err("Invalid local ACI".into()))?;
-        let remote_sid = ServiceId::parse_from_service_id_string(&remote_sid_str)
-            .ok_or_else(|| core_err("Invalid remote ACI".into()))?;
         let store = SignalDbStore::for_aci(db_arc, &creds).map_err(core_err)?;
         let (display, _scannable) = store
             .compute_safety_number(&local_sid, &remote_sid, &verified.public_key)
@@ -1151,7 +1208,7 @@ impl NativeCore {
             .rt
             .block_on(net.credentials())
             .ok_or_else(|| core_err("Not linked".into()))?;
-        let (remote_sid_str, expected_pk) = {
+        let (remote_sid_str, remote_sid, expected_pk) = {
             let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
             if net.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed before updating verification".into()));
@@ -1160,21 +1217,28 @@ impl NativeCore {
                 .get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
             let sid = c
-                .get("serviceId")
-                .or_else(|| c.get("aci"))
+                .get("aci")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| c.get("serviceId").and_then(Value::as_str).filter(|s| !s.is_empty()))
                 .ok_or_else(|| core_err("Not a 1:1 conversation".into()))?
                 .to_owned();
+            let parsed = ServiceId::parse_from_service_id_string(&sid)
+                .ok_or_else(|| core_err("Invalid remote ACI".into()))?;
+            if !matches!(parsed, ServiceId::Aci(_)) {
+                return Err(core_err(
+                    "Safety number verification requires the contact's Signal ACI (not available for PNI-only contacts)."
+                        .into(),
+                ));
+            }
             let id_row = db
                 .load_identity_key(&sid)
                 .ok_or_else(|| core_err("No stored identity key for this contact yet".into()))?;
-            (sid, id_row.public_key)
+            (sid, parsed, id_row.public_key)
         };
 
         let local_sid = ServiceId::parse_from_service_id_string(&creds.aci)
             .ok_or_else(|| core_err("Invalid local ACI".into()))?;
-        let remote_sid = ServiceId::parse_from_service_id_string(&remote_sid_str)
-            .ok_or_else(|| core_err("Invalid remote ACI".into()))?;
         let store = SignalDbStore::for_aci(Arc::clone(&db_arc), &creds).map_err(core_err)?;
         let (live_display, _) = store
             .compute_safety_number(&local_sid, &remote_sid, &expected_pk)
@@ -1186,16 +1250,46 @@ impl NativeCore {
             ));
         }
 
-        let (verified, convo) = {
+        // Build `SyncMessage::Verified` (`SendMessage.preload.ts:2598`) and persist it atomically
+        // alongside `identityKeys` + `conversations` (`needsStorageServiceSync: true`) so linked
+        // devices update both immediately when online and upon reconnect if toggled offline!
+        let sync_ts = net.next_outgoing_timestamp();
+        let sync_content =
+            net::SignalNet::build_verified_sync_content(&remote_sid_str, &expected_pk, desired_verified);
+        let sync_bytes = prost::Message::encode_to_vec(&sync_content);
+
+        let (verified, queued_sync_id, convo) = {
             let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
             if net.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed before updating verification".into()));
             }
-            let v = db.set_verified_explicit(&remote_sid_str, &expected_pk, desired_verified)?;
+            let (v, qid) = db.set_verified_explicit_with_sync(
+                &remote_sid_str,
+                &expected_pk,
+                desired_verified,
+                Some((&creds.aci, sync_ts, &sync_bytes)),
+            )?;
             let updated = db.get_conversation(conversation_id, false)?;
-            (v, updated)
+            (v, qid, updated)
         };
         net.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![convo]));
+        // Attempt immediate linked-device delivery asynchronously; on failure the durable row in
+        // `aizu_pending_sync_transcripts` is automatically retried on reconnect!
+        let net_sync = Arc::clone(&net);
+        let creds_sync = creds.clone();
+        let remote_sync = remote_sid_str.clone();
+        self.rt.spawn(async move {
+            net_sync
+                .deliver_pending_verified_sync(
+                    &creds_sync,
+                    op_epoch,
+                    queued_sync_id.as_deref(),
+                    &remote_sync,
+                    sync_ts,
+                    &sync_content,
+                )
+                .await;
+        });
         Ok(verified)
     }
 
@@ -1341,8 +1435,7 @@ impl NativeCore {
         if let Some(sess) = sess {
             // Wait for any already-submitted voice note to finish Opus encoding and commit its
             // durable `aizu_draft_voice_notes` row BEFORE `net.stop()` tears down the epoch/DB!
-            sess.voice_notes
-                .begin_shutdown_and_wait(std::time::Duration::from_secs(5));
+            sess.voice_notes.begin_shutdown_and_wait();
             self.rt.block_on(async {
                 sess.net.stop().await;
             });

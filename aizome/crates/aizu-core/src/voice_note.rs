@@ -457,23 +457,19 @@ impl VoiceNoteManager {
     }
 
     /// Begin clean application shutdown: reject new recordings, stop any active un-submitted
-    /// capture/playback, and wait up to `timeout` for any already-submitted voice note to finish
-    /// Opus encoding and durably commit its `aizu_draft_voice_notes` row BEFORE `net.stop()` tears
-    /// down the account epoch and closes SQLCipher!
-    pub fn begin_shutdown_and_wait(&self, timeout: Duration) {
+    /// capture/playback, and wait for every already-submitted voice note to finish local Opus
+    /// encoding and commit its durable `aizu_draft_voice_notes` row BEFORE `net.stop()` tears
+    /// down the account epoch and closes SQLCipher! (`VoiceFinishGuard` spans ONLY local CPU
+    /// Opus encode + local SQLite INSERT — never network I/O — so waiting until `*n == 0` is
+    /// bounded and guarantees a clean exit never discards a submitted voice note.)
+    pub fn begin_shutdown_and_wait(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.cancel_recording();
         self.stop_playback();
-        let deadline = Instant::now() + timeout;
         if let Ok(mut n) = self.in_flight_finishes.0.lock() {
             while *n > 0 {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    log::warn!("voice_notes shutdown timed out with {} in-flight finish(es)", *n);
-                    break;
-                }
-                match self.in_flight_finishes.1.wait_timeout(n, rem) {
-                    Ok((guard, _)) => n = guard,
+                match self.in_flight_finishes.1.wait(n) {
+                    Ok(guard) => n = guard,
                     Err(_) => break,
                 }
             }
@@ -1515,7 +1511,7 @@ mod tests {
             fin_bg.store(true, Ordering::Release);
             drop(guard);
         });
-        mgr.begin_shutdown_and_wait(Duration::from_secs(2));
+        mgr.begin_shutdown_and_wait();
         assert!(
             finished.load(Ordering::Acquire),
             "begin_shutdown_and_wait must wait for active voice finish guard before returning"
