@@ -92,9 +92,24 @@ impl AizuApp {
         };
 
         // Persist any unsaved composer/stowed drafts & verify any retained voice notes BEFORE
-        // shutting down the outgoing core so switching profiles never drops unsaved drafts or
-        // clipboard attachments when disk is full (Round 19 C2)!
+        // shutting down the outgoing core so switching profiles never drops unsaved drafts,
+        // in-flight voice recordings, or clipboard attachments (Round 19 C2 / Round 21 M10)!
         if self.state.core.is_some() {
+            if self.state.voice_recording.active || self.state.voice_recording_id.is_some() {
+                self.state.status_banner = Some((
+                    "Finish or cancel the active voice recording before switching profiles.".into(),
+                    true,
+                ));
+                return;
+            }
+            if self.state.pending_clipboard_pastes > 0 {
+                self.state.status_banner = Some((
+                    "Wait a moment for the clipboard image paste to finish before switching profiles."
+                        .into(),
+                    true,
+                ));
+                return;
+            }
             if !self.persist_active_draft_before_exit() {
                 self.state.status_banner = Some((
                     "Cannot switch profiles yet: failed to save unsent drafts or attachments to SQLCipher (free disk space first)."
@@ -673,6 +688,13 @@ impl AizuApp {
     /// BEFORE deleting clipboard temp files, and veto closing with an explicit error banner if any
     /// draft or voice note failed to persist (e.g. disk full)!
     fn try_clean_shutdown(&mut self, cx: &mut Cx<Msg>) -> bool {
+        if self.state.pending_clipboard_pastes > 0 {
+            self.state.status_banner = Some((
+                "Wait a moment for the clipboard image paste to finish before closing.".into(),
+                true,
+            ));
+            return false;
+        }
         if !self.persist_active_draft_before_exit() {
             self.state.status_banner = Some((
                 "Unable to save unsent drafts before closing (disk full?) — free disk space and try closing again."
@@ -1340,10 +1362,10 @@ impl Program for AizuApp {
                 }
             },
             Msg::StartLinkingNewDevice => {
-                // Veto starting linking while a voice recording or clipboard paste read is active
-                // (Round 20 C1 / M7) so backing out of the QR screen can NEVER destroy in-progress
-                // audio or drop a completing pasted image!
-                if self.state.voice_recording.active {
+                // Veto starting linking while a voice recording (including PipeWire startup,
+                // Round 21 H8) or clipboard paste read is active so backing out of the QR screen
+                // can NEVER destroy in-progress audio or drop a completing pasted image!
+                if self.state.voice_recording.active || self.state.voice_recording_id.is_some() {
                     self.state.overlay = Overlay::None;
                     self.state.status_banner = Some((
                         "Finish or cancel the active voice recording before linking a device.".into(),
@@ -1555,7 +1577,12 @@ impl Program for AizuApp {
                     let matches_current = st.recording_id == 0
                         || self.state.voice_recording_id == Some(st.recording_id);
                     if matches_current && (!st.active || self.state.voice_recording_id.is_some()) {
+                        let ended = !st.active && st.recording_id != 0;
                         self.state.voice_recording = st;
+                        if ended {
+                            self.state.voice_recording_id = None;
+                            self.state.voice_recording_conversation_id = None;
+                        }
                     }
                 }
                 CoreEvent::VoiceRecordingRecovered { recording_id, draft, error } => {
@@ -2139,10 +2166,11 @@ impl Program for AizuApp {
                 // any stale prior submission rows BEFORE clearing the composer or launching the
                 // worker! If SQLCipher fails (e.g. disk full), abort submit with an explicit banner
                 // and leave all user input intact in the composer!
-                let submission_id = match core.begin_submission_draft_with_stale(
+                let submission_id = match core.begin_submission_draft_with_mentions_and_stale(
                     op_epoch,
                     &cid,
                     &trimmed,
+                    &self.state.active_mentions,
                     true,
                     &stale_subs,
                 ) {
@@ -2741,7 +2769,7 @@ impl Program for AizuApp {
                     let preview = if m.body.is_empty() && !m.attachments.is_empty() {
                         "Attachment".to_owned()
                     } else {
-                        m.body.clone()
+                        aizu_core::rich_text::format_notification_body(&m.body, &m.body_ranges)
                     };
                     let author_name = m.author_name.clone();
                     // If currently editing another message, restore the stowed ordinary draft
@@ -4005,13 +4033,23 @@ impl Program for AizuApp {
                     let op_epoch = core.current_account_epoch();
                     let rec_id = core.next_voice_recording_id();
                     self.state.voice_recording_id = Some(rec_id);
-                    cx.spawn(move || {
-                        Msg::ActionCompleted(
-                            core.start_voice_recording_for_epoch(op_epoch, rec_id, &cid)
-                                .map(|_| ())
-                                .map_err(|e| e.to_string()),
-                        )
+                    cx.spawn(move || Msg::VoiceRecordingStarted {
+                        recording_id: rec_id,
+                        result: core
+                            .start_voice_recording_for_epoch(op_epoch, rec_id, &cid)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
                     });
+                }
+            }
+            Msg::VoiceRecordingStarted { recording_id, result } => {
+                if let Err(e) = result {
+                    if self.state.voice_recording_id == Some(recording_id) {
+                        self.state.voice_recording_id = None;
+                        self.state.voice_recording_conversation_id = None;
+                        self.state.voice_recording = Default::default();
+                    }
+                    self.state.status_banner = Some((e, true));
                 }
             }
             Msg::FinishVoiceRecording => {

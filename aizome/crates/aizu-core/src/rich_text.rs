@@ -23,6 +23,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     let mut shift = 0u32;
     while *pos < buf.len() && shift < 64 {
         let b = buf[*pos];
+        if shift == 63 && b > 1 {
+            return None;
+        }
         *pos += 1;
         val |= u64::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
@@ -34,24 +37,26 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
 }
 
 /// Parse Signal's length-delimited `SyncMessage::Contacts` blob into `ContactDetails` + optional inline avatar bytes.
-/// Wire format (per Signal-Desktop `ContactBuffer`):
+/// Wire format (per Signal-Desktop `ContactBuffer` / `DelimitedStream.node.ts:129`):
 /// Repeated `[varint(contact_len)][ContactDetails bytes][optional avatar_len bytes if avatar.length > 0]`.
-pub fn parse_contacts_sync_stream(bytes: &[u8]) -> Vec<SyncedContactEntry> {
+/// Returns `Err` on any truncated frame, corrupt protobuf, or truncated inline avatar so callers
+/// NEVER treat a partial prefix as a complete contacts sync (Round 21 M7).
+pub fn parse_contacts_sync_stream(bytes: &[u8]) -> Result<Vec<SyncedContactEntry>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        let Some(len_u64) = read_varint(bytes, &mut pos) else {
-            break;
-        };
-        let Ok(len) = usize::try_from(len_u64) else {
-            break;
-        };
-        if len == 0 || pos.saturating_add(len) > bytes.len() {
-            break;
+        let len_u64 = read_varint(bytes, &mut pos)
+            .ok_or_else(|| format!("truncated contact frame length varint at byte {pos}"))?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| format!("contact frame length overflow ({len_u64}) at byte {pos}"))?;
+        if len == 0 || pos.checked_add(len).is_none_or(|end| end > bytes.len()) {
+            return Err(format!(
+                "invalid or truncated contact frame length {len} at byte {pos} (total {} bytes)",
+                bytes.len()
+            ));
         }
-        let Ok(details) = ContactDetails::decode(&bytes[pos..pos + len]) else {
-            break;
-        };
+        let details = ContactDetails::decode(&bytes[pos..pos + len])
+            .map_err(|e| format!("corrupt ContactDetails frame at byte {pos}: {e}"))?;
         pos += len;
 
         let avatar_bytes = if let Some(av) = &details.avatar
@@ -59,12 +64,15 @@ pub fn parse_contacts_sync_stream(bytes: &[u8]) -> Vec<SyncedContactEntry> {
             && av_len > 0
         {
             let av_len = av_len as usize;
-            if pos.saturating_add(av_len) <= bytes.len() {
+            if pos.checked_add(av_len).is_some_and(|end| end <= bytes.len()) {
                 let slice = bytes[pos..pos + av_len].to_vec();
                 pos += av_len;
                 Some(slice)
             } else {
-                break;
+                return Err(format!(
+                    "truncated contact avatar ({av_len} bytes needed at byte {pos}, total {} bytes)",
+                    bytes.len()
+                ));
             }
         } else {
             None
@@ -74,7 +82,7 @@ pub fn parse_contacts_sync_stream(bytes: &[u8]) -> Vec<SyncedContactEntry> {
             avatar_bytes,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Convert incoming protobuf `BodyRange` entries into Signal-Desktop-compatible JSON objects.
@@ -127,10 +135,17 @@ pub fn proto_body_ranges_to_json(ranges: &[BodyRange]) -> Vec<Value> {
 ///
 /// And replaces each `@DisplayName` matching `mentions` with `U+FFFC` + a `MentionAci` `BodyRange`
 /// using exact UTF-16 code-unit offsets (matching Signal iOS/Android/Desktop).
+fn is_style_delim_byte(b: u8) -> bool {
+    matches!(b, b'|' | b'*' | b'~' | b'`')
+}
+
 /// Find the byte offset of the matching closing `delim` in `s`:
-/// - When `delim != "`"`, skips over paired backtick code spans (`` `...` ``) so literal
-///   delimiters inside monospace code (e.g. `` ||`a || b`|| ``) NEVER prematurely close an outer
-///   spoiler/bold/italic/strikethrough span (Round 20 H11)!
+/// - When `delim != "`"`, skips over backslash-escaped delimiter characters (odd run of `\` before
+///   `|`, `*`, `~`, or `` ` ``) so literal delimiters inside a styled span (e.g. `||A\|\|secret||`,
+///   Round 21 H7) NEVER prematurely close the enclosing spoiler/bold/italic/strikethrough span!
+/// - When `delim != "`"`, also skips over unescaped paired backtick code spans (`` `...` ``) so
+///   literal delimiters inside monospace code (e.g. `` ||`a || b`|| ``) NEVER prematurely close an
+///   outer span (Round 20 H11)!
 /// - When `delim == "*"`, also skips nested `**` bold delimiters.
 fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
     if delim == "`" {
@@ -140,6 +155,24 @@ fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
     let dbytes = delim.as_bytes();
     let mut j = 0usize;
     while j + dbytes.len() <= bytes.len() {
+        if bytes[j] == b'\\' {
+            let mut bs = 0usize;
+            while j + bs < bytes.len() && bytes[j + bs] == b'\\' {
+                bs += 1;
+            }
+            if j + bs < bytes.len() && is_style_delim_byte(bytes[j + bs]) {
+                if bs % 2 == 1 {
+                    // Odd run of backslashes escapes the following delimiter byte.
+                    j += bs + 1;
+                } else {
+                    // Even run of backslashes leaves the following delimiter byte active.
+                    j += bs;
+                }
+                continue;
+            }
+            j += bs;
+            continue;
+        }
         if bytes[j] == b'`' {
             // Skip over paired inline code span `` `...` `` if a closing backtick exists.
             if let Some(rel_close) = s[j + 1..].find('`') {
@@ -245,7 +278,8 @@ pub fn format_notification_body(body: &str, ranges: &[WireBodyRange]) -> String 
 }
 
 /// Recursively encode `input` into `out` + UTF-16 `BodyRange`s, supporting nested styles (e.g.
-/// `**bold ||spoiler||**`) and `@DisplayName` mentions.
+/// `**bold ||spoiler||**`), backslash-escaped literal delimiters (e.g. `||A\|\|secret||`), and
+/// `@DisplayName` mentions.
 fn encode_rich_text_into(
     input: &str,
     sorted_mentions: &[(&str, &str)],
@@ -253,12 +287,58 @@ fn encode_rich_text_into(
     ranges: &mut Vec<BodyRange>,
     utf16_pos: &mut u32,
     depth: u8,
+    followed_by_delim: bool,
 ) {
     let bytes = input.as_bytes();
     let mut i = 0usize;
 
     while i < bytes.len() {
         let rest = &input[i..];
+
+        // 0. Backslash runs immediately preceding a style delimiter byte (`|`, `*`, `~`, `` ` ``)
+        //    or immediately preceding this span's closing delimiter (`followed_by_delim`):
+        //    - Odd run (2q + 1) before a delimiter byte escapes that delimiter byte as literal text
+        //      and emits q literal backslashes + the delimiter byte.
+        //    - Even run (2q) before a delimiter byte (or at the end of a styled span) emits q
+        //      literal backslashes and leaves the following delimiter active.
+        //    - Any backslash run NOT before a delimiter byte is left 100% untouched (`C:\Users\name`).
+        if bytes[i] == b'\\' {
+            let mut bs = 0usize;
+            while i + bs < bytes.len() && bytes[i + bs] == b'\\' {
+                bs += 1;
+            }
+            if i + bs < bytes.len() && is_style_delim_byte(bytes[i + bs]) {
+                let emit_bs = bs / 2;
+                for _ in 0..emit_bs {
+                    out.push('\\');
+                }
+                *utf16_pos += emit_bs as u32;
+                if bs % 2 == 1 {
+                    let delim_ch = bytes[i + bs] as char;
+                    out.push(delim_ch);
+                    *utf16_pos += 1;
+                    i += bs + 1;
+                } else {
+                    i += bs;
+                }
+                continue;
+            }
+            if followed_by_delim && i + bs == bytes.len() && bs % 2 == 0 {
+                let emit_bs = bs / 2;
+                for _ in 0..emit_bs {
+                    out.push('\\');
+                }
+                *utf16_pos += emit_bs as u32;
+                i += bs;
+                continue;
+            }
+            for _ in 0..bs {
+                out.push('\\');
+            }
+            *utf16_pos += bs as u32;
+            i += bs;
+            continue;
+        }
 
         // 1. Check for @Mention token.
         if rest.starts_with('@') {
@@ -338,6 +418,7 @@ fn encode_rich_text_into(
                             ranges,
                             utf16_pos,
                             depth + 1,
+                            true,
                         );
                     }
                     let len_u16 = utf16_pos.saturating_sub(start_u16);
@@ -387,6 +468,7 @@ pub fn encode_outbound_rich_text(
         &mut ranges,
         &mut utf16_pos,
         0,
+        false,
     );
 
     // Coalesce immediately adjacent/overlapping `Monospace` ranges (e.g. produced when decoding a
@@ -562,6 +644,17 @@ pub fn decode_rich_text_for_editing(
             mono_cuts.push(m_start);
             mono_cuts.push(m_start.saturating_add(1));
         }
+        // Also exclude literal backticks from verbatim Monospace segments so a Desktop monospace
+        // span containing `` ` `` never breaks backtick pairing or leaks an enclosing Spoiler.
+        let mut literal_backtick_u16s: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
+        for &(s, e, ch) in &u16_chars {
+            if ch == '`' {
+                literal_backtick_u16s.insert(s);
+                mono_cuts.push(s);
+                mono_cuts.push(e);
+            }
+        }
         mono_cuts.sort_unstable();
         mono_cuts.dedup();
         if !mono_cuts.is_empty() {
@@ -574,13 +667,19 @@ pub fn decode_rich_text_for_editing(
                 let mut cur = s;
                 for &cut in &mono_cuts {
                     if cut > cur && cut < e {
-                        if !mention_at_u16.contains_key(&cur) || cut > cur + 1 {
+                        let skip_single = (mention_at_u16.contains_key(&cur)
+                            || literal_backtick_u16s.contains(&cur))
+                            && cut <= cur + 1;
+                        if !skip_single {
                             sliced.push((cur, cut, "`"));
                         }
                         cur = cut;
                     }
                 }
-                if cur < e && (!mention_at_u16.contains_key(&cur) || e > cur + 1) {
+                let skip_tail = (mention_at_u16.contains_key(&cur)
+                    || literal_backtick_u16s.contains(&cur))
+                    && e <= cur + 1;
+                if cur < e && !skip_tail {
                     sliced.push((cur, e, "`"));
                 }
             }
@@ -641,13 +740,27 @@ pub fn decode_rich_text_for_editing(
     });
 
     let mut out = String::with_capacity(body.len() + nested_styles.len() * 4);
-    let mut u16_pos = 0u32;
     let mut style_idx = 0usize;
     let mut active_stack: Vec<(u32, &'static str)> = Vec::new();
+    let double_trailing_backslashes = |buf: &mut String| {
+        let bs = buf.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..bs {
+            buf.push('\\');
+        }
+    };
+    let touches_structural_delim = |u16_start: u32, u16_end: u32, target: &str| -> bool {
+        nested_styles.iter().any(|&(s, e, d)| {
+            d == target && (s == u16_start || s == u16_end || e == u16_start || e == u16_end)
+        })
+    };
 
-    for ch in body.chars() {
+    for idx in 0..u16_chars.len() {
+        let (u16_pos, u16_end, ch) = u16_chars[idx];
         while let Some(&(end_u16, delim)) = active_stack.last() {
             if u16_pos >= end_u16 {
+                if delim != "`" {
+                    double_trailing_backslashes(&mut out);
+                }
                 out.push_str(delim);
                 active_stack.pop();
             } else {
@@ -661,6 +774,7 @@ pub fn decode_rich_text_for_editing(
                 let inside_mono = active_stack.iter().any(|&(_, d)| d == "`");
                 let already_open = active_stack.iter().any(|&(_, d)| d == delim);
                 if !inside_mono && !already_open {
+                    double_trailing_backslashes(&mut out);
                     out.push_str(delim);
                     active_stack.push((e, delim));
                 }
@@ -677,11 +791,43 @@ pub fn decode_rich_text_for_editing(
             out.push('@');
             out.push_str(display);
         } else {
-            out.push(ch);
+            let inside_mono = active_stack.iter().any(|&(_, d)| d == "`");
+            if !inside_mono && matches!(ch, '|' | '*' | '~' | '`') {
+                let prev_ch = idx.checked_sub(1).map(|p| u16_chars[p].2);
+                let next_ch = u16_chars.get(idx + 1).map(|t| t.2);
+                let needs_escape = match ch {
+                    '|' => {
+                        prev_ch == Some('|')
+                            || next_ch == Some('|')
+                            || touches_structural_delim(u16_pos, u16_end, "||")
+                    }
+                    '~' => {
+                        prev_ch == Some('~')
+                            || next_ch == Some('~')
+                            || touches_structural_delim(u16_pos, u16_end, "~~")
+                    }
+                    '*' | '`' => true,
+                    _ => false,
+                };
+                if needs_escape {
+                    double_trailing_backslashes(&mut out);
+                    out.push('\\');
+                    out.push(ch);
+                } else {
+                    if out.ends_with('\\') {
+                        double_trailing_backslashes(&mut out);
+                    }
+                    out.push(ch);
+                }
+            } else {
+                out.push(ch);
+            }
         }
-        u16_pos += ch.len_utf16() as u32;
     }
     while let Some((_, delim)) = active_stack.pop() {
+        if delim != "`" {
+            double_trailing_backslashes(&mut out);
+        }
         out.push_str(delim);
     }
 
@@ -786,13 +932,22 @@ mod tests {
         push_varint(&mut stream, b2.len() as u64);
         stream.extend_from_slice(&b2);
 
-        let parsed = parse_contacts_sync_stream(&stream);
+        let parsed = parse_contacts_sync_stream(&stream).expect("valid contacts sync stream");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].details.name.as_deref(), Some("Alice"));
         assert_eq!(parsed[0].details.expire_timer, Some(3600));
         assert_eq!(parsed[0].avatar_bytes.as_deref(), Some(&[0xFF, 0xD8, 0xFF, 0xE0][..]));
         assert_eq!(parsed[1].details.name.as_deref(), Some("Bob"));
         assert!(parsed[1].avatar_bytes.is_none());
+
+        // Round 21 M7: truncated contact frame, truncated avatar, and truncated varint MUST err
+        // instead of returning a partial prefix that triggers omitted-contact cleanup!
+        assert!(parse_contacts_sync_stream(&stream[..stream.len() - 1]).is_err());
+        let after_c1_frame = 1 + b1.len();
+        assert!(parse_contacts_sync_stream(&stream[..after_c1_frame + 2]).is_err());
+        let mut bad_varint = stream.clone();
+        bad_varint.push(0x80);
+        assert!(parse_contacts_sync_stream(&bad_varint).is_err());
     }
 
     #[test]
@@ -1026,5 +1181,55 @@ mod tests {
         let rendered = format_notification_body(&notif_body, &notif_ranges);
         assert_eq!(rendered, "hey @Alice ■■■■ ok");
         assert!(!rendered.contains("secret123"));
+    }
+
+    #[test]
+    fn round21_spoiler_edit_roundtrip_with_literal_delimiters_and_backslashes() {
+        // Round 21 H7: Desktop-authored spoilers containing literal `||`, trailing `|`, `\` or
+        // backticks MUST round-trip through `decode_rich_text_for_editing` + `encode_outbound_rich_text`
+        // without splitting or exposing concealed text!
+        let cases: &[(&str, u32, u32)] = &[
+            ("A||secret suffix", 0, 9),        // Spoiler("A||secret")
+            ("A\\||secret suffix", 0, 10),     // Spoiler("A\||secret")
+            ("A\\ suffix", 0, 2),              // Spoiler("A\")
+            ("A| suffix", 0, 2),               // Spoiler("A|")
+            ("A\\|B suffix", 0, 4),            // Spoiler("A\|B")
+            ("C:\\Users\\name suffix", 0, 13), // Spoiler("C:\Users\name")
+            ("a||b secret suffix", 5, 6),      // plain "a||b " + Spoiler("secret")
+            ("foo`bar`baz suffix", 0, 11),     // Spoiler("foo`bar`baz")
+        ];
+        for &(orig_body, sp_start, sp_len) in cases {
+            let ranges = vec![WireBodyRange {
+                start: sp_start,
+                length: sp_len,
+                kind: BodyRangeKind::Spoiler,
+                mention_aci: None,
+                mention_name: None,
+            }];
+            let (editable, edit_mentions) = decode_rich_text_for_editing(orig_body, &ranges);
+            let edited = editable.replace("suffix", "edited");
+            let expected_body = orig_body.replace("suffix", "edited");
+            let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+            assert_eq!(
+                re_body, expected_body,
+                "body mismatch for {orig_body:?} (editable={editable:?})"
+            );
+            assert!(
+                re_ranges.iter().any(|r| {
+                    r.start == Some(sp_start)
+                        && r.length == Some(sp_len)
+                        && matches!(
+                            r.associated_value,
+                            Some(signalservice::body_range::AssociatedValue::Style(3))
+                        )
+                }),
+                "spoiler ({sp_start}..+{sp_len}) broken for {orig_body:?}: editable={editable:?}, re_ranges={re_ranges:?}"
+            );
+        }
+
+        // Plain Windows paths & UNC shares outside spoilers must remain completely untouched.
+        let (p_body, p_ranges, _) = encode_outbound_rich_text(r"C:\Users\name \\server\share", &[]);
+        assert_eq!(p_body, r"C:\Users\name \\server\share");
+        assert!(p_ranges.is_empty());
     }
 }

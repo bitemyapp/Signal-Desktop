@@ -4,7 +4,7 @@
 //! - Live PipeWire voice-note playback with play/pause/stop & position events
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -304,12 +304,38 @@ impl Drop for VoiceFinishGuard {
     }
 }
 
+/// RAII guard tracking an active QR device-linking flow so `start_recording` and `start_linking`
+/// are mutually exclusive even across PipeWire startup windows (Round 21 H8).
+pub struct VoiceLinkingGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for VoiceLinkingGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct StartingRecordingGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for StartingRecordingGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct ActiveRecorder {
     recording_id: u64,
     conversation_id: String,
+    /// Normalized ACI captured under `db_arc.lock()` when `start_recording` began, so a finish
+    /// worker waking after an account switch NEVER attributes Account A's audio to Account B!
+    owner_aci: Option<String>,
     quit_tx: pw::channel::Sender<()>,
     capture_closed: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    discard_on_stop: Arc<AtomicBool>,
     capture_dead: Arc<AtomicBool>,
     capture_error: Arc<Mutex<Option<String>>>,
     recovered_once: Arc<AtomicBool>,
@@ -329,6 +355,10 @@ pub struct TakenVoiceRecording {
 impl TakenVoiceRecording {
     pub fn conversation_id(&self) -> &str {
         &self.rec.conversation_id
+    }
+
+    pub fn owner_aci(&self) -> Option<&str> {
+        self.rec.owner_aci.as_deref()
     }
 
     pub fn account_epoch(&self) -> u64 {
@@ -449,6 +479,11 @@ pub struct VoiceNoteManager {
     shutting_down: Arc<AtomicBool>,
     in_flight_finishes: Arc<(Mutex<usize>, Condvar)>,
     unsaved_recordings: Arc<Mutex<Vec<UnsavedVoiceRecording>>>,
+    /// Number of `start_recording` calls currently opening PipeWire capture (fenced under
+    /// `self.recorder.lock()` against `linking_active` so relinking cannot race PipeWire startup!).
+    starting_recordings: AtomicUsize,
+    /// Number of active QR device-linking flows (fenced under `self.recorder.lock()`).
+    linking_active: Arc<AtomicUsize>,
 }
 
 impl VoiceNoteManager {
@@ -468,11 +503,53 @@ impl VoiceNoteManager {
             shutting_down: Arc::new(AtomicBool::new(false)),
             in_flight_finishes: Arc::new((Mutex::new(0), Condvar::new())),
             unsaved_recordings: Arc::new(Mutex::new(Vec::new())),
+            starting_recordings: AtomicUsize::new(0),
+            linking_active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn is_recording_active(&self) -> bool {
-        self.recorder.lock().ok().is_some_and(|g| g.is_some())
+        if self.starting_recordings.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.recorder
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|r| !r.recovered_once.load(Ordering::Acquire)))
+    }
+
+    /// Atomically fence against in-progress/starting voice recordings and acquire an RAII
+    /// `VoiceLinkingGuard` for QR device linking. Cleans up any already-recovered dead recorder
+    /// slot so a recovered microphone interruption never blocks linking (Round 21 H8 + M2).
+    pub fn try_begin_linking(&self) -> Result<VoiceLinkingGuard, CoreError> {
+        let mut stale_recovered = None;
+        {
+            let mut g = self
+                .recorder
+                .lock()
+                .map_err(|_| core_err("recorder mutex poisoned".into()))?;
+            if self.starting_recordings.load(Ordering::Acquire) > 0 {
+                return Err(core_err(
+                    "Finish or cancel the active voice recording before linking a device.".into(),
+                ));
+            }
+            if let Some(ref rec) = *g {
+                if !rec.recovered_once.load(Ordering::Acquire) {
+                    return Err(core_err(
+                        "Finish or cancel the active voice recording before linking a device.".into(),
+                    ));
+                }
+                stale_recovered = g.take();
+            }
+            self.linking_active.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(mut dead) = stale_recovered {
+            dead.discard_on_stop.store(true, Ordering::Release);
+            dead.shutdown();
+        }
+        Ok(VoiceLinkingGuard {
+            counter: Arc::clone(&self.linking_active),
+        })
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -556,7 +633,9 @@ impl VoiceNoteManager {
     /// bounded and guarantees a clean exit never discards a submitted voice note.)
     pub fn begin_shutdown_and_wait(&self) {
         self.shutting_down.store(true, Ordering::Release);
-        self.cancel_recording();
+        // Do NOT set `discard_on_stop`: if PipeWire died right before shutdown (Round 21 C3),
+        // `drain_thread` MUST still recover captured audio into SQLCipher / `unsaved_recordings`!
+        self.stop_recording_inner(false);
         self.stop_playback();
         if let Ok(mut n) = self.in_flight_finishes.0.lock() {
             while *n > 0 {
@@ -611,7 +690,7 @@ impl VoiceNoteManager {
     /// on same-account relink/rollback or `clear_unsaved_recordings` ONLY after a different-account wipe!
     pub fn invalidate_epoch_and_stop(&self, min_epoch: u64) {
         self.min_account_epoch.fetch_max(min_epoch, Ordering::AcqRel);
-        self.cancel_recording();
+        self.stop_recording_inner(false);
         self.stop_playback();
     }
 
@@ -643,12 +722,32 @@ impl VoiceNoteManager {
         conversation_id: &str,
         db_arc: Arc<Mutex<crate::db::SignalDb>>,
     ) -> Result<VoiceRecordingState, CoreError> {
+        let _starting_guard = {
+            let _rec_guard = self
+                .recorder
+                .lock()
+                .map_err(|_| core_err("recorder mutex poisoned".into()))?;
+            if self.linking_active.load(Ordering::Acquire) > 0 {
+                return Err(core_err(
+                    "Finish or cancel device linking before recording a voice note.".into(),
+                ));
+            }
+            self.starting_recordings.fetch_add(1, Ordering::AcqRel);
+            StartingRecordingGuard {
+                counter: &self.starting_recordings,
+            }
+        };
         let _op_guard = self
             .record_op
             .lock()
             .map_err(|_| core_err("voice recorder op lock poisoned".into()))?;
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(core_err("Shutting down".into()));
+        }
+        if self.linking_active.load(Ordering::Acquire) > 0 {
+            return Err(core_err(
+                "Finish or cancel device linking before recording a voice note.".into(),
+            ));
         }
         if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before starting voice recording".into()));
@@ -659,16 +758,29 @@ impl VoiceNoteManager {
         self.min_rec_id.fetch_max(recording_id, Ordering::AcqRel);
         self.cancel_recording();
         if self.shutting_down.load(Ordering::Acquire)
+            || self.linking_active.load(Ordering::Acquire) > 0
             || !self.is_epoch_valid(account_epoch)
             || recording_id < self.min_rec_id.load(Ordering::Acquire)
         {
             return Err(core_err("Voice recording cancelled".into()));
         }
+        // Capture `owner_aci` atomically under `db_arc.lock()` fenced on `account_epoch` BEFORE
+        // starting PipeWire (Round 21 C1), so finish/recovery workers NEVER read Account B's ACI!
+        let owner_aci = {
+            let db = db_arc
+                .lock()
+                .map_err(|_| core_err("database mutex poisoned".into()))?;
+            if !self.is_epoch_valid(account_epoch) {
+                return Err(core_err("Account switched before starting voice recording".into()));
+            }
+            db.our_aci().map(|s| s.to_lowercase())
+        };
         let my_gen = self.rec_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let ring: Arc<Mutex<FixedPcmRing>> = Arc::new(Mutex::new(FixedPcmRing::with_capacity(48_000)));
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
         let capture_closed = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let discard_on_stop = Arc::new(AtomicBool::new(false));
         let capture_dead = Arc::new(AtomicBool::new(false));
         let capture_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
@@ -739,16 +851,13 @@ impl VoiceNoteManager {
         let samples_drain = Arc::clone(&samples);
         let closed_drain = Arc::clone(&capture_closed);
         let stop_drain = Arc::clone(&stop_flag);
+        let discard_drain = Arc::clone(&discard_on_stop);
         let dead_drain = Arc::clone(&capture_dead);
         let err_drain = Arc::clone(&capture_error);
         let recovered_once = Arc::new(AtomicBool::new(false));
         let recovered_drain = Arc::clone(&recovered_once);
         let cid_drain = conversation_id.to_owned();
-        let owner_aci_drain = db_arc
-            .lock()
-            .ok()
-            .and_then(|db| db.our_aci())
-            .map(|s| s.to_lowercase());
+        let owner_aci_drain = owner_aci.clone();
         let min_epoch_drain = Arc::clone(&self.min_account_epoch);
         let live_epoch_drain = self.live_epoch.lock().ok().and_then(|g| g.clone());
         let finishes_drain = Arc::clone(&self.in_flight_finishes);
@@ -788,7 +897,10 @@ impl VoiceNoteManager {
                         }
                         accum_count += accepted;
                     }
-                    if !stopping && !closed && dead_drain.load(Ordering::Acquire) {
+                    // Recover on PipeWire stream failure even if clean shutdown already set
+                    // `stopping`/`closed` before our next drain poll (Round 21 C3); skip ONLY on
+                    // explicit user Cancel or Finish handoff (`discard_on_stop == true`)!
+                    if dead_drain.load(Ordering::Acquire) && !discard_drain.load(Ordering::Acquire) {
                         // PipeWire stream failed mid-recording: NEVER throw away already-captured
                         // audio! Acquire a `VoiceFinishGuard` so clean shutdown waits for Opus
                         // encoding + SQLCipher persistence (or in-memory retention on disk-full,
@@ -844,13 +956,19 @@ impl VoiceNoteManager {
                                         if !epoch_still_valid() {
                                             Err("Account relink in progress".into())
                                         } else if let Some(owner) = db.our_aci() {
-                                            db.save_draft_voice_note(
-                                                &owner,
-                                                &cid_drain,
-                                                dur_ms,
-                                                &ogg_bytes,
-                                            )
-                                            .map_err(|e| e.to_string())
+                                            if let Some(ref expected) = owner_aci_drain
+                                                && !owner.eq_ignore_ascii_case(expected)
+                                            {
+                                                Err("Account switched before saving interrupted voice note".into())
+                                            } else {
+                                                db.save_draft_voice_note(
+                                                    &owner,
+                                                    &cid_drain,
+                                                    dur_ms,
+                                                    &ogg_bytes,
+                                                )
+                                                .map_err(|e| e.to_string())
+                                            }
                                         } else {
                                             Err("Not linked (missing local ACI)".into())
                                         }
@@ -959,9 +1077,11 @@ impl VoiceNoteManager {
         let mut active = ActiveRecorder {
             recording_id,
             conversation_id: conversation_id.to_owned(),
+            owner_aci,
             quit_tx,
             capture_closed,
             stop_flag,
+            discard_on_stop,
             capture_dead,
             capture_error,
             recovered_once,
@@ -973,6 +1093,7 @@ impl VoiceNoteManager {
         let installed = {
             if let Ok(mut g) = self.recorder.lock() {
                 if self.shutting_down.load(Ordering::Acquire)
+                    || self.linking_active.load(Ordering::Acquire) > 0
                     || self.rec_gen.load(Ordering::Acquire) != my_gen
                     || recording_id < self.min_rec_id.load(Ordering::Acquire)
                     || !self.is_epoch_valid(account_epoch)
@@ -982,6 +1103,7 @@ impl VoiceNoteManager {
                     let mut displaced = g.replace(active);
                     drop(g);
                     if let Some(mut old) = displaced.take() {
+                        old.discard_on_stop.store(true, Ordering::Release);
                         old.shutdown();
                     }
                     (self.on_event)(CoreEvent::VoiceRecordingState(state.clone()));
@@ -992,6 +1114,7 @@ impl VoiceNoteManager {
             }
         };
         if !installed {
+            active.discard_on_stop.store(true, Ordering::Release);
             active.shutdown();
         }
         Err(core_err("Voice recording cancelled".into()))
@@ -1025,8 +1148,10 @@ impl VoiceNoteManager {
             g.take()
                 .ok_or_else(|| core_err("No active voice recording".into()))?
         };
-        // Immediately stop PipeWire sample ingestion & signal the PipeWire mainloop to quit
-        // BEFORE returning, while keeping `drain_thread` alive to flush already-buffered audio!
+        // Immediately stop PipeWire sample ingestion & hand recovery ownership to
+        // `encode_taken_recording` (unless `drain_thread` already claimed `recovered_once`), while
+        // keeping `drain_thread` alive to flush already-buffered audio!
+        rec.discard_on_stop.store(true, Ordering::Release);
         rec.capture_closed.store(true, Ordering::Release);
         let _ = rec.quit_tx.send(());
         let finish_guard = self.acquire_finish_guard();
@@ -1152,6 +1277,25 @@ impl VoiceNoteManager {
         });
         if let Some(mut rec) = rec {
             let rid = rec.recording_id;
+            rec.discard_on_stop.store(true, Ordering::Release);
+            rec.shutdown();
+            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                recording_id: rid,
+                ..VoiceRecordingState::default()
+            }));
+        }
+    }
+
+    fn stop_recording_inner(&self, discard: bool) {
+        let rec = self.recorder.lock().ok().and_then(|mut g| {
+            self.rec_gen.fetch_add(1, Ordering::AcqRel);
+            g.take()
+        });
+        if let Some(mut rec) = rec {
+            let rid = rec.recording_id;
+            if discard {
+                rec.discard_on_stop.store(true, Ordering::Release);
+            }
             rec.shutdown();
             (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
                 recording_id: rid,
@@ -1162,18 +1306,7 @@ impl VoiceNoteManager {
 
     /// Cancel an active recording without producing a file (and invalidate any in-flight `start_recording`).
     pub fn cancel_recording(&self) {
-        let rec = self.recorder.lock().ok().and_then(|mut g| {
-            self.rec_gen.fetch_add(1, Ordering::AcqRel);
-            g.take()
-        });
-        if let Some(mut rec) = rec {
-            let rid = rec.recording_id;
-            rec.shutdown();
-            (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
-                recording_id: rid,
-                ..VoiceRecordingState::default()
-            }));
-        }
+        self.stop_recording_inner(true);
     }
 
     /// Play or toggle pause/resume on a local voice-note audio file.

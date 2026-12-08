@@ -525,14 +525,16 @@ impl NativeCore {
         self.transmit_persisted_message(persisted)
     }
 
-    /// Durably record an isolated per-submission caption in `aizu_pending_submissions` (and
-    /// optionally clear `conversations.json["draft"]` + delete any `stale_submission_ids` from
-    /// prior failed restores) in ONE atomic SQLCipher savepoint BEFORE clearing the composer!
-    pub fn begin_submission_draft_with_stale(
+    /// Durably record an isolated per-submission caption + selected mention mappings in
+    /// `aizu_pending_submissions` (and optionally clear `conversations.json["draft"]` + delete any
+    /// `stale_submission_ids` from prior failed restores) in ONE atomic SQLCipher savepoint BEFORE
+    /// clearing the composer (Round 21 M11)!
+    pub fn begin_submission_draft_with_mentions_and_stale(
         &self,
         op_epoch: u64,
         conversation_id: &str,
         body: &str,
+        mentions: &[(String, String)],
         clear_convo_draft: bool,
         stale_submission_ids: &[String],
     ) -> Result<Option<String>, CoreError> {
@@ -545,9 +547,28 @@ impl NativeCore {
         if net.current_account_epoch() != op_epoch {
             return Err(core_err("Account changed before recording submission draft".into()));
         }
-        db.begin_submission_draft_with_stale(
+        db.begin_submission_draft_with_mentions_and_stale(
             conversation_id,
             body,
+            mentions,
+            clear_convo_draft,
+            stale_submission_ids,
+        )
+    }
+
+    pub fn begin_submission_draft_with_stale(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        body: &str,
+        clear_convo_draft: bool,
+        stale_submission_ids: &[String],
+    ) -> Result<Option<String>, CoreError> {
+        self.begin_submission_draft_with_mentions_and_stale(
+            op_epoch,
+            conversation_id,
+            body,
+            &[],
             clear_convo_draft,
             stale_submission_ids,
         )
@@ -831,11 +852,10 @@ impl NativeCore {
         // persistence so `NativeCore::shutdown()` never tears down the epoch/DB mid-encode!
         let finish_guard = taken.take_finish_guard();
         let cid = taken.conversation_id().to_owned();
-        let recording_owner_aci = db_arc
-            .lock()
-            .ok()
-            .and_then(|db| db.our_aci())
-            .map(|s| s.to_lowercase());
+        // Use the owner ACI captured at `start_recording` time (Round 21 C1) rather than reading
+        // `db.our_aci()` lazily here, so a finish worker waking after an account switch NEVER
+        // attributes Account A's voice note to Account B!
+        let recording_owner_aci = taken.owner_aci().map(ToOwned::to_owned);
         let is_same_owner_still_active = || -> bool {
             let Some(ref expected) = recording_owner_aci else {
                 return false;
@@ -855,6 +875,11 @@ impl NativeCore {
                 let owner = db
                     .our_aci()
                     .ok_or_else(|| "Not linked (missing local ACI)".to_owned())?;
+                if let Some(ref expected) = recording_owner_aci
+                    && !owner.eq_ignore_ascii_case(expected)
+                {
+                    return Err("Account switched before saving voice note draft".to_owned());
+                }
                 db.save_draft_voice_note(&owner, &cid, duration_ms, ogg_bytes)
                     .map_err(|e| e.to_string())
             };
@@ -1659,18 +1684,18 @@ impl NativeCore {
     }
 
     pub fn start_linking(&self) -> Result<WireLinkingState, CoreError> {
-        if let Ok(guard) = self.session.lock()
-            && let Some(sess) = guard.as_ref()
-        {
-            if sess.voice_notes.is_recording_active() {
-                return Err(core_err(
-                    "Finish or cancel the active voice recording before linking a device.".into(),
-                ));
+        let linking_guard = {
+            let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            if let Some(sess) = guard.as_ref() {
+                let lg = sess.voice_notes.try_begin_linking()?;
+                sess.voice_notes.stop_playback();
+                Some(lg)
+            } else {
+                None
             }
-            sess.voice_notes.stop_playback();
-        }
+        };
         let net = self.net()?;
-        Ok(net.start_qr_linking(self.rt.handle()))
+        Ok(net.start_qr_linking(self.rt.handle(), linking_guard))
     }
 
     pub fn cancel_linking(&self) -> Result<(), CoreError> {

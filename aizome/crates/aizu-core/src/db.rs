@@ -1833,15 +1833,16 @@ impl SignalDb {
                 );
                 CREATE TABLE IF NOT EXISTS aizu_unfetchable_long_messages (
                     message_id TEXT NOT NULL,
-                    edit_history_index INTEGER NOT NULL,
+                    att_sig TEXT NOT NULL,
                     owner_aci TEXT NOT NULL,
-                    PRIMARY KEY (message_id, edit_history_index)
+                    PRIMARY KEY (message_id, att_sig)
                 );
                 CREATE TABLE IF NOT EXISTS aizu_pending_submissions (
                     id TEXT PRIMARY KEY NOT NULL,
                     owner_aci TEXT NOT NULL,
                     conversation_id TEXT NOT NULL,
                     body TEXT NOT NULL,
+                    mentions_json TEXT NOT NULL DEFAULT '[]',
                     created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS aizu_draft_voice_notes (
@@ -1942,6 +1943,30 @@ impl SignalDb {
         if !ee_cols.contains("sync_outcomes_json") {
             let _ = self.conn.execute(
                 "ALTER TABLE aizu_early_edits ADD COLUMN sync_outcomes_json TEXT",
+                [],
+            );
+        }
+
+        // Upgrade `aizu_unfetchable_long_messages` from mutable `edit_history_index` to immutable
+        // attachment signature `att_sig` so inserting edits never cross-contaminates revisions (R21 M9).
+        let ulm_cols = table_columns(&self.conn, "aizu_unfetchable_long_messages");
+        if !ulm_cols.is_empty() && !ulm_cols.contains("att_sig") {
+            let _ = self.conn.execute_batch(
+                "DROP TABLE aizu_unfetchable_long_messages;
+                 CREATE TABLE aizu_unfetchable_long_messages (
+                     message_id TEXT NOT NULL,
+                     att_sig TEXT NOT NULL,
+                     owner_aci TEXT NOT NULL,
+                     PRIMARY KEY (message_id, att_sig)
+                 );",
+            );
+        }
+
+        // Upgrade existing `aizu_pending_submissions` tables to persist `mentions_json` (R21 M11).
+        let ps_cols = table_columns(&self.conn, "aizu_pending_submissions");
+        if !ps_cols.is_empty() && !ps_cols.contains("mentions_json") {
+            let _ = self.conn.execute(
+                "ALTER TABLE aizu_pending_submissions ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]'",
                 [],
             );
         }
@@ -3044,6 +3069,8 @@ impl SignalDb {
             let sql = format!(
                 "DELETE FROM aizu_pending_sync_transcripts
                  WHERE message_id NOT LIKE 'verified:%'
+                   AND message_id NOT LIKE 'delete:%'
+                   AND message_id NOT LIKE 'delete_remote:%'
                    AND (
                        message_id NOT IN (SELECT id FROM messages)
                        OR message_id IN (
@@ -3059,6 +3086,13 @@ impl SignalDb {
         if table_exists(&self.conn, "aizu_pending_body_attachments") {
             let _ = self.conn.execute(
                 "DELETE FROM aizu_pending_body_attachments
+                 WHERE message_id NOT IN (SELECT id FROM messages)",
+                [],
+            );
+        }
+        if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_unfetchable_long_messages
                  WHERE message_id NOT IN (SELECT id FROM messages)",
                 [],
             );
@@ -3123,12 +3157,15 @@ impl SignalDb {
                 "ma.attachmentType = 'long-message' AND COALESCE(ma.pending, 0) = 1".to_owned()
             };
             let unfetchable_filter = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
-                " AND NOT EXISTS (
-                    SELECT 1 FROM aizu_unfetchable_long_messages u
-                    WHERE u.message_id = ma.messageId AND u.edit_history_index = ma.editHistoryIndex
-                )"
+                let sig_expr = long_message_att_sig_sql(&ma_cols, "ma");
+                format!(
+                    " AND NOT EXISTS (
+                        SELECT 1 FROM aizu_unfetchable_long_messages u
+                        WHERE u.message_id = ma.messageId AND u.att_sig = ({sig_expr})
+                    )"
+                )
             } else {
-                ""
+                String::new()
             };
             let backfill_sql = format!(
                 "INSERT OR IGNORE INTO aizu_pending_body_attachments
@@ -3222,13 +3259,15 @@ impl SignalDb {
         );
     }
 
-    /// Atomically persist an in-flight submitted caption into its OWN unique row in
-    /// `aizu_pending_submissions`, optionally clear `conversations.json["draft"]`, AND delete any
-    /// superseded `stale_submission_ids` from prior failed restores — all inside ONE savepoint!
-    pub fn begin_submission_draft_with_stale(
+    /// Atomically persist an in-flight submitted caption + mention mappings into its OWN unique
+    /// row in `aizu_pending_submissions`, optionally clear `conversations.json["draft"]`, AND
+    /// delete any superseded `stale_submission_ids` from prior failed restores — all inside ONE
+    /// savepoint (Round 21 M11)!
+    pub fn begin_submission_draft_with_mentions_and_stale(
         &self,
         conversation_id: &str,
         body: &str,
+        mentions: &[(String, String)],
         clear_convo_draft: bool,
         stale_submission_ids: &[String],
     ) -> Result<Option<String>, CoreError> {
@@ -3240,6 +3279,13 @@ impl SignalDb {
         };
         let owner_norm = normalize_service_id(&owner_aci);
         let sub_id = (!body.trim().is_empty()).then(|| uuid::Uuid::new_v4().to_string());
+        let encoded_mentions: Vec<Value> = mentions
+            .iter()
+            .filter(|(n, a)| !n.is_empty() && !a.is_empty())
+            .map(|(n, a)| json!([n, a.to_lowercase()]))
+            .collect();
+        let mentions_json =
+            serde_json::to_string(&encoded_mentions).unwrap_or_else(|_| "[]".to_owned());
         self.in_savepoint("aizu_begin_submission_draft", || {
             for stale_id in stale_submission_ids {
                 if !stale_id.is_empty() {
@@ -3255,9 +3301,16 @@ impl SignalDb {
                 self.conn
                     .execute(
                         "INSERT INTO aizu_pending_submissions
-                         (id, owner_aci, conversation_id, body, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![sid, &owner_norm, conversation_id, body, now_ms() as i64],
+                         (id, owner_aci, conversation_id, body, mentions_json, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            sid,
+                            &owner_norm,
+                            conversation_id,
+                            body,
+                            &mentions_json,
+                            now_ms() as i64
+                        ],
                     )
                     .map_err(|e| core_err(format!("insert pending submission: {e}")))?;
             }
@@ -3267,6 +3320,22 @@ impl SignalDb {
             Ok(())
         })?;
         Ok(sub_id)
+    }
+
+    pub fn begin_submission_draft_with_stale(
+        &self,
+        conversation_id: &str,
+        body: &str,
+        clear_convo_draft: bool,
+        stale_submission_ids: &[String],
+    ) -> Result<Option<String>, CoreError> {
+        self.begin_submission_draft_with_mentions_and_stale(
+            conversation_id,
+            body,
+            &[],
+            clear_convo_draft,
+            stale_submission_ids,
+        )
     }
 
     pub fn begin_submission_draft(
@@ -3416,10 +3485,37 @@ impl SignalDb {
             .is_ok()
     }
 
-    /// Monotonic counter incremented on every local explicit verification change so an older
-    /// in-flight Storage Service manifest pull can NEVER overwrite a newer local change (R20 H1).
-    pub fn current_verify_seq(&self) -> u64 {
-        self.load_item_u64("aizuVerifySeq").unwrap_or(0)
+    /// Per-contact monotonic counter incremented on each local explicit verification change for
+    /// `service_id`, so verifying Bob NEVER blocks applying a remote Storage Service verification
+    /// update for Alice while still preventing stale pulls from overwriting Alice's own concurrent
+    /// local edit (Round 21 H3)!
+    pub fn contact_verify_seq(&self, service_id: &str) -> u64 {
+        let sid = normalize_service_id(service_id);
+        self.load_item_u64(&format!("aizuVerifySeq:{sid}")).unwrap_or(0)
+    }
+
+    /// Snapshot all per-contact `aizuVerifySeq:<sid>` counters before starting a Storage Service
+    /// manifest pull.
+    pub fn snapshot_contact_verify_seqs(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        if !table_exists(&self.conn, "items") {
+            return out;
+        }
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, json FROM items WHERE id LIKE 'aizuVerifySeq:%'")
+            && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (id, raw) in rows.flatten() {
+                if let Some(sid) = id.strip_prefix("aizuVerifySeq:")
+                    && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                    && let Some(n) = to_u64(v.get("value"))
+                {
+                    out.insert(normalize_service_id(sid), n);
+                }
+            }
+        }
+        out
     }
 
     /// Record Aizu's own Storage Service lookup hint (`aizuStorageIdHint`, `aizuStorageVersionHint`)
@@ -3479,10 +3575,10 @@ impl SignalDb {
         if self.read_only || remote_pk.is_empty() {
             return Ok(None);
         }
-        if self.current_verify_seq() != pull_start_verify_seq {
+        let sid = normalize_service_id(service_id);
+        if self.contact_verify_seq(&sid) != pull_start_verify_seq {
             return Ok(None);
         }
-        let sid = normalize_service_id(service_id);
         // Never let a remote Storage Service pull clobber a local verification change that is
         // still queued for upload in `aizu_pending_sync_transcripts` (Round 19 H2)!
         if self.has_pending_sync_transcript_for_message(&format!("verified:{sid}")) {
@@ -3586,32 +3682,50 @@ impl SignalDb {
             "DELETE FROM aizu_pending_submissions WHERE lower(owner_aci) != lower(?1)",
             [&owner_norm],
         );
-        let rows: Vec<(String, String, String)> = self
+        let rows: Vec<(String, String, String, String)> = self
             .conn
             .prepare(
-                "SELECT id, conversation_id, body FROM aizu_pending_submissions
+                "SELECT id, conversation_id, body, mentions_json FROM aizu_pending_submissions
                  WHERE lower(owner_aci) = lower(?1)
                  ORDER BY created_at ASC, rowid ASC",
             )
             .ok()
             .and_then(|mut stmt| {
-                stmt.query_map([&owner_norm], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .ok()
-                    .map(|it| it.flatten().collect())
+                stmt.query_map([&owner_norm], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3).unwrap_or_else(|_| "[]".into())))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
         if rows.is_empty() {
             return Ok(0);
         }
         let count = rows.len();
-        let mut by_convo: HashMap<String, Vec<String>> = HashMap::new();
-        for (_, cid, body) in &rows {
+        let mut by_convo: HashMap<String, (Vec<String>, Vec<(String, String)>)> = HashMap::new();
+        for (_, cid, body, mentions_json) in &rows {
             if !body.trim().is_empty() {
-                by_convo.entry(cid.clone()).or_default().push(body.clone());
+                let entry = by_convo.entry(cid.clone()).or_default();
+                entry.0.push(body.clone());
+                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(mentions_json) {
+                    for pair in arr {
+                        if let Some(a) = pair.as_array()
+                            && a.len() == 2
+                            && let (Some(name), Some(aci)) = (a[0].as_str(), a[1].as_str())
+                            && !name.is_empty()
+                            && !aci.is_empty()
+                        {
+                            let p = (name.to_owned(), aci.to_lowercase());
+                            if !entry.1.contains(&p) {
+                                entry.1.push(p);
+                            }
+                        }
+                    }
+                }
             }
         }
         self.in_savepoint("aizu_recover_pending_submissions", || {
-            for (cid, bodies) in by_convo {
+            for (cid, (bodies, mut merged_mentions)) in by_convo {
                 if let Some(raw) = self.get_conversation_raw(&cid) {
                     let existing = raw
                         .get("draft")
@@ -3621,12 +3735,28 @@ impl SignalDb {
                     let mut parts = bodies;
                     if !existing.is_empty() {
                         parts.push(existing.to_owned());
+                        // Preserve any `aizuDraftMentions` already stored on the newer draft!
+                        if let Some(arr) = raw.get("aizuDraftMentions").and_then(Value::as_array) {
+                            for pair in arr {
+                                if let Some(a) = pair.as_array()
+                                    && a.len() == 2
+                                    && let (Some(name), Some(aci)) = (a[0].as_str(), a[1].as_str())
+                                    && !name.is_empty()
+                                    && !aci.is_empty()
+                                {
+                                    let p = (name.to_owned(), aci.to_lowercase());
+                                    if !merged_mentions.contains(&p) {
+                                        merged_mentions.push(p);
+                                    }
+                                }
+                            }
+                        }
                     }
                     let merged = parts.join("\n");
-                    let _ = self.set_conversation_draft(&cid, &merged)?;
+                    let _ = self.set_conversation_draft_with_mentions(&cid, &merged, &merged_mentions)?;
                 }
             }
-            for (id, _, _) in &rows {
+            for (id, _, _, _) in &rows {
                 self.conn
                     .execute("DELETE FROM aizu_pending_submissions WHERE id = ?1", [id])
                     .map_err(|e| core_err(format!("delete recovered submission: {e}")))?;
@@ -4273,6 +4403,13 @@ impl SignalDb {
             if let Some(e) = e164
                 && !e.is_empty()
             {
+                // Match Desktop `ConversationController.preload.ts:107`: changing a contact's
+                // E.164 without an associated PNI MUST detach the old `pni` so a recycled number's
+                // PNI cannot route transcripts back into this conversation (Round 21 H4)!
+                let prev_e164 = m.get("e164").and_then(Value::as_str);
+                if prev_e164 != Some(e) {
+                    m.remove("pni");
+                }
                 m.insert("e164".into(), Value::String(e.to_owned()));
             }
             if let Some(n) = name
@@ -4283,13 +4420,12 @@ impl SignalDb {
                 m.remove("name");
             }
             // Match Desktop `contactSync.preload.ts:87-105` + `conversations.preload.ts:5128-5141`:
-            // apply `expireTimer` ONLY during initial sync, unconditionally resetting stale local
-            // `expireTimerVersion` so same-account relinks after primary re-registration always
-            // adopt the primary's authoritative timer even if its version number reset (R20 H6)!
+            // apply `expireTimer` during initial sync EVEN when omitted (`None` -> `0`, R21 M5),
+            // unconditionally resetting stale local `expireTimerVersion` so same-account relinks
+            // always adopt the primary's authoritative timer (including disabled = 0)!
             let _ = is_new_convo;
-            if is_initial_sync
-                && let Some(t) = expire_timer
-            {
+            if is_initial_sync {
+                let t = expire_timer.unwrap_or(0);
                 let incoming_ver = expire_timer_version.unwrap_or(1);
                 m.insert("expireTimer".into(), json!(t));
                 m.insert("expireTimerVersion".into(), json!(incoming_ver));
@@ -4345,6 +4481,13 @@ impl SignalDb {
                 {
                     stale_m.remove("serviceId");
                 }
+                if stale_m
+                    .get("serviceId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_uppercase().starts_with("PNI:"))
+                {
+                    stale_m.remove("serviceId");
+                }
                 self.upsert_conversation_raw(stale_cid, &stale_obj)?;
             }
             self.upsert_conversation_raw(&cid, &obj)?;
@@ -4359,18 +4502,18 @@ impl SignalDb {
     /// `systemFamilyName` / `systemFullName` here — those fields are owned by Storage Service
     /// (`storageRecordOps.preload.ts:1722`) and a complete contact sync legitimately omits
     /// contacts whose profile sharing is disabled (Round 19 M6)!
+    /// Propagates any SQL write error so callers roll back the contacts sync savepoint instead of
+    /// advancing `synced_at` after a failed cleanup (Round 21 M4).
     pub fn clear_omitted_contact_sync_names(
         &self,
         seen_cids: &HashSet<String>,
         our_aci: &str,
-    ) -> Vec<WireConversation> {
+    ) -> Result<Vec<WireConversation>, CoreError> {
         if self.read_only {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let our_norm = normalize_service_id(our_aci);
-        let Ok(idx) = ConvoIndex::load(&self.conn, Some(&our_norm)) else {
-            return Vec::new();
-        };
+        let idx = ConvoIndex::load(&self.conn, Some(&our_norm))?;
         let mut updated = Vec::new();
         for (cid, raw) in idx.by_id {
             if seen_cids.contains(&cid) {
@@ -4397,13 +4540,12 @@ impl SignalDb {
                 obj.remove("name");
                 obj.remove("inbox_position");
             }
-            if self.upsert_conversation_raw(&cid, &next).is_ok()
-                && let Ok(w) = self.get_conversation(&cid, false)
-            {
+            self.upsert_conversation_raw(&cid, &next)?;
+            if let Ok(w) = self.get_conversation(&cid, false) {
                 updated.push(w);
             }
         }
-        updated
+        Ok(updated)
     }
 
     pub fn set_blocked_status(&self, conversation_id: &str, blocked: bool) -> Result<Option<WireConversation>, CoreError> {
@@ -5346,8 +5488,9 @@ impl SignalDb {
             ins_cols.push("members");
             ins_vals.push(opt_str_val(members_col.as_deref()));
         }
-        // Populate Desktop's indexed `serviceId`, `e164`, and `groupId` SQL columns when present
-        // (matching `ts/sql/Server.node.ts:2027-2045`) so fast SQL lookups hit indexes immediately!
+        // Populate Desktop's indexed `serviceId`, `e164`, and `groupId` SQL columns directly (NO
+        // `COALESCE`! Round 21 H4: removing `serviceId`/`e164`/`groupId` from JSON MUST clear the
+        // indexed SQL column to NULL so displaced recycled phone/PNI rows are never matched first!).
         if self.convo_cols.contains("serviceId") {
             let sid_col = val
                 .get("serviceId")
@@ -5356,9 +5499,21 @@ impl SignalDb {
                 .filter(|s| !s.is_empty())
                 .map(normalize_service_id);
             upd_vals.push(opt_str_val(sid_col.as_deref()));
-            set_cols.push(format!("serviceId = COALESCE(?{}, serviceId)", upd_vals.len()));
+            set_cols.push(format!("serviceId = ?{}", upd_vals.len()));
             ins_cols.push("serviceId");
             ins_vals.push(opt_str_val(sid_col.as_deref()));
+        }
+        if self.convo_cols.contains("uuid") {
+            let uuid_col = val
+                .get("uuid")
+                .or_else(|| val.get("serviceId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(normalize_service_id);
+            upd_vals.push(opt_str_val(uuid_col.as_deref()));
+            set_cols.push(format!("uuid = ?{}", upd_vals.len()));
+            ins_cols.push("uuid");
+            ins_vals.push(opt_str_val(uuid_col.as_deref()));
         }
         if self.convo_cols.contains("e164") {
             let e164_col = val
@@ -5366,7 +5521,7 @@ impl SignalDb {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
             upd_vals.push(opt_str_val(e164_col));
-            set_cols.push(format!("e164 = COALESCE(?{}, e164)", upd_vals.len()));
+            set_cols.push(format!("e164 = ?{}", upd_vals.len()));
             ins_cols.push("e164");
             ins_vals.push(opt_str_val(e164_col));
         }
@@ -5376,7 +5531,7 @@ impl SignalDb {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
             upd_vals.push(opt_str_val(gid_col));
-            set_cols.push(format!("groupId = COALESCE(?{}, groupId)", upd_vals.len()));
+            set_cols.push(format!("groupId = ?{}", upd_vals.len()));
             ins_cols.push("groupId");
             ins_vals.push(opt_str_val(gid_col));
         }
@@ -5941,39 +6096,48 @@ impl SignalDb {
             .optional()
             .ok()
             .flatten();
-        let preview = latest_id
+        let (preview, preview_ranges) = latest_id
             .and_then(|mid| self.get_message_raw(&mid))
             .map(|msg| {
                 if msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
                     || msg.get("isErased").and_then(Value::as_bool).unwrap_or(false)
                 {
-                    String::new()
+                    (String::new(), None)
                 } else if is_view_once_message_json(&msg) {
-                    "View-once media".to_owned()
+                    ("View-once media".to_owned(), None)
                 } else if let Some(b) = msg.get("body").and_then(Value::as_str)
                     && !b.is_empty()
                 {
-                    b.to_owned()
+                    let br = msg
+                        .get("bodyRanges")
+                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        .cloned();
+                    (b.to_owned(), br)
                 } else if msg.get("sticker").is_some_and(|v| !v.is_null()) {
-                    "Sticker".to_owned()
+                    ("Sticker".to_owned(), None)
                 } else if msg
                     .get("contact")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
                 {
-                    "Contact".to_owned()
+                    ("Contact".to_owned(), None)
                 } else if !self.load_message_attachments_json(
                     msg.get("id").and_then(Value::as_str).unwrap_or(""),
                     &msg,
                 ).is_empty()
                 {
-                    "Attachment".to_owned()
+                    ("Attachment".to_owned(), None)
                 } else {
-                    String::new()
+                    (String::new(), None)
                 }
             })
             .unwrap_or_default();
         obj.insert("lastMessage".into(), Value::String(preview));
+        if let Some(br) = preview_ranges {
+            obj.insert("lastMessageBodyRanges".into(), br);
+        } else {
+            obj.remove("lastMessageBodyRanges");
+        }
         let _ = self.upsert_conversation_raw(cid, &convo);
     }
 
@@ -6512,17 +6676,35 @@ impl SignalDb {
         };
         let path_col = if cols.contains("path") { "path" } else { "NULL" };
         let cdn_id_col = if cols.contains("cdnId") { "cdnId" } else { "NULL" };
-        let unfetchable_filter = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
-            " AND NOT EXISTS (
-                SELECT 1 FROM aizu_unfetchable_long_messages u
-                WHERE u.message_id = message_attachments.messageId
-                  AND u.edit_history_index = message_attachments.editHistoryIndex
-            )"
+        let local_key_col = if cols.contains("localKey") {
+            "localKey"
         } else {
-            ""
+            "NULL"
+        };
+        let version_col = if cols.contains("version") {
+            "version"
+        } else {
+            "NULL"
+        };
+        let local_backup_col = if cols.contains("localBackupPath") {
+            "localBackupPath"
+        } else {
+            "NULL"
+        };
+        let unfetchable_filter = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            let sig_expr = long_message_att_sig_sql(&cols, "message_attachments");
+            format!(
+                " AND NOT EXISTS (
+                    SELECT 1 FROM aizu_unfetchable_long_messages u
+                    WHERE u.message_id = message_attachments.messageId
+                      AND u.att_sig = ({sig_expr})
+                )"
+            )
+        } else {
+            String::new()
         };
         let sql = format!(
-            "SELECT editHistoryIndex, contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}, {path_col}, {cdn_id_col}
+            "SELECT editHistoryIndex, contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}, {path_col}, {cdn_id_col}, {local_key_col}, {version_col}, {local_backup_col}
              FROM message_attachments
              WHERE messageId = ?1 AND attachmentType = 'long-message'{unfetchable_filter}
              ORDER BY editHistoryIndex ASC, orderInMessage ASC"
@@ -6539,6 +6721,9 @@ impl SignalDb {
                 let cdn_num: Option<i64> = r.get(7)?;
                 let path: Option<String> = r.get(8)?;
                 let cdn_id: Option<String> = r.get(9)?;
+                let local_key: Option<String> = r.get(10)?;
+                let version: Option<i64> = r.get(11)?;
+                let local_backup_path: Option<String> = r.get(12)?;
                 // Desktop queues undownloaded `long-message` rows BEFORE `AttachmentDownloadManager`
                 // sets `pending = 1`, so treat any row with empty `path` and a CDN key/id as pending!
                 let is_undownloaded = pending.unwrap_or(0) != 0
@@ -6556,6 +6741,9 @@ impl SignalDb {
                         "cdnId": cdn_id,
                         "cdnNumber": cdn_num.map(|n| n.max(0) as u32).unwrap_or(0),
                         "path": path,
+                        "localKey": local_key,
+                        "version": version.map(|v| v.max(0) as u32),
+                        "localBackupPath": local_backup_path,
                         "pending": is_undownloaded,
                     }),
                 ))
@@ -6594,6 +6782,7 @@ impl SignalDb {
         if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
             return;
         }
+        let sig_expr = long_message_att_sig_sql(&cols, "message_attachments");
         if !hydrated {
             let mut backup_preds: Vec<&str> = Vec::new();
             if cols.contains("backupMediaName") {
@@ -6613,40 +6802,69 @@ impl SignalDb {
             }
             if !backup_preds.is_empty() {
                 let check_sql = format!(
-                    "SELECT 1 FROM message_attachments
+                    "SELECT ({sig_expr}) FROM message_attachments
                      WHERE messageId = ?1 AND editHistoryIndex = ?2 AND attachmentType = 'long-message'
-                       AND ({})
-                     LIMIT 1",
+                       AND ({})",
                     backup_preds.join(" OR ")
                 );
-                let has_backup_locator = self
+                let backup_sigs: Vec<String> = self
                     .conn
-                    .query_row(&check_sql, params![message_id, edit_history_index], |_| Ok(()))
-                    .is_ok();
-                if has_backup_locator {
+                    .prepare(&check_sql)
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_map(params![message_id, edit_history_index], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                    })
+                    .unwrap_or_default();
+                if !backup_sigs.is_empty() {
                     if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
-                        let _ = self.conn.execute(
-                            "INSERT OR IGNORE INTO aizu_unfetchable_long_messages
-                             (message_id, edit_history_index, owner_aci)
-                             VALUES (?1, ?2, ?3)",
-                            params![message_id, edit_history_index, normalize_service_id(owner_aci)],
-                        );
+                        let owner_norm = normalize_service_id(owner_aci);
+                        for sig in backup_sigs {
+                            let _ = self.conn.execute(
+                                "INSERT OR IGNORE INTO aizu_unfetchable_long_messages
+                                 (message_id, att_sig, owner_aci)
+                                 VALUES (?1, ?2, ?3)",
+                                params![message_id, &sig, &owner_norm],
+                            );
+                        }
                     }
                     return;
                 }
             }
         }
+        let existing_sigs: Vec<String> = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            let sig_q = format!(
+                "SELECT ({sig_expr}) FROM message_attachments
+                 WHERE messageId = ?1 AND editHistoryIndex = ?2 AND attachmentType = 'long-message'"
+            );
+            self.conn
+                .prepare(&sig_q)
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![message_id, edit_history_index], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let _ = self.conn.execute(
             "DELETE FROM message_attachments
              WHERE messageId = ?1 AND editHistoryIndex = ?2 AND attachmentType = 'long-message'",
             params![message_id, edit_history_index],
         );
         if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
-            let _ = self.conn.execute(
-                "DELETE FROM aizu_unfetchable_long_messages
-                 WHERE message_id = ?1 AND edit_history_index = ?2",
-                params![message_id, edit_history_index],
-            );
+            for sig in existing_sigs {
+                let _ = self.conn.execute(
+                    "DELETE FROM aizu_unfetchable_long_messages
+                     WHERE message_id = ?1 AND att_sig = ?2",
+                    params![message_id, &sig],
+                );
+            }
         }
     }
 
@@ -6656,6 +6874,83 @@ impl SignalDb {
     pub fn load_root_long_message_attachment_json(&self, message_id: &str) -> Option<Value> {
         self.load_all_long_message_attachments_json(message_id)
             .remove(&-1)
+    }
+
+    /// Load the normalized root `long-message` row WITHOUT excluding `aizu_unfetchable_long_messages`,
+    /// returning `(json, is_marked_unfetchable)` so `forward_message` can still recover full text
+    /// from `path`/`localBackupPath` or reject forwarding an unhydrated truncated prefix (R21 M8)!
+    pub fn load_root_long_message_attachment_for_forward(
+        &self,
+        message_id: &str,
+    ) -> Option<(Value, bool)> {
+        if !self.has_message_attachments || !table_exists(&self.conn, "message_attachments") {
+            return None;
+        }
+        let cols = table_columns(&self.conn, "message_attachments");
+        if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
+            return None;
+        }
+        let col_or_null = |name: &'static str| -> &'static str {
+            if cols.contains(name) { name } else { "NULL" }
+        };
+        let unfetchable_expr = if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            let sig_expr = long_message_att_sig_sql(&cols, "message_attachments");
+            format!(
+                "EXISTS (SELECT 1 FROM aizu_unfetchable_long_messages u WHERE u.message_id = message_attachments.messageId AND u.att_sig = ({sig_expr}))"
+            )
+        } else {
+            "0".to_owned()
+        };
+        let sql = format!(
+            "SELECT contentType, size, key, digest, pending, {cdn_key}, {cdn_num}, {path}, {cdn_id}, {local_key}, {version}, {local_backup}, ({unfetchable_expr})
+             FROM message_attachments
+             WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'long-message'
+             ORDER BY orderInMessage ASC
+             LIMIT 1",
+            cdn_key = col_or_null("transitCdnKey"),
+            cdn_num = col_or_null("transitCdnNumber"),
+            path = col_or_null("path"),
+            cdn_id = col_or_null("cdnId"),
+            local_key = col_or_null("localKey"),
+            version = col_or_null("version"),
+            local_backup = col_or_null("localBackupPath"),
+        );
+        self.conn
+            .query_row(&sql, [message_id], |r| {
+                let ct: Option<String> = r.get(0)?;
+                let size: Option<i64> = r.get(1)?;
+                let key: Option<String> = r.get(2)?;
+                let digest: Option<String> = r.get(3)?;
+                let pending: Option<i64> = r.get(4)?;
+                let cdn_key: Option<String> = r.get(5)?;
+                let cdn_num: Option<i64> = r.get(6)?;
+                let path: Option<String> = r.get(7)?;
+                let cdn_id: Option<String> = r.get(8)?;
+                let local_key: Option<String> = r.get(9)?;
+                let version: Option<i64> = r.get(10)?;
+                let local_backup_path: Option<String> = r.get(11)?;
+                let unfetchable: i64 = r.get(12)?;
+                Ok((
+                    json!({
+                        "contentType": ct.unwrap_or_else(|| "text/x-signal-plain".into()),
+                        "size": size.map(|s| s.max(0) as u64),
+                        "key": key,
+                        "digest": digest,
+                        "cdnKey": cdn_key,
+                        "cdnId": cdn_id,
+                        "cdnNumber": cdn_num.map(|n| n.max(0) as u32).unwrap_or(0),
+                        "path": path,
+                        "localKey": local_key,
+                        "version": version.map(|v| v.max(0) as u32),
+                        "localBackupPath": local_backup_path,
+                        "pending": pending.unwrap_or(0) != 0,
+                    }),
+                    unfetchable != 0,
+                ))
+            })
+            .optional()
+            .ok()
+            .flatten()
     }
 
     /// Maintain normalized `message_attachments` `long-message` rows across edits (matching
@@ -6720,6 +7015,24 @@ impl SignalDb {
         preserve_reactions: bool,
         extra_attrs: &[(&str, Value)],
     ) -> Result<Option<WireMessage>, CoreError> {
+        let Some((updated, paths)) =
+            self.erase_message_contents_sql_only(message_id, preserve_reactions, extra_attrs)?
+        else {
+            return Ok(None);
+        };
+        self.unlink_erased_message_files(&paths, message_id);
+        Ok(Some(updated))
+    }
+
+    /// Perform ONLY the SQLite portion of `erase_message_contents` and return `(updated_msg, paths)`
+    /// WITHOUT touching the filesystem — so multi-step savepoints (such as Delete for Everyone,
+    /// Round 21 C2) NEVER unlink encrypted attachment blobs before the savepoint commits!
+    pub fn erase_message_contents_sql_only(
+        &self,
+        message_id: &str,
+        preserve_reactions: bool,
+        extra_attrs: &[(&str, Value)],
+    ) -> Result<Option<(WireMessage, HashSet<String>)>, CoreError> {
         const PRESERVE_KEYS: &[&str] = &[
             "id",
             "timestamp",
@@ -6807,13 +7120,18 @@ impl SignalDb {
                 && let Some(obj) = convo.as_object_mut()
             {
                 obj.insert("lastMessage".into(), Value::String(String::new()));
+                obj.remove("lastMessageBodyRanges");
                 let _ = self.upsert_conversation_raw(cid, &convo);
             }
         }
-        // Unlink ONLY after `messages` + `message_attachments` + `sendLogPayloads` have been cleared!
-        self.unlink_safe_attachment_paths(&paths, message_id);
+        Ok(Some((updated, paths)))
+    }
+
+    /// Unlink attachment blobs & temp media returned by `erase_message_contents_sql_only` AFTER the
+    /// enclosing SQLite transaction/savepoint has committed cleanly (Round 21 C2).
+    pub fn unlink_erased_message_files(&self, paths: &HashSet<String>, message_id: &str) {
+        self.unlink_safe_attachment_paths(paths, message_id);
         self.unlink_temp_media_for_message(message_id);
-        Ok(Some(updated))
     }
 
     fn delete_send_log_for_message(&self, message_id: &str) {
@@ -6831,6 +7149,12 @@ impl SignalDb {
         if table_exists(&self.conn, "aizu_pending_body_attachments") {
             let _ = self.conn.execute(
                 "DELETE FROM aizu_pending_body_attachments WHERE message_id = ?1",
+                [message_id],
+            );
+        }
+        if table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_unfetchable_long_messages WHERE message_id = ?1",
                 [message_id],
             );
         }
@@ -7936,30 +8260,39 @@ impl SignalDb {
             if ts >= prev_active {
                 obj.insert("active_at".into(), json!(ts));
                 obj.insert("timestamp".into(), json!(ts));
-                let preview = if msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
+                let (preview, preview_ranges) = if msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
                     || msg.get("isErased").and_then(Value::as_bool).unwrap_or(false)
                 {
-                    String::new()
+                    (String::new(), None)
                 } else if is_view_once_message_json(msg) {
-                    "View-once media".to_owned()
+                    ("View-once media".to_owned(), None)
                 } else if let Some(b) = body
                     && !b.is_empty()
                 {
-                    b.to_owned()
+                    let br = msg
+                        .get("bodyRanges")
+                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        .cloned();
+                    (b.to_owned(), br)
                 } else if msg.get("sticker").is_some_and(|v| !v.is_null()) {
-                    "Sticker".to_owned()
+                    ("Sticker".to_owned(), None)
                 } else if msg
                     .get("contact")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
                 {
-                    "Contact".to_owned()
+                    ("Contact".to_owned(), None)
                 } else if has_atts == 1 {
-                    "Attachment".to_owned()
+                    ("Attachment".to_owned(), None)
                 } else {
-                    String::new()
+                    (String::new(), None)
                 };
                 obj.insert("lastMessage".into(), Value::String(preview));
+                if let Some(br) = preview_ranges {
+                    obj.insert("lastMessageBodyRanges".into(), br);
+                } else {
+                    obj.remove("lastMessageBodyRanges");
+                }
                 if msg_type == Some("outgoing") {
                     obj.insert("lastMessageAuthor".into(), Value::String("You".into()));
                     if let Some(st) = compute_message_status_for_self(
@@ -9148,8 +9481,9 @@ impl SignalDb {
         });
         let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
         self.in_savepoint("aizu_set_verified_explicit", || {
-            let next_verify_seq = self.current_verify_seq().saturating_add(1);
-            self.put_item("aizuVerifySeq", &json!(next_verify_seq))?;
+            let seq_key = format!("aizuVerifySeq:{sid}");
+            let next_verify_seq = self.contact_verify_seq(&sid).saturating_add(1);
+            self.put_item(&seq_key, &json!(next_verify_seq))?;
             self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
             if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
                 && let Some(mut c) = self.get_conversation_raw(&cid)
@@ -10885,7 +11219,14 @@ fn serialize_conversation(attrs: &Value, idx: &ConvoIndex, include_members: bool
         is_note_to_self,
         is_message_request: attrs.get("messageRequest").and_then(Value::as_bool).unwrap_or(false),
         expire_timer: to_u64(attrs.get("expireTimer")).unwrap_or(0),
-        last_message: attrs.get("lastMessage").and_then(Value::as_str).map(ToOwned::to_owned),
+        last_message: attrs.get("lastMessage").and_then(Value::as_str).map(|raw| {
+            let lm_ranges = parse_wire_body_ranges_json(attrs.get("lastMessageBodyRanges"), idx);
+            if lm_ranges.is_empty() {
+                raw.to_owned()
+            } else {
+                crate::rich_text::format_notification_body(raw, &lm_ranges)
+            }
+        }),
         last_message_timestamp: to_u64(attrs.get("timestamp")).or_else(|| to_u64(attrs.get("active_at"))),
         last_message_status: attrs.get("lastMessageStatus").and_then(Value::as_str).map(ToOwned::to_owned),
         last_message_author: attrs.get("lastMessageAuthor").and_then(Value::as_str).map(ToOwned::to_owned),
@@ -11091,6 +11432,13 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
             qc.map(resolve_conversation_title)
                 .unwrap_or_else(|| if qa.is_empty() { "Unknown".into() } else { qa.to_owned() })
         };
+        let raw_q_text = q.get("text").and_then(Value::as_str).unwrap_or("");
+        let q_ranges = parse_wire_body_ranges_json(q.get("bodyRanges"), idx);
+        let q_text = if q_ranges.is_empty() {
+            raw_q_text.to_owned()
+        } else {
+            crate::rich_text::format_notification_body(raw_q_text, &q_ranges)
+        };
         Some(WireQuote {
             id: to_u64(q.get("id")).unwrap_or(0),
             author_id: qc
@@ -11099,7 +11447,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
                 .unwrap_or(qa)
                 .to_owned(),
             author_name: qname,
-            text: q.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+            text: q_text,
             has_attachment: q.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
             referenced_message_not_found: q
                 .get("referencedMessageNotFound")
@@ -11127,58 +11475,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         .unwrap_or(0);
     let received_at = to_u64(msg.get("received_at")).unwrap_or(timestamp);
 
-    let body_ranges: Vec<WireBodyRange> = msg
-        .get("bodyRanges")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            let start = to_u32(r.get("start")).unwrap_or(0);
-            let length = to_u32(r.get("length")).filter(|&l| l > 0)?;
-            if let Some(aci) = r.get("mentionAci").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                let name = if idx.is_self_id(aci) {
-                    "You".to_owned()
-                } else {
-                    idx.lookup(aci)
-                        .map(resolve_conversation_title)
-                        .unwrap_or_else(|| aci.to_owned())
-                };
-                return Some(WireBodyRange {
-                    start,
-                    length,
-                    kind: BodyRangeKind::Mention,
-                    mention_aci: Some(aci.to_lowercase()),
-                    mention_name: Some(name),
-                });
-            }
-            let style_kind = match r.get("style") {
-                Some(Value::Number(n)) => match n.as_u64() {
-                    Some(1) => Some(BodyRangeKind::Bold),
-                    Some(2) => Some(BodyRangeKind::Italic),
-                    Some(3) => Some(BodyRangeKind::Spoiler),
-                    Some(4) => Some(BodyRangeKind::Strikethrough),
-                    Some(5) => Some(BodyRangeKind::Monospace),
-                    _ => None,
-                },
-                Some(Value::String(s)) => match s.to_ascii_uppercase().as_str() {
-                    "BOLD" => Some(BodyRangeKind::Bold),
-                    "ITALIC" => Some(BodyRangeKind::Italic),
-                    "SPOILER" => Some(BodyRangeKind::Spoiler),
-                    "STRIKETHROUGH" => Some(BodyRangeKind::Strikethrough),
-                    "MONOSPACE" => Some(BodyRangeKind::Monospace),
-                    _ => None,
-                },
-                _ => None,
-            }?;
-            Some(WireBodyRange {
-                start,
-                length,
-                kind: style_kind,
-                mention_aci: None,
-                mention_name: None,
-            })
-        })
-        .collect();
+    let body_ranges: Vec<WireBodyRange> = parse_wire_body_ranges_json(msg.get("bodyRanges"), idx);
 
     WireMessage {
         id,
@@ -11460,6 +11757,80 @@ pub fn decode_fixed_bytes<const N: usize>(v: &Value) -> Option<[u8; N]> {
         return Some(arr);
     }
     None
+}
+
+/// Compute an immutable SQL expression identifying a `message_attachments` `long-message` row
+/// across `editHistoryIndex` shifts when edits are inserted (Round 21 M9).
+fn long_message_att_sig_sql(cols: &HashSet<String>, alias: &str) -> String {
+    let col_or_empty = |name: &str| {
+        if cols.contains(name) {
+            format!("COALESCE(CAST({alias}.{name} AS TEXT), '')")
+        } else {
+            "''".to_owned()
+        }
+    };
+    format!(
+        "{} || '|' || {} || '|' || {} || '|' || {} || '|' || {} || '|' || {}",
+        col_or_empty("transitCdnKey"),
+        col_or_empty("cdnId"),
+        col_or_empty("key"),
+        col_or_empty("digest"),
+        col_or_empty("plaintextHash"),
+        col_or_empty("backupMediaName"),
+    )
+}
+
+fn parse_wire_body_ranges_json(val: Option<&Value>, idx: &ConvoIndex) -> Vec<WireBodyRange> {
+    val.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let start = to_u32(r.get("start")).unwrap_or(0);
+            let length = to_u32(r.get("length")).filter(|&l| l > 0)?;
+            if let Some(aci) = r.get("mentionAci").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let name = if idx.is_self_id(aci) {
+                    "You".to_owned()
+                } else {
+                    idx.lookup(aci)
+                        .map(resolve_conversation_title)
+                        .unwrap_or_else(|| aci.to_owned())
+                };
+                return Some(WireBodyRange {
+                    start,
+                    length,
+                    kind: BodyRangeKind::Mention,
+                    mention_aci: Some(aci.to_lowercase()),
+                    mention_name: Some(name),
+                });
+            }
+            let style_kind = match r.get("style") {
+                Some(Value::Number(n)) => match n.as_u64() {
+                    Some(1) => Some(BodyRangeKind::Bold),
+                    Some(2) => Some(BodyRangeKind::Italic),
+                    Some(3) => Some(BodyRangeKind::Spoiler),
+                    Some(4) => Some(BodyRangeKind::Strikethrough),
+                    Some(5) => Some(BodyRangeKind::Monospace),
+                    _ => None,
+                },
+                Some(Value::String(s)) => match s.to_ascii_uppercase().as_str() {
+                    "BOLD" => Some(BodyRangeKind::Bold),
+                    "ITALIC" => Some(BodyRangeKind::Italic),
+                    "SPOILER" => Some(BodyRangeKind::Spoiler),
+                    "STRIKETHROUGH" => Some(BodyRangeKind::Strikethrough),
+                    "MONOSPACE" => Some(BodyRangeKind::Monospace),
+                    _ => None,
+                },
+                _ => None,
+            }?;
+            Some(WireBodyRange {
+                start,
+                length,
+                kind: style_kind,
+                mention_aci: None,
+                mention_name: None,
+            })
+        })
+        .collect()
 }
 
 fn to_u64(v: Option<&Value>) -> Option<u64> {
@@ -13934,7 +14305,7 @@ mod tests {
             Some(true),
             "pre-existing Desktop needsStorageServiceSync must NOT be cleared by Aizu verify upload"
         );
-        let m8_seq = db_idx.current_verify_seq();
+        let m8_seq = db_idx.contact_verify_seq(m8_peer);
         let cleared_convo = db_idx
             .apply_contact_verification_from_storage_service(
                 m8_peer,
@@ -13986,7 +14357,9 @@ mod tests {
             "delayed non-initial contact sync must NOT lengthen an existing disappearing timer"
         );
         // Complete contact sync omitting h8_peer clears its address-book name!
-        let cleared_h8 = db_idx.clear_omitted_contact_sync_names(&HashSet::new(), our_aci);
+        let cleared_h8 = db_idx
+            .clear_omitted_contact_sync_names(&HashSet::new(), our_aci)
+            .unwrap();
         assert!(cleared_h8.iter().any(|c| c.id == h8_cid));
         assert!(
             db_idx.get_conversation_raw(&h8_cid).unwrap().get("name").is_none(),

@@ -1464,14 +1464,14 @@ impl SignalNet {
         op_epoch: u64,
     ) -> Result<(), CoreError> {
         let _storage_guard = self.storage_sync_lock.lock().await;
-        let key_and_seq = {
+        let key_and_seqs = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed before Storage Service sync".into()));
             }
-            Self::load_storage_service_key(&db).map(|sk| (sk, db.current_verify_seq()))
+            Self::load_storage_service_key(&db).map(|sk| (sk, db.snapshot_contact_verify_seqs()))
         };
-        let Some((storage_key, pull_start_verify_seq)) = key_and_seq else {
+        let Some((storage_key, pull_start_seqs)) = key_and_seqs else {
             self.maybe_request_keys_sync(creds, op_epoch).await;
             return Err(core_err(
                 "Missing storage key; requested Keys sync from primary device".into(),
@@ -1617,13 +1617,14 @@ impl SignalNet {
                 return Ok(());
             }
             for (aci, pk, ver, sid_b64) in parsed_contacts {
+                let contact_start_seq = pull_start_seqs.get(&aci).copied().unwrap_or(0);
                 match db.apply_contact_verification_from_storage_service(
                     &aci,
                     &pk,
                     ver,
                     &sid_b64,
                     outer_manifest.version,
-                    pull_start_verify_seq,
+                    contact_start_seq,
                 ) {
                     Ok(Some(convo)) => updated_convos.push(convo),
                     Ok(None) => {}
@@ -4262,12 +4263,17 @@ impl SignalNet {
 
         let quote_val = dm.quote.map(|q| {
             let qa = extract_service_id(q.author_aci.as_deref(), q.author_aci_binary.as_deref());
-            json!({
+            let q_ranges = proto_body_ranges_to_json(&q.body_ranges);
+            let mut qv = json!({
                 "id": q.id.unwrap_or(0),
                 "authorAci": qa,
                 "text": q.text.unwrap_or_default(),
                 "attachments": [],
-            })
+            });
+            if !q_ranges.is_empty() {
+                qv["bodyRanges"] = Value::Array(q_ranges);
+            }
+            qv
         });
 
         let preview_val: Vec<Value> = proto_previews_to_json(dm.preview);
@@ -5696,7 +5702,16 @@ impl SignalNet {
                             if self.current_account_epoch() != account_epoch {
                                 return false;
                             }
-                            let entries = parse_contacts_sync_stream(&bytes);
+                            let entries = match parse_contacts_sync_stream(&bytes) {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    // Match Desktop `DelimitedStream.node.ts:129` (Round 21 M7):
+                                    // NEVER apply a truncated prefix of a contacts sync blob,
+                                    // trigger omitted-contact cleanup, or advance `synced_at`!
+                                    log::warn!("SyncMessage::Contacts malformed stream (skipping): {e}");
+                                    return true;
+                                }
+                            };
                             let att_root = self
                                 .db
                                 .lock()
@@ -5709,23 +5724,40 @@ impl SignalNet {
                                 return false;
                             };
 
-                            // Write avatar blobs to disk OUTSIDE self.db.lock() so we never stall DB readers.
-                            let staged: Vec<_> = entries
-                                .into_iter()
-                                .map(|entry| {
-                                    let av = entry.avatar_bytes.as_deref().and_then(|raw| {
-                                        write_local_attachment(&att_root, raw)
-                                            .ok()
-                                            .map(|(rel, lk, _)| (rel, lk))
-                                    });
-                                    (entry.details, av)
-                                })
-                                .collect();
+                            // Write avatar blobs to disk OUTSIDE self.db.lock() so we never stall
+                            // DB readers. On ANY write error (e.g. disk full / read-only dir),
+                            // abort the batch and clean up staged avatars instead of treating the
+                            // failure as an avatar removal (Round 21 M6)!
+                            let mut staged = Vec::with_capacity(entries.len());
+                            let mut avatar_stage_err: Option<String> = None;
+                            for entry in entries {
+                                let av = match entry.avatar_bytes.as_deref() {
+                                    Some(raw) => match write_local_attachment(&att_root, raw) {
+                                        Ok((rel, lk, _)) => Some((rel, lk)),
+                                        Err(e) => {
+                                            avatar_stage_err = Some(e.to_string());
+                                            break;
+                                        }
+                                    },
+                                    None => None,
+                                };
+                                staged.push((entry.details, av));
+                            }
 
                             let mut updated = Vec::new();
                             let mut old_avatars = Vec::new();
                             let mut abandoned_avatars = Vec::new();
-                            if let Ok(db) = self.db.lock() {
+                            if let Some(err_str) = avatar_stage_err {
+                                log::warn!(
+                                    "SyncMessage::Contacts avatar staging failed (aborted and queued for retry): {err_str}"
+                                );
+                                for (_, av) in staged {
+                                    if let Some((rel, _)) = av {
+                                        abandoned_avatars.push(rel);
+                                    }
+                                }
+                                ack_ok = false;
+                            } else if let Ok(db) = self.db.lock() {
                                 // Fence account switches under DB lock so contacts/avatars from
                                 // account A can NEVER be written into account B's wiped DB!
                                 if self.current_account_epoch() != account_epoch {
@@ -5740,7 +5772,7 @@ impl SignalNet {
                                     // `synced_at` + `aizuAwaitingInitialContactSync` clearing inside
                                     // ONE atomic savepoint so a partial write error NEVER drops a
                                     // contact from `seen_cids`, clears its name, or acknowledges the
-                                    // envelope (Round 20 M4)!
+                                    // envelope (Round 20 M4 / Round 21 M4)!
                                     let batch_res = db.in_savepoint("aizu_apply_contacts_sync", || {
                                         let is_initial_sync = db.load_item_u64("synced_at").is_none()
                                             || db.get_setting_bool("aizuNeedsInitialSync", false)
@@ -5780,11 +5812,11 @@ impl SignalNet {
                                         }
                                         if is_complete_sync {
                                             let cleared = db
-                                                .clear_omitted_contact_sync_names(&seen_cids, &creds.aci);
+                                                .clear_omitted_contact_sync_names(&seen_cids, &creds.aci)?;
                                             batch_updated.extend(cleared);
                                         }
                                         db.put_item("synced_at", &json!(now_ms()))?;
-                                        let _ = db.remove_item("aizuAwaitingInitialContactSync");
+                                        db.remove_item("aizuAwaitingInitialContactSync")?;
                                         Ok((batch_updated, batch_old_avatars))
                                     });
                                     match batch_res {
@@ -6235,6 +6267,9 @@ impl SignalNet {
                                 db.put_item("aizuNeedsStorageSync", &json!(true))?;
                             } else {
                                 db.remove_item("masterKey")?;
+                                // Also clear any stale legacy `storageKey` so a keyless
+                                // `SyncMessage::Keys` does not leave an old key active (R21 M1)!
+                                db.remove_item("storageKey")?;
                             }
                             if let Some(mrbk_bytes) = mrbk {
                                 db.put_item("backupMediaRootKey", &json!(B64.encode(mrbk_bytes)))?;
@@ -6591,6 +6626,71 @@ impl SignalNet {
         if self.current_account_epoch() != op_epoch {
             return false;
         }
+        // Handle durable remote Delete-for-Everyone retries (`delete_remote:<target_ts>:<cid>`,
+        // Round 21 M3) queued when a multi-revision or group deletion partially succeeded before
+        // a transient disconnect! Re-sending `DataMessage::Delete` is idempotent across clients.
+        if let Some(rest) = message_id.strip_prefix("delete_remote:") {
+            let Some((_, target_cid)) = rest.split_once(':') else {
+                if let Ok(db) = self.db.lock()
+                    && self.current_account_epoch() == op_epoch
+                    && let Some(pid) = pending_id
+                {
+                    db.delete_pending_sync_transcript(pid);
+                }
+                return true;
+            };
+            let convo_opt = {
+                let Ok(db) = self.db.lock() else {
+                    return false;
+                };
+                if self.current_account_epoch() != op_epoch {
+                    return false;
+                }
+                if pending_id.is_some_and(|pid| !db.has_pending_sync_transcript(pid)) {
+                    return true;
+                }
+                match db.get_conversation_raw(target_cid) {
+                    Some(c) => Some(c),
+                    None => {
+                        if let Some(pid) = pending_id {
+                            db.delete_pending_sync_transcript(pid);
+                        }
+                        None
+                    }
+                }
+            };
+            let Some(convo_raw) = convo_opt else {
+                return true;
+            };
+            return match Box::pin(self.send_content_to_conversation(
+                creds,
+                target_cid,
+                &convo_raw,
+                sync_content,
+                timestamp,
+                false,
+                true,
+                ContentHint::Resendable,
+            ))
+            .await
+            {
+                Ok(_) => {
+                    if let Ok(db) = self.db.lock()
+                        && self.current_account_epoch() == op_epoch
+                        && let Some(pid) = pending_id
+                    {
+                        db.delete_pending_sync_transcript(pid);
+                    }
+                    true
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Remote Delete-for-Everyone retry failed for {target_cid} (retained for reconnect): {e}"
+                    );
+                    false
+                }
+            };
+        }
         // Handle durable Delete-for-Everyone linked-device syncs (`delete:<msg_id>:<target_ts>`,
         // Round 20 H5): the local message is ALREADY marked `deletedForEveryone = true`, so we
         // MUST NOT filter it out via `is_message_alive_for_media`! Deliver and remove on `Ok`.
@@ -6687,13 +6787,13 @@ impl SignalNet {
                 )
                 .await
             {
-                Ok(StorageVerifyUpload::Uploaded) | Ok(StorageVerifyUpload::NoManifest) => {}
-                Ok(StorageVerifyUpload::MissingKey) => {
-                    // Storage Service key is not installed yet (waiting for `SyncMessage::Keys`).
-                    // Retain the queued verification row without deleting it so it uploads as soon
-                    // as `SyncMessage::Keys` arrives (R19 M2)!
+                Ok(StorageVerifyUpload::Uploaded) => {}
+                Ok(StorageVerifyUpload::MissingKey) | Ok(StorageVerifyUpload::NoManifest) => {
+                    // Storage Service key or remote manifest is not available yet (Round 19 M2 /
+                    // Round 21 H9: Desktop drops legacy `SyncMessage::Verified` outright, so we
+                    // MUST NOT consume the queue row until Storage Service upload actually succeeds!).
                     log::debug!(
-                        "Storage Service contact verification upload deferred until storage key arrives"
+                        "Storage Service contact verification upload deferred until storage key and manifest are ready"
                     );
                     return false;
                 }
@@ -6765,7 +6865,10 @@ impl SignalNet {
                 sent.message = Some(dm);
             }
         }
-        match self.send_sync_content(creds, &effective_content, timestamp).await {
+        match self
+            .send_sync_content_guarded(creds, &effective_content, timestamp, false, Some(message_id))
+            .await
+        {
             Ok(()) => {
                 if let Ok(db) = self.db.lock()
                     && self.current_account_epoch() == op_epoch
@@ -6811,6 +6914,17 @@ impl SignalNet {
                 true
             }
             Err(e) => {
+                // If the message expired or was erased while waiting on `peer_send_lock` (R21 H2),
+                // drop its pending transcript row immediately so it does not stall the drain loop.
+                if let Ok(db) = self.db.lock()
+                    && self.current_account_epoch() == op_epoch
+                    && !db.is_outgoing_message_alive_for_send(message_id, now_ms())
+                {
+                    if let Some(pid) = pending_id {
+                        db.delete_pending_sync_transcript(pid);
+                    }
+                    return true;
+                }
                 log::warn!(
                     "send_sync_content failed for {} (retained in durable sync queue for reconnect): {e}",
                     if is_edit { "edit" } else { "message" }
@@ -6849,6 +6963,9 @@ impl SignalNet {
         if has_deferred_verified {
             self.maybe_request_keys_sync(&creds, op_epoch).await;
         }
+        let mut saw_deferred_verified = false;
+        let mut drained_non_verified = false;
+        let mut failed_non_verified = false;
         for row in rows {
             if self.current_account_epoch() != op_epoch {
                 break;
@@ -6856,6 +6973,7 @@ impl SignalNet {
             // Skip queued `verified:*` rows without deleting them (and without head-of-line
             // blocking regular Sent transcripts!) while waiting for `SyncMessage::Keys` (R19 M2).
             if row.message_id.starts_with("verified:") && !has_storage_key {
+                saw_deferred_verified = true;
                 continue;
             }
             let Ok(content) = Content::decode(row.content_bytes.as_slice()) else {
@@ -6879,9 +6997,52 @@ impl SignalNet {
                 .await
             {
                 if row.message_id.starts_with("verified:") {
+                    saw_deferred_verified = true;
                     continue;
                 }
+                failed_non_verified = true;
                 break;
+            }
+            if !row.message_id.starts_with("verified:") {
+                drained_non_verified = true;
+            }
+        }
+        // If `verified:*` rows were deferred (e.g. `NoManifest`, R21 H9) and filled the 16-row
+        // window, still drain non-verified Sent/Delete transcripts so they are never starved!
+        if saw_deferred_verified && !drained_non_verified && !failed_non_verified {
+            let non_v_rows = {
+                let Ok(db) = self.db.lock() else { return };
+                if self.current_account_epoch() != op_epoch {
+                    return;
+                }
+                db.list_pending_sync_transcripts(&creds.aci, 16, false)
+            };
+            for row in non_v_rows {
+                if self.current_account_epoch() != op_epoch {
+                    break;
+                }
+                let Ok(content) = Content::decode(row.content_bytes.as_slice()) else {
+                    if let Ok(db) = self.db.lock()
+                        && self.current_account_epoch() == op_epoch
+                    {
+                        db.delete_pending_sync_transcript(&row.id);
+                    }
+                    continue;
+                };
+                if !self
+                    .deliver_queued_sync_transcript(
+                        &creds,
+                        op_epoch,
+                        Some(&row.id),
+                        &row.message_id,
+                        row.timestamp,
+                        row.is_edit,
+                        &content,
+                    )
+                    .await
+                {
+                    break;
+                }
             }
         }
     }
@@ -7491,18 +7652,25 @@ impl SignalNet {
                         .to_owned()
                 };
                 let qtext = q.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
+                let q_proto_ranges = parse_body_ranges_json(q.get("bodyRanges"));
+                let q_db_ranges = proto_body_ranges_to_json(&q_proto_ranges);
                 proto_quote = Some(signalservice::data_message::Quote {
                     id: Some(qid),
                     author_aci: Some(qauthor.clone()),
                     text: Some(qtext.clone()),
+                    body_ranges: q_proto_ranges,
                     ..Default::default()
                 });
-                db_quote = Some(json!({
+                let mut qv = json!({
                     "id": qid,
                     "authorAci": qauthor,
                     "text": qtext,
                     "attachments": [],
-                }));
+                });
+                if !q_db_ranges.is_empty() {
+                    qv["bodyRanges"] = Value::Array(q_db_ranges);
+                }
+                db_quote = Some(qv);
             }
         }
 
@@ -7846,7 +8014,7 @@ impl SignalNet {
                 )),
                 ..Default::default()
             };
-            self.send_sync_content(&creds, &sync_content, timestamp)
+            self.send_sync_content_guarded(&creds, &sync_content, timestamp, false, Some(&msg_id))
                 .await
                 .map(|()| vec![(normalize_service_id(&creds.aci), false)])
                 .map_err(ConversationSendError::none)
@@ -8292,10 +8460,12 @@ impl SignalNet {
                     .and_then(Value::as_str)
                     .map(normalize_service_id);
                 let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
+                let qranges = parse_body_ranges_json(q.get("bodyRanges"));
                 Some(signalservice::data_message::Quote {
                     id: Some(qid),
                     author_aci: qa,
                     text: qtext,
+                    body_ranges: qranges,
                     ..Default::default()
                 })
             });
@@ -8609,7 +8779,10 @@ impl SignalNet {
                 )),
                 ..Default::default()
             };
-            match self.send_sync_content(&creds, &sync_content, now).await {
+            match self
+                .send_sync_content_guarded(&creds, &sync_content, now, false, Some(message_id))
+                .await
+            {
                 Ok(()) => {
                     delivered_outcomes_all.push((normalize_service_id(&creds.aci), false));
                 }
@@ -9035,8 +9208,10 @@ impl SignalNet {
         let recipients = extract_recipients(&convo_raw, &creds.aci);
         let sync_dest = if !is_group { recipients.first().cloned() } else { None };
         let mut sync_payloads: Vec<(u64, u64, Content)> = Vec::with_capacity(target_timestamps.len());
+        let mut failed_remote_deletes: Vec<(u64, u64, Content)> = Vec::new();
+        let mut any_remote_delivered = false;
         let mut last_del_ts = now;
-        for target_ts in target_timestamps {
+        for (idx, target_ts) in target_timestamps.into_iter().enumerate() {
             let del_ts = self.next_outgoing_timestamp();
             last_del_ts = del_ts;
             let del_dm = DataMessage {
@@ -9051,8 +9226,8 @@ impl SignalNet {
                 content: Some(signalservice::content::Content::DataMessage(del_dm.clone())),
                 ..Default::default()
             };
-            let _ = self
-                .send_content_to_conversation(
+            let send_res = self
+                .send_content_to_conversation_targeted(
                     &creds,
                     &cid,
                     &convo_raw,
@@ -9061,8 +9236,34 @@ impl SignalNet {
                     false,
                     true,
                     ContentHint::Resendable,
+                    None,
+                    None,
                 )
-                .await?;
+                .await;
+            match send_res {
+                Ok(_) => {
+                    any_remote_delivered = true;
+                }
+                Err(ce) => {
+                    if !ce.delivered.is_empty() {
+                        any_remote_delivered = true;
+                    }
+                    if idx == 0 && !any_remote_delivered {
+                        // Nothing has reached any recipient yet — return error cleanly without
+                        // erasing the local message.
+                        return Err(ce.error);
+                    }
+                    // At least one revision (or partial group audience) ALREADY received a Delete
+                    // proto (Round 21 M3): durably queue this remaining revision's Delete proto in
+                    // `aizu_pending_sync_transcripts` so reconnect completes retraction even after
+                    // the 24-hour UI window!
+                    log::warn!(
+                        "Partial Delete-for-Everyone revision {target_ts} failed (durably queued for reconnect retry): {}",
+                        ce.error
+                    );
+                    failed_remote_deletes.push((del_ts, target_ts, content));
+                }
+            }
             let sync_content = Content {
                 content: Some(signalservice::content::Content::SyncMessage(
                     signalservice::SyncMessage {
@@ -9082,18 +9283,18 @@ impl SignalNet {
             sync_payloads.push((del_ts, target_ts, sync_content));
         }
 
-        // Persist local erasure AND durable linked-device Delete syncs atomically inside ONE
-        // SQLCipher savepoint BEFORE awaiting `send_sync_content` so a transient disconnect during
-        // sync NEVER leaves the original visible on the sender's phone/other devices (Round 20 H5)!
+        // Persist local erasure AND durable linked-device / remaining-remote Delete jobs atomically
+        // inside ONE SQLCipher savepoint BEFORE touching the filesystem (Round 21 C2) or awaiting
+        // linked-device sync (Round 20 H5 / Round 21 M3)!
         let mut queued_syncs: Vec<(Option<String>, String, u64, Content)> = Vec::new();
         {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed while deleting message".into()));
             }
-            let updated_opt = db.in_savepoint("aizu_delete_for_everyone_atomic", || {
+            let (updated_opt, erased_paths) = db.in_savepoint("aizu_delete_for_everyone_atomic", || {
                 self.purge_sent_content_with_db(&db, message_id);
-                let updated = db.erase_message_contents(
+                let erased = db.erase_message_contents_sql_only(
                     message_id,
                     false,
                     &[
@@ -9101,6 +9302,21 @@ impl SignalNet {
                         ("deletedForEveryoneTimestamp", json!(last_del_ts)),
                     ],
                 )?;
+                let (updated, paths) = match erased {
+                    Some((u, p)) => (Some(u), p),
+                    None => (None, HashSet::new()),
+                };
+                for (del_ts, target_ts, remote_content) in &failed_remote_deletes {
+                    let remote_key = format!("delete_remote:{target_ts}:{cid}");
+                    let _ = db.record_pending_sync_transcript(
+                        &creds.aci,
+                        &remote_key,
+                        *del_ts,
+                        false,
+                        false,
+                        &remote_content.encode_to_vec(),
+                    )?;
+                }
                 for (del_ts, target_ts, sync_content) in sync_payloads {
                     let sync_key = format!("delete:{message_id}:{target_ts}");
                     let qid = db.record_pending_sync_transcript(
@@ -9113,14 +9329,21 @@ impl SignalNet {
                     )?;
                     queued_syncs.push((qid, sync_key, del_ts, sync_content));
                 }
-                Ok(updated)
+                Ok((updated, paths))
             })?;
+            // Unlink encrypted attachment blobs ONLY AFTER the savepoint has committed (R21 C2)!
+            if !erased_paths.is_empty() {
+                db.unlink_erased_message_files(&erased_paths, message_id);
+            }
             if let Some(updated) = updated_opt {
                 self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(updated));
                 if let Ok(c) = db.get_conversation(&cid, false) {
                     self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![c]));
                 }
             }
+        }
+        if !failed_remote_deletes.is_empty() {
+            self.pending_notify.notify_one();
         }
         for (qid, sync_key, del_ts, sync_content) in queued_syncs {
             let _ = self
@@ -10495,7 +10718,7 @@ impl SignalNet {
         source_message_id: &str,
         target_conversation_id: &str,
     ) -> Result<Option<WireMessage>, CoreError> {
-        let (body, proto_body_ranges, att_records, att_root) = {
+        let (mut body, proto_body_ranges, att_records, att_root, profile_dir, long_body_info) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             let msg = db
                 .get_message_raw(source_message_id)
@@ -10511,13 +10734,63 @@ impl SignalNet {
             // Read ALL attachments from normalized `message_attachments` first (with JSON fallback)
             // so Signal-Desktop-normalized messages never silently lose attachments on forward!
             let recs = db.get_all_attachment_records(source_message_id);
+            // Also check normalized root `long-message` row / `bodyAttachment` so forwarding a
+            // Desktop long message NEVER silently truncates to its inline prefix (Round 21 M8)!
+            let long_info = db
+                .load_root_long_message_attachment_for_forward(source_message_id)
+                .or_else(|| {
+                    msg.get("bodyAttachment")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .map(|v| (v, false))
+                });
             (
                 body,
                 proto_ranges,
                 recs,
                 db.profile_dir().join("attachments.noindex"),
+                db.profile_dir().to_path_buf(),
+                long_info,
             )
         };
+
+        if let Some((lb, is_unfetchable)) = long_body_info {
+            let local_key = lb.get("localKey").and_then(Value::as_str);
+            let version = lb.get("version").and_then(Value::as_u64).map(|v| v as u32);
+            let size_opt = lb
+                .get("size")
+                .and_then(Value::as_u64)
+                .filter(|&s| s > 0)
+                .map(|s| s as usize);
+            let mut local_full_text: Option<String> = None;
+            for (base, field) in [(&att_root, "path"), (&att_root, "localBackupPath"), (&profile_dir, "localBackupPath")] {
+                if let Some(rel) = lb.get(field).and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(full) = crate::crypto::safe_join_inside(base, rel)
+                    && full.is_file()
+                    && let Ok(raw) = crate::crypto::read_local_attachment(&full, local_key, version, size_opt)
+                    && raw.len() <= Self::MAX_LONG_BODY_BYTES
+                    && let Ok(text) = String::from_utf8(raw)
+                {
+                    local_full_text = Some(text);
+                    break;
+                }
+            }
+            if let Some(full_text) = local_full_text {
+                body = full_text;
+            } else if !is_unfetchable
+                && let Some(ptr) = json_to_attachment_pointer(&lb)
+            {
+                body = self
+                    .download_long_text_body(&ptr)
+                    .await
+                    .map_err(|(e, _)| core_err(format!("Failed to download full long message before forwarding: {e}")))?;
+            } else {
+                return Err(core_err(
+                    "Full long-message text is unavailable locally and cannot be forwarded without truncation"
+                        .into(),
+                ));
+            }
+        }
 
         let mut temp_files = Vec::new();
         let mut outbound_atts = Vec::new();
@@ -10736,10 +11009,12 @@ impl SignalNet {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
+                let qranges = parse_body_ranges_json(q.get("bodyRanges"));
                 Some(signalservice::data_message::Quote {
                     id: Some(qid),
                     author_aci: qauthor,
                     text: qtext,
+                    body_ranges: qranges,
                     ..Default::default()
                 })
             });
@@ -11140,7 +11415,7 @@ impl SignalNet {
                 )),
                 ..Default::default()
             };
-            self.send_sync_content(&creds, &sync_content, orig_timestamp)
+            self.send_sync_content_guarded(&creds, &sync_content, orig_timestamp, false, Some(message_id))
                 .await
                 .map(|()| vec![(normalize_service_id(&creds.aci), false)])
                 .map_err(ConversationSendError::none)
@@ -11278,8 +11553,45 @@ impl SignalNet {
             }
         }
 
+        // Match Signal-Desktop `send.preload.ts:262` + `sendNormalMessage.preload.ts:476` (R21 H5):
+        // for outgoing view-once messages whose recipient delivery succeeded, await linked-device
+        // `SyncMessage::Sent` BEFORE erasing local media! If sync fails transiently, keep the
+        // message unerased and retryable (while `sent_to` records the already-delivered peer so the
+        // next Retry skips re-sending to the recipient and retries ONLY the phone sync!).
+        let mut view_once_sync_completed = false;
+        let mut effective_err = safe_err.clone();
+        if is_view_once && !is_note_to_self && self.current_account_epoch() == op_epoch {
+            if let Some(ref sync_content) = deferred_sync_content {
+                match self
+                    .send_sync_content_guarded(
+                        &creds,
+                        sync_content,
+                        orig_timestamp,
+                        false,
+                        Some(message_id),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        view_once_sync_completed = true;
+                    }
+                    Err(e) => {
+                        log::warn!("send_sync_content before view-once erasure failed: {e}");
+                        if effective_err.is_none() {
+                            effective_err = Some(format!(
+                                "Delivered to recipient, but failed to sync to linked devices ({}) — click Retry to sync",
+                                sanitize_user_error(&e.to_string())
+                            ));
+                        }
+                    }
+                }
+            } else if safe_err.is_none() {
+                view_once_sync_completed = was_already_synced;
+            }
+        }
+
         // Persist finalized status + recipients + durable pending sync transcript atomically
-        // inside ONE SQLite savepoint BEFORE awaiting linked-device sync!
+        // inside ONE SQLite savepoint BEFORE awaiting linked-device sync (for non-view-once)!
         let deferred_sync_bytes = (!is_view_once)
             .then(|| deferred_sync_content.as_ref().map(|c| c.encode_to_vec()))
             .flatten();
@@ -11293,26 +11605,33 @@ impl SignalNet {
                 self.purge_sent_content_with_db(&db, message_id);
                 return Ok(None);
             }
-            let (w, qid) = db.in_savepoint("aizu_finalize_retry_atomic", || {
+            let (w, qid, erased_paths) = db.in_savepoint("aizu_finalize_retry_atomic", || {
                 let mut w = db.finalize_outgoing_message_send(
                     message_id,
-                    safe_err.is_none(),
-                    safe_err.as_deref(),
+                    effective_err.is_none(),
+                    effective_err.as_deref(),
                     &delivered_outcomes,
                     live_eligible_sids.as_ref(),
                     expire_timer,
                     now_after_send,
                 )?;
-                if is_note_to_self && send_err.is_none() {
+                if (is_note_to_self && send_err.is_none()) || view_once_sync_completed {
                     let _ = db.mark_message_synced(message_id);
                 }
-                // Erase outgoing view-once media locally once delivery succeeds (matching Desktop `sendNormalMessage`).
+                // Erase outgoing view-once media locally ONLY once BOTH recipient delivery AND
+                // linked-device sync succeeded (deferring file unlink until AFTER savepoint commit!).
+                let mut paths_to_unlink = HashSet::new();
                 if is_view_once
-                    && safe_err.is_none()
-                    && let Ok(Some(erased)) =
-                        db.erase_message_contents(message_id, true, &[("isViewOnce", json!(true))])
+                    && effective_err.is_none()
+                    && (is_note_to_self || view_once_sync_completed)
+                    && let Some((erased, paths)) = db.erase_message_contents_sql_only(
+                        message_id,
+                        true,
+                        &[("isViewOnce", json!(true))],
+                    )?
                 {
                     w = erased;
+                    paths_to_unlink = paths;
                 }
                 let qid = if let Some(ref sbytes) = deferred_sync_bytes
                     && db.is_message_alive_for_media(message_id, now_after_send)
@@ -11328,8 +11647,11 @@ impl SignalNet {
                 } else {
                     None
                 };
-                Ok((w, qid))
+                Ok((w, qid, paths_to_unlink))
             })?;
+            if !erased_paths.is_empty() {
+                db.unlink_erased_message_files(&erased_paths, message_id);
+            }
             self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(w));
             if let Ok(c) = db.get_conversation(&cid, false) {
                 self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![c]));
@@ -11338,33 +11660,20 @@ impl SignalNet {
             qid
         };
 
-        if let Some(sync_content) = deferred_sync_content
+        if !is_view_once
+            && let Some(sync_content) = deferred_sync_content
             && self.current_account_epoch() == op_epoch
         {
-            if is_view_once {
-                // Never persist view-once media pointers to `aizu_pending_sync_transcripts` after erasure.
-                match self.send_sync_content(&creds, &sync_content, orig_timestamp).await {
-                    Ok(()) => {
-                        if let Ok(db) = self.db.lock()
-                            && self.current_account_epoch() == op_epoch
-                        {
-                            let _ = db.mark_message_synced(message_id);
-                        }
-                    }
-                    Err(e) => log::warn!("send_sync_content after view-once retry failed: {e}"),
-                }
-            } else {
-                self.deliver_queued_sync_transcript(
-                    &creds,
-                    op_epoch,
-                    queued_sync_id.as_deref(),
-                    message_id,
-                    orig_timestamp,
-                    false,
-                    &sync_content,
-                )
-                .await;
-            }
+            self.deliver_queued_sync_transcript(
+                &creds,
+                op_epoch,
+                queued_sync_id.as_deref(),
+                message_id,
+                orig_timestamp,
+                false,
+                &sync_content,
+            )
+            .await;
         }
         Ok(None)
     }
@@ -11503,10 +11812,12 @@ impl SignalNet {
                     .and_then(Value::as_str)
                     .map(normalize_service_id);
                 let qtext = q.get("text").and_then(Value::as_str).map(ToOwned::to_owned);
+                let qranges = parse_body_ranges_json(q.get("bodyRanges"));
                 Some(signalservice::data_message::Quote {
                     id: Some(qid),
                     author_aci: qauthor,
                     text: qtext,
+                    body_ranges: qranges,
                     ..Default::default()
                 })
             });
@@ -11716,7 +12027,10 @@ impl SignalNet {
                 )),
                 ..Default::default()
             };
-            match self.send_sync_content(creds, &nts_sync, edit_ts).await {
+            match self
+                .send_sync_content_guarded(creds, &nts_sync, edit_ts, false, Some(message_id))
+                .await
+            {
                 Ok(()) => Ok(vec![(normalize_service_id(&creds.aci), false)]),
                 Err(e) => Err(ConversationSendError::none(e)),
             }
@@ -14852,6 +15166,18 @@ impl SignalNet {
         timestamp: u64,
         urgent: bool,
     ) -> Result<(), CoreError> {
+        self.send_sync_content_guarded(creds, content, timestamp, urgent, None)
+            .await
+    }
+
+    async fn send_sync_content_guarded(
+        &self,
+        creds: &AccountCredentials,
+        content: &Content,
+        timestamp: u64,
+        urgent: bool,
+        guard_message_id: Option<&str>,
+    ) -> Result<(), CoreError> {
         let send_epoch = self.current_account_epoch();
         let self_norm = normalize_service_id(&creds.aci);
         let send_lock = self.peer_send_lock(&self_norm);
@@ -14859,6 +15185,9 @@ impl SignalNet {
         if self.current_account_epoch() != send_epoch {
             return Err(core_err("Account changed while waiting to send sync message".into()));
         }
+        // Re-check message liveness AFTER acquiring `peer_send_lock` (Round 21 H2) so a
+        // disappearing or erased message can never transmit stale cloned content to linked devices!
+        self.ensure_guarded_message_alive(send_epoch, guard_message_id)?;
 
         let conn = self.require_auth_conn_for_creds(creds).await?;
         let self_sid = ServiceId::parse_from_service_id_string(&self_norm)
@@ -14905,6 +15234,8 @@ impl SignalNet {
             if self.current_account_epoch() != send_epoch {
                 return Err(core_err("Account changed before transmitting sync message".into()));
             }
+            // Final lock-held liveness check immediately before wire transmission (Round 21 H2)!
+            self.ensure_guarded_message_alive(send_epoch, guard_message_id)?;
             let ts = Timestamp::from_epoch_millis(timestamp);
             let res = conn
                 .as_typed(|c| Box::pin(async move { c.send_sync_message(ts, &messages, urgent).await }))
@@ -15531,7 +15862,11 @@ impl SignalNet {
     // QR Device Linking (ProvisioningChatConnection)
     // =========================================================================
 
-    pub fn start_qr_linking(self: &Arc<Self>, rt: &tokio::runtime::Handle) -> WireLinkingState {
+    pub fn start_qr_linking(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        linking_guard: Option<crate::voice_note::VoiceLinkingGuard>,
+    ) -> WireLinkingState {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         if let Ok(mut g) = self.link_cancel_tx.lock() {
             if let Some(prev) = g.replace(cancel_tx) {
@@ -15547,6 +15882,7 @@ impl SignalNet {
         (this.on_event)(CoreEvent::LinkingState(init_state.clone()));
 
         rt.spawn(async move {
+            let _linking_guard = linking_guard;
             let conn = match ProvisioningChatConnection::connect(&this.cm).await {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
@@ -17304,22 +17640,39 @@ fn parse_body_ranges_json(val: Option<&Value>) -> Vec<signalservice::BodyRange> 
     };
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
-        let Some(start) = entry.get("start").and_then(Value::as_u64).map(|v| v as u32) else {
+        // Match Signal-Desktop `processDataMessage.preload.ts:781` (Round 21 H7): omitted `start`
+        // defaults to UTF-16 offset `0` so forwarding/retrying never drops leading spoilers!
+        let start = entry.get("start").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let Some(length) = entry
+            .get("length")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+        else {
             continue;
         };
-        let Some(length) = entry.get("length").and_then(Value::as_u64).map(|v| v as u32) else {
-            continue;
-        };
-        let associated_value = if let Some(aci) = entry.get("mentionAci").and_then(Value::as_str) {
+        let associated_value = if let Some(aci) = entry
+            .get("mentionAci")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             Some(signalservice::body_range::AssociatedValue::MentionAci(
                 aci.to_owned(),
             ))
-        } else if let Some(style_num) = entry.get("style").and_then(Value::as_i64) {
-            Some(signalservice::body_range::AssociatedValue::Style(
-                style_num as i32,
-            ))
         } else {
-            None
+            let style_num = match entry.get("style") {
+                Some(Value::Number(n)) => n.as_i64().filter(|&v| v > 0).map(|v| v as i32),
+                Some(Value::String(s)) => match s.to_ascii_uppercase().as_str() {
+                    "BOLD" => Some(signalservice::body_range::Style::Bold as i32),
+                    "ITALIC" => Some(signalservice::body_range::Style::Italic as i32),
+                    "SPOILER" => Some(signalservice::body_range::Style::Spoiler as i32),
+                    "STRIKETHROUGH" => Some(signalservice::body_range::Style::Strikethrough as i32),
+                    "MONOSPACE" => Some(signalservice::body_range::Style::Monospace as i32),
+                    _ => None,
+                },
+                _ => None,
+            };
+            style_num.map(signalservice::body_range::AssociatedValue::Style)
         };
         if associated_value.is_some() {
             out.push(signalservice::BodyRange {
@@ -21222,7 +21575,7 @@ mod tests {
         // 3. Round 19 M6: Complete contact sync cleanup MUST clear `name` only, NEVER erasing
         //    Storage-Service-owned `systemGivenName` / `systemFamilyName`!
         let seen = std::collections::HashSet::from([bob_cid.clone()]);
-        let _ = db.clear_omitted_contact_sync_names(&seen, our_aci);
+        let _ = db.clear_omitted_contact_sync_names(&seen, our_aci).unwrap();
         let alice_after_clear = db.get_conversation_raw(&alice_cid).unwrap();
         assert!(alice_after_clear.get("name").is_none(), "omitted contact's contact-sync name cleared");
         assert_eq!(
@@ -21253,7 +21606,7 @@ mod tests {
             db.has_pending_sync_transcript_for_message(&format!("verified:{alice_aci}")),
             "offline verification clear must be durably queued"
         );
-        let seq_before_pull = db.current_verify_seq();
+        let seq_before_pull = db.contact_verify_seq(alice_aci);
         let pull_blocked = db
             .apply_contact_verification_from_storage_service(
                 alice_aci,
@@ -21302,7 +21655,7 @@ mod tests {
         for row in db.list_pending_sync_transcripts(our_aci, 16, true) {
             db.delete_pending_sync_transcript(&row.id);
         }
-        let seq_now = db.current_verify_seq();
+        let seq_now = db.contact_verify_seq(alice_aci);
         let pull_applied = db
             .apply_contact_verification_from_storage_service(
                 alice_aci,
@@ -21389,7 +21742,7 @@ mod tests {
         //    MUST NOT overwrite a newer explicit verification clear!
         let alice_pk = vec![0x05u8; 33];
         db.save_identity_key(alice_aci, &alice_pk).unwrap();
-        let seq_before_clear = db.current_verify_seq();
+        let seq_before_clear = db.contact_verify_seq(alice_aci);
         db.set_verified_explicit_with_sync(alice_aci, &alice_pk, false, None).unwrap();
         db.update_conversation_storage_metadata(alice_aci, "bmV3ZXItaWQ=", 20)
             .unwrap();
@@ -21408,7 +21761,7 @@ mod tests {
             "pull started before local verify change must be rejected via verify_seq"
         );
         // Stale version check even with current seq
-        let seq_after_clear = db.current_verify_seq();
+        let seq_after_clear = db.contact_verify_seq(alice_aci);
         assert!(
             db.apply_contact_verification_from_storage_service(
                 alice_aci,
@@ -21602,6 +21955,314 @@ mod tests {
         assert!(
             db.load_all_long_message_attachments_json(m_bk).is_empty(),
             "unfetchable transit row must not keep Aizu looping after marking in aizu_unfetchable_long_messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn round21_regressions_deferred_unlink_delete_queue_per_contact_seq_pni_spoilers_and_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sql").join("db.sqlite");
+        let att_root = dir.path().join("attachments.noindex");
+        std::fs::create_dir_all(&att_root).unwrap();
+        let our_aci = "11111111-1111-4111-8111-111111111111";
+        let alice_aci = "22222222-2222-4222-8222-222222222222";
+        let bob_aci = "33333333-3333-4333-8333-333333333333";
+        let pni_str = "PNI:77777777-7777-4777-8777-777777777777";
+        let key_hex = "ef".repeat(32);
+        let hex_key = aizu_keyring::os_crypt::SecretHexKey::parse(key_hex.clone()).unwrap();
+        let db = SignalDb::open(dir.path(), &hex_key).unwrap();
+        db.ensure_aizu_aux_tables().unwrap();
+        db.put_item("uuid_id", &json!(our_aci)).unwrap();
+
+        let alice_cid = db.ensure_direct_conversation(alice_aci, None).unwrap();
+        let bob_cid = db.ensure_direct_conversation(bob_aci, None).unwrap();
+
+        // 1. Round 21 C2: `erase_message_contents_sql_only` inside a rolled-back savepoint MUST
+        //    NOT unlink attachment blobs on disk; unlinking happens ONLY after commit!
+        let att_file = att_root.join("ab").join("r21-c2-blob");
+        std::fs::create_dir_all(att_file.parent().unwrap()).unwrap();
+        std::fs::write(&att_file, b"encrypted-payload").unwrap();
+        let m_c2 = "m-r21-c2";
+        db.save_message(
+            &json!({
+                "id": m_c2,
+                "conversationId": alice_cid,
+                "type": "outgoing",
+                "sent_at": 1000,
+                "received_at": 1000,
+                "body": "keep me on rollback",
+                "attachments": [{ "contentType": "image/jpeg", "path": "ab/r21-c2-blob", "size": 17 }]
+            }),
+            false,
+        )
+        .unwrap();
+        let rb_res: Result<(), CoreError> = db.in_savepoint("test_rb_c2", || {
+            let _ = db.erase_message_contents_sql_only(
+                m_c2,
+                false,
+                &[("deletedForEveryone", json!(true))],
+            )?;
+            Err(core_err("simulated transcript insert failure".into()))
+        });
+        assert!(rb_res.is_err());
+        assert!(
+            att_file.is_file(),
+            "rolling back Delete-for-Everyone savepoint must NEVER unlink attachment file"
+        );
+        assert_eq!(
+            db.get_message_raw(m_c2).unwrap()["body"].as_str(),
+            Some("keep me on rollback")
+        );
+        let (_, paths_c2) = db
+            .erase_message_contents_sql_only(m_c2, false, &[("deletedForEveryone", json!(true))])
+            .unwrap()
+            .unwrap();
+        assert!(att_file.is_file(), "sql_only does not unlink until caller invokes unlink_erased_message_files");
+        db.unlink_erased_message_files(&paths_c2, m_c2);
+        assert!(!att_file.is_file(), "post-commit unlink removes unreferenced attachment file");
+
+        // 2. Round 21 H1: `prune_orphaned_pending_sync_transcripts` MUST preserve `delete:*` and
+        //    `delete_remote:*` rows while pruning orphaned ordinary message rows!
+        db.record_pending_sync_transcript(our_aci, "delete:m-del:1000", 1001, false, false, &[1, 2])
+            .unwrap();
+        db.record_pending_sync_transcript(
+            our_aci,
+            &format!("delete_remote:1000:{alice_cid}"),
+            1002,
+            false,
+            false,
+            &[3, 4],
+        )
+        .unwrap();
+        db.record_pending_sync_transcript(our_aci, "m-orphan-gone", 1003, false, false, &[5, 6])
+            .unwrap();
+        db.prune_orphaned_pending_sync_transcripts();
+        let remaining_ids: Vec<String> = db
+            .list_pending_sync_transcripts(our_aci, 16, true)
+            .into_iter()
+            .map(|r| r.message_id)
+            .collect();
+        assert!(remaining_ids.iter().any(|m| m == "delete:m-del:1000"));
+        assert!(remaining_ids.iter().any(|m| m == &format!("delete_remote:1000:{alice_cid}")));
+        assert!(!remaining_ids.iter().any(|m| m == "m-orphan-gone"));
+
+        // 3. Round 21 H3: Per-contact `aizuVerifySeq:<sid>` — verifying Bob while Alice's Storage
+        //    Service pull is in flight MUST NOT block applying Alice's remote verification clear!
+        let alice_pk = vec![0x05u8; 33];
+        let bob_pk = vec![0x06u8; 33];
+        db.save_identity_key(alice_aci, &alice_pk).unwrap();
+        db.save_identity_key(bob_aci, &bob_pk).unwrap();
+        db.set_verified_explicit_with_sync(alice_aci, &alice_pk, true, None).unwrap();
+        let snapshot = db.snapshot_contact_verify_seqs();
+        let alice_pull_seq = snapshot.get(alice_aci).copied().unwrap_or(0);
+        // User verifies Bob concurrently while manifest pull is in flight!
+        db.set_verified_explicit_with_sync(bob_aci, &bob_pk, true, None).unwrap();
+        let alice_updated = db
+            .apply_contact_verification_from_storage_service(
+                alice_aci,
+                &alice_pk,
+                0, // phone cleared Alice's verification
+                "YWxpY2Utc3RvcmFnZS1pZA==",
+                30,
+                alice_pull_seq,
+            )
+            .unwrap();
+        assert!(
+            alice_updated.is_some(),
+            "verifying Bob must NOT block Alice's remote Storage Service verification update"
+        );
+        assert_eq!(db.load_identity_key(alice_aci).unwrap().verified, 0);
+
+        // 4. Round 21 H4: Updating Alice's E.164 clears her stale `pni`, AND clearing `serviceId`
+        //    on a displaced PNI-only row clears the indexed SQL `serviceId` column (no COALESCE)!
+        let mut a_raw = db.get_conversation_raw(&alice_cid).unwrap();
+        a_raw["e164"] = json!("+15551001000");
+        a_raw["pni"] = json!("PNI:88888888-8888-4888-8888-888888888888");
+        db.upsert_conversation_raw(&alice_cid, &a_raw).unwrap();
+        db.upsert_contact_from_sync(
+            Some(alice_aci),
+            Some("+15552002000"),
+            Some("Alice"),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            db.get_conversation_raw(&alice_cid).unwrap().get("pni").is_none(),
+            "changing Alice's e164 without an associated PNI must clear stale pni"
+        );
+        // Displaced PNI-only row: removing serviceId must clear indexed SQL serviceId to NULL!
+        let pni_cid = db.ensure_direct_conversation(pni_str, None).unwrap();
+        assert_eq!(
+            db.find_conversation_id_by_service_id_indexed(pni_str).as_deref(),
+            Some(pni_cid.as_str())
+        );
+        let mut pni_raw = db.get_conversation_raw(&pni_cid).unwrap();
+        pni_raw.as_object_mut().unwrap().remove("serviceId");
+        pni_raw.as_object_mut().unwrap().remove("uuid");
+        pni_raw.as_object_mut().unwrap().remove("pni");
+        db.upsert_conversation_raw(&pni_cid, &pni_raw).unwrap();
+        assert!(
+            db.find_conversation_id_by_service_id_indexed(pni_str).is_none(),
+            "removing serviceId from JSON must clear SQL indexed serviceId to NULL (no COALESCE)"
+        );
+
+        // 5. Round 21 M5: Initial contact sync with `expire_timer = None` resets prior 60s timer to 0!
+        let mut b_raw = db.get_conversation_raw(&bob_cid).unwrap();
+        b_raw["expireTimer"] = json!(60);
+        b_raw["expireTimerVersion"] = json!(5);
+        db.upsert_conversation_raw(&bob_cid, &b_raw).unwrap();
+        db.upsert_contact_from_sync(
+            Some(bob_aci),
+            None,
+            Some("Bob"),
+            None, // primary disabled disappearing messages and omitted expireTimer
+            None,
+            true,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_conversation_raw(&bob_cid).unwrap()["expireTimer"].as_u64(),
+            Some(0),
+            "initial contact sync omitting expireTimer must reset stale timer to 0"
+        );
+
+        // 6. Round 21 H6 + H7 Part 2: Sidebar `last_message` and quoted replies mask spoilers, and
+        //    `parse_body_ranges_json` defaults omitted `start` to 0!
+        let spoiler_ts = now_ms().saturating_add(1000);
+        db.save_message(
+            &json!({
+                "id": "m-r21-spoiler-quote",
+                "conversationId": alice_cid,
+                "type": "incoming",
+                "sent_at": spoiler_ts,
+                "received_at": spoiler_ts,
+                "body": "secret text",
+                "bodyRanges": [{ "length": 6, "style": "SPOILER" }],
+                "quote": {
+                    "id": spoiler_ts - 1,
+                    "authorAci": bob_aci,
+                    "text": "quoted hidden word",
+                    "bodyRanges": [{ "start": 7, "length": 6, "style": 3 }]
+                }
+            }),
+            false,
+        )
+        .unwrap();
+        let convo_wire = db.get_conversation(&alice_cid, false).unwrap();
+        assert_eq!(
+            convo_wire.last_message.as_deref(),
+            Some("■■■■ text"),
+            "sidebar last_message must redact spoiler text"
+        );
+        db.refresh_conversation_last_message(&alice_cid);
+        let convo_wire_refreshed = db.get_conversation(&alice_cid, false).unwrap();
+        assert_eq!(
+            convo_wire_refreshed.last_message.as_deref(),
+            Some("■■■■ text"),
+            "refresh_conversation_last_message must preserve spoiler redaction"
+        );
+        let (msg_wire, _) = db.get_messages(&alice_cid, None, 10).unwrap();
+        let q_msg = msg_wire.iter().find(|m| m.id == "m-r21-spoiler-quote").unwrap();
+        assert_eq!(
+            q_msg.quote.as_ref().map(|q| q.text.as_str()),
+            Some("quoted ■■■■ word"),
+            "WireQuote.text must redact spoiler text"
+        );
+        let parsed_omitted_start = parse_body_ranges_json(Some(&json!([
+            { "length": 6, "style": "SPOILER" }
+        ])));
+        assert_eq!(parsed_omitted_start.len(), 1);
+        assert_eq!(parsed_omitted_start[0].start, Some(0));
+        assert_eq!(parsed_omitted_start[0].length, Some(6));
+
+        // 7. Round 21 M9 + M8: `aizu_unfetchable_long_messages` is keyed by immutable `att_sig` so
+        //    inserting an edit and shifting `editHistoryIndex` NEVER hides a fetchable revision!
+        let m_shift = "m-r21-edit-shift";
+        db.save_message(
+            &json!({
+                "id": m_shift,
+                "conversationId": alice_cid,
+                "type": "outgoing",
+                "sent_at": 9500,
+                "received_at": 9500,
+                "body": "Truncated prefix…",
+            }),
+            false,
+        )
+        .unwrap();
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{key_hex}'\";
+                     INSERT INTO message_attachments
+                       (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType, key, plaintextHash, digest, pending, path, transitCdnKey, transitCdnNumber)
+                     VALUES
+                       ('{m_shift}', 0, 'long-message', 0, '{alice_cid}', 9500, 4096, 'text/x-signal-plain', 'dead-key', 'dead-pthash', 'dead-dig', 0, NULL, 'dead-cdn', 3);"
+                ))
+                .unwrap();
+        }
+        // Mark revision at editHistoryIndex=0 as permanently unfetchable on transit CDN
+        db.clear_long_message_attachment_row(m_shift, 0, false, our_aci);
+        // Simulate an edit shifting old rev 0 -> index 1 and inserting a NEW fetchable rev at index 0!
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{key_hex}'\";
+                     UPDATE message_attachments SET editHistoryIndex = 1 WHERE messageId = '{m_shift}' AND editHistoryIndex = 0;
+                     INSERT INTO message_attachments
+                       (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType, key, digest, pending, path, transitCdnKey, transitCdnNumber)
+                     VALUES
+                       ('{m_shift}', 0, 'long-message', 0, '{alice_cid}', 9501, 4096, 'text/x-signal-plain', 'live-key', 'live-dig', 1, NULL, 'live-cdn', 3);"
+                ))
+                .unwrap();
+        }
+        let long_map = db.load_all_long_message_attachments_json(m_shift);
+        assert!(
+            long_map.contains_key(&0),
+            "fetchable revision shifted into editHistoryIndex=0 must NOT be suppressed by old revision's marker"
+        );
+        assert!(
+            !long_map.contains_key(&1),
+            "unfetchable revision shifted to editHistoryIndex=1 must stay suppressed by its immutable att_sig"
+        );
+
+        // 8. Round 21 M11: `aizu_pending_submissions` preserves mentions across crash recovery and
+        //    merges them with any newer draft's `aizuDraftMentions`!
+        let m_sub = vec![("Alex (2222)".to_owned(), alice_aci.to_owned())];
+        let m_new = vec![("Bob".to_owned(), bob_aci.to_owned())];
+        db.begin_submission_draft_with_mentions_and_stale(
+            &alice_cid,
+            "ping @Alex (2222)",
+            &m_sub,
+            true,
+            &[],
+        )
+        .unwrap();
+        db.set_conversation_draft_with_mentions(&alice_cid, "also @Bob", &m_new)
+            .unwrap();
+        assert_eq!(db.recover_pending_submissions_into_drafts().unwrap(), 1);
+        let recovered_convo = db.get_conversation(&alice_cid, false).unwrap();
+        assert_eq!(
+            recovered_convo.draft.as_deref(),
+            Some("ping @Alex (2222)\nalso @Bob")
+        );
+        assert_eq!(
+            recovered_convo.draft_mentions,
+            vec![
+                ("Alex (2222)".to_owned(), alice_aci.to_owned()),
+                ("Bob".to_owned(), bob_aci.to_owned()),
+            ],
+            "crash recovery must preserve submitted mentions and merge with newer draft mentions"
         );
     }
 }

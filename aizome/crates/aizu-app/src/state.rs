@@ -432,6 +432,10 @@ pub enum Msg {
     CancelGroupRename,
     LeaveGroup(String),
     StartVoiceRecording,
+    VoiceRecordingStarted {
+        recording_id: u64,
+        result: Result<(), String>,
+    },
     FinishVoiceRecording,
     CancelVoiceRecording,
     ToggleVoicePlayback {
