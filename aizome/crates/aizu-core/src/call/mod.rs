@@ -565,6 +565,7 @@ impl CallManager {
         }
 
         // Spawn the UDP/ICE/TURN/SRTP/PipeWire/VP8 session loop.
+        let hide_ip = net.should_hide_call_ip(&peer_sid);
         let mgr = Arc::clone(self);
         let net_c = Arc::clone(net);
         let cid = conversation_id.to_owned();
@@ -579,6 +580,7 @@ impl CallManager {
                 peer_name,
                 is_caller: true,
                 is_video_call: with_video,
+                hide_ip,
                 keypair,
                 local_ufrag,
                 local_pwd,
@@ -1048,6 +1050,7 @@ impl CallManager {
             silent: false,
         }));
 
+        let hide_ip = net.should_hide_call_ip(&source_sid);
         run_call_session(CallSessionArgs {
             mgr: self,
             net,
@@ -1058,6 +1061,7 @@ impl CallManager {
             peer_name,
             is_caller: false,
             is_video_call,
+            hide_ip,
             keypair,
             local_ufrag,
             local_pwd,
@@ -1361,6 +1365,7 @@ struct CallSessionArgs {
     peer_name: String,
     is_caller: bool,
     is_video_call: bool,
+    hide_ip: bool,
     keypair: CallKeyPair,
     local_ufrag: String,
     local_pwd: String,
@@ -1695,22 +1700,27 @@ async fn send_ice_checks_all_paths(
     is_controlling: bool,
     tie_breaker: u64,
     use_candidate: bool,
+    hide_ip: bool,
 ) {
     // Allocate a distinct STUN transaction ID per transport path so Direct, UDP TURN,
     // and TCP/TLS TURN responses never consume each other's pending transaction entry.
-    let tx_direct = random_tx_id();
-    record_pending_tx(&mut peer_ctx.pending_ice_txs, tx_direct);
-    let req_direct = build_ice_binding_request(
-        tx_direct,
-        &peer_ctx.remote_ufrag,
-        local_ufrag,
-        &peer_ctx.remote_pwd,
-        compute_priority(&CandidateKind::Host, 65535),
-        is_controlling,
-        tie_breaker,
-        use_candidate,
-    );
-    let _ = send_direct(sock4, sock6, rc, &req_direct).await;
+    // When `hide_ip` is active ("Always relay calls" or untrusted peer), NEVER send a direct
+    // UDP connectivity check to the peer's IP (Desktop `calling.preload.ts:4430-4437`)!
+    if !hide_ip {
+        let tx_direct = random_tx_id();
+        record_pending_tx(&mut peer_ctx.pending_ice_txs, tx_direct);
+        let req_direct = build_ice_binding_request(
+            tx_direct,
+            &peer_ctx.remote_ufrag,
+            local_ufrag,
+            &peer_ctx.remote_pwd,
+            compute_priority(&CandidateKind::Host, 65535),
+            is_controlling,
+            tie_breaker,
+            use_candidate,
+        );
+        let _ = send_direct(sock4, sock6, rc, &req_direct).await;
+    }
 
     if let Some(ts) = turn_state
         && ts.relayed_addr.is_some()
@@ -1870,11 +1880,16 @@ async fn run_call_session(mut args: CallSessionArgs) {
         locked_device_id = Some(caller_dev);
     }
 
-    // Gather initial IPv4 and IPv6 host candidates and send them in one non-blocking batch.
+    // Gather initial IPv4 and IPv6 host candidates ONLY when `hide_ip` is false ("Always relay
+    // calls" and untrusted contacts must never advertise host or srflx IPs!).
     let mut local_cands_sent: HashSet<SocketAddr> = HashSet::new();
     let mut local_cands: Vec<(ParsedCandidate, Option<SocketAddr>)> = Vec::new();
     let mut initial_batch: Vec<(ParsedCandidate, Option<SocketAddr>)> = Vec::new();
-    let local_host_addr4 = discover_local_ipv4().map(|ip| SocketAddr::new(IpAddr::V4(ip), local_port4));
+    let local_host_addr4 = if !args.hide_ip {
+        discover_local_ipv4().map(|ip| SocketAddr::new(IpAddr::V4(ip), local_port4))
+    } else {
+        None
+    };
     if let Some(host_addr) = local_host_addr4 {
         local_cands_sent.insert(host_addr);
         let cand = ParsedCandidate {
@@ -1887,7 +1902,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
         local_cands.push((cand.clone(), None));
         initial_batch.push((cand, None));
     }
-    let local_host_addr6 = if sock6.is_some() && local_port6 != 0 {
+    let local_host_addr6 = if !args.hide_ip && sock6.is_some() && local_port6 != 0 {
         discover_local_ipv6().map(|ip| SocketAddr::new(IpAddr::V6(ip), local_port6))
     } else {
         None
@@ -1910,19 +1925,21 @@ async fn run_call_session(mut args: CallSessionArgs) {
         );
     }
 
-    // Start IPv4 STUN reflexive discovery + UDP TURN relay allocation,
-    // IPv6 STUN reflexive discovery (if IPv6 available), AND TCP/TLS (`turns:`) TURN fallback!
+    // Start IPv4 STUN reflexive discovery (when !hide_ip) + UDP TURN relay allocation,
+    // IPv6 STUN reflexive discovery (if IPv6 available and !hide_ip), AND TCP/TLS (`turns:`) TURN fallback!
     let mut turn_state: Option<TurnState> = None;
     let stun_tx_id = random_tx_id();
     let stun6_tx_id = random_tx_id();
     let turn_alloc_tx_id = random_tx_id();
-    let mut srflx4_done = false;
+    let mut srflx4_done = args.hide_ip;
     let mut srflx4_retries: u8 = 0;
-    let mut srflx6_done = false;
+    let mut srflx6_done = args.hide_ip;
     let mut srflx6_retries: u8 = 0;
     if let Some((relay_addr, relay_ref)) = resolve_first_udp_relay(&args.relays, false).await {
-        let stun_req = build_stun_binding_request(stun_tx_id);
-        let _ = sock4.send_to(&stun_req, relay_addr).await;
+        if !args.hide_ip {
+            let stun_req = build_stun_binding_request(stun_tx_id);
+            let _ = sock4.send_to(&stun_req, relay_addr).await;
+        }
 
         let alloc_req = build_turn_allocate_request(turn_alloc_tx_id);
         let _ = sock4.send_to(&alloc_req, relay_addr).await;
@@ -1948,7 +1965,8 @@ async fn run_call_session(mut args: CallSessionArgs) {
         srflx4_done = true;
     }
     let mut stun6_server: Option<SocketAddr> = None;
-    if let Some(s6) = sock6.as_ref()
+    if !args.hide_ip
+        && let Some(s6) = sock6.as_ref()
         && let Some((relay6, _)) = resolve_first_udp_relay(&args.relays, true).await
     {
         stun6_server = Some(relay6);
@@ -2232,6 +2250,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                     is_controlling,
                                     tie_breaker,
                                     is_controlling,
+                                    args.hide_ip,
                                 )
                                 .await;
                             }
@@ -2296,11 +2315,12 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                             is_controlling,
                                             tie_breaker,
                                             is_controlling,
+                                            args.hide_ip,
                                         )
                                         .await;
-                                    } else if p
-                                        .selected_peer
-                                        .is_some_and(|(_, path)| path != TransportPath::Direct)
+                                    } else if !args.hide_ip
+                                        && p.selected_peer
+                                            .is_some_and(|(_, path)| path != TransportPath::Direct)
                                     {
                                         // Connected via relay: probe newly trickled candidate directly
                                         // to allow upgrading Relay -> Direct.
@@ -2680,6 +2700,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             is_controlling,
                             tie_breaker,
                             is_controlling,
+                            args.hide_ip,
                         )
                         .await;
                     }
@@ -2940,7 +2961,8 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             if is_v6_srflx {
                                 srflx6_done = true;
                             }
-                            if (is_v4_srflx || is_v6_srflx)
+                            if !args.hide_ip
+                                && (is_v4_srflx || is_v6_srflx)
                                 && let Some(mapped) = stun.xor_mapped_address
                                 && local_cands_sent.insert(mapped)
                             {
@@ -2966,10 +2988,12 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                         args.call_id, dest, vec![(cand.clone(), rel)],
                                     );
                                 }
-                            } else if let Some(peer_ctx) = peers.values_mut().find(|p| {
-                                p.pending_ice_txs.contains(&stun.tx_id)
-                                    && verify_stun_integrity(pkt, p.remote_pwd.as_bytes())
-                            }) {
+                            } else if !args.hide_ip
+                                && let Some(peer_ctx) = peers.values_mut().find(|p| {
+                                    p.pending_ice_txs.contains(&stun.tx_id)
+                                        && verify_stun_integrity(pkt, p.remote_pwd.as_bytes())
+                                })
+                            {
                                 take_pending_tx(&mut peer_ctx.pending_ice_txs, &stun.tx_id);
                                 let allow_select = match peer_ctx.selected_peer {
                                     None => true,
@@ -3007,10 +3031,11 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             }
                         }
                         STUN_BINDING_REQUEST => {
-                            if let Some(peer_ufrag) = stun
-                                .username
-                                .as_deref()
-                                .and_then(|u| u.strip_prefix(&expected_stun_user_prefix))
+                            if !args.hide_ip
+                                && let Some(peer_ufrag) = stun
+                                    .username
+                                    .as_deref()
+                                    .and_then(|u| u.strip_prefix(&expected_stun_user_prefix))
                                 && verify_stun_integrity(pkt, args.local_pwd.as_bytes())
                             {
                                 match check_ice_role_conflict(
@@ -3220,7 +3245,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         _ => {}
                     }
                 }
-            } else if !pkt.is_empty() && (pkt[0] & 0xC0) == 0x80 {
+            } else if !args.hide_ip && !pkt.is_empty() && (pkt[0] & 0xC0) == 0x80 {
                 let was_accepted = remote_accepted;
                 if let Some(authed_dev) = dispatch_srtp_to_peers(
                     pkt,

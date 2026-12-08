@@ -211,7 +211,10 @@ pub enum Msg {
         account_gen: u64,
         result: Result<Vec<WireConversation>, String>,
     },
-    ConversationDetailLoaded(Result<WireConversation, String>),
+    ConversationDetailLoaded {
+        account_gen: u64,
+        result: Result<WireConversation, String>,
+    },
 
     // Timeline & Messages
     MessagesLoaded {
@@ -238,8 +241,9 @@ pub enum Msg {
     ComposerEscape,
     ComposerUpWhenEmpty,
     ComposerPasteNonText,
-    ClipboardImageReady(Option<(String, PathBuf, String, u64)>),
+    ClipboardImageReady(Option<(u64, String, PathBuf, String, u64)>),
     MessageSent {
+        account_gen: u64,
         conversation_id: String,
         failed_draft: Option<SavedDraft>,
         result: Result<Option<WireMessage>, String>,
@@ -286,13 +290,18 @@ pub enum Msg {
         secs: u64,
     },
     LoadSafetyNumber(String),
-    SafetyNumberLoaded(Result<WireSafetyNumber, String>),
+    SafetyNumberLoaded {
+        account_gen: u64,
+        conversation_id: String,
+        result: Result<WireSafetyNumber, String>,
+    },
     ToggleVerified(String),
     VerifiedToggled {
         conversation_id: String,
         result: Result<bool, String>,
     },
     GalleryLoaded {
+        account_gen: u64,
         conversation_id: String,
         tab: InspectorTab,
         result: Result<Vec<MediaGalleryItem>, String>,

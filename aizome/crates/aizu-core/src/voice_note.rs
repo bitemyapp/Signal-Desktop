@@ -293,6 +293,7 @@ struct ActiveRecorder {
     drain_thread: Option<std::thread::JoinHandle<()>>,
     samples: Arc<Mutex<Vec<f32>>>,
     started_at: Instant,
+    account_epoch: u64,
 }
 
 struct ActivePlayback {
@@ -313,11 +314,12 @@ pub struct VoiceNoteManager {
     on_event: EventCb,
     recorder: Mutex<Option<ActiveRecorder>>,
     playback: Mutex<Option<ActivePlayback>>,
-    /// Monotonic generation counters fenced under `recorder`/`playback` locks so `cancel_recording()`
-    /// / `stop_playback()` during account relinking can NEVER race with an in-flight audio decode
-    /// or PipeWire startup!
+    /// Monotonic generation counters + account-epoch floor fenced under `recorder`/`playback`
+    /// locks so relink / shutdown teardown can NEVER race with an in-flight Account A audio decode,
+    /// PipeWire startup, or Ogg file write!
     rec_gen: AtomicU64,
     play_gen: AtomicU64,
+    min_account_epoch: AtomicU64,
 }
 
 impl VoiceNoteManager {
@@ -328,12 +330,31 @@ impl VoiceNoteManager {
             playback: Mutex::new(None),
             rec_gen: AtomicU64::new(0),
             play_gen: AtomicU64::new(0),
+            min_account_epoch: AtomicU64::new(0),
         }
     }
 
-    /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device.
-    pub fn start_recording(&self, input_device: Option<&str>) -> Result<VoiceRecordingState, CoreError> {
+    /// Advance the account-epoch floor to `min_epoch` (fencing out any in-flight starts or Ogg
+    /// writes from older accounts) and cancel/stop any active recording and playback.
+    pub fn invalidate_epoch_and_stop(&self, min_epoch: u64) {
+        self.min_account_epoch.fetch_max(min_epoch, Ordering::AcqRel);
         self.cancel_recording();
+        self.stop_playback();
+    }
+
+    /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device.
+    pub fn start_recording(
+        &self,
+        input_device: Option<&str>,
+        account_epoch: u64,
+    ) -> Result<VoiceRecordingState, CoreError> {
+        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return Err(core_err("Account switched before starting voice recording".into()));
+        }
+        self.cancel_recording();
+        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return Err(core_err("Account switched before starting voice recording".into()));
+        }
         let my_gen = self.rec_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let ring: Arc<Mutex<FixedPcmRing>> = Arc::new(Mutex::new(FixedPcmRing::with_capacity(48_000)));
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
@@ -357,15 +378,18 @@ impl VoiceNoteManager {
         let ring_drain = Arc::clone(&ring);
         let samples_drain = Arc::clone(&samples);
         let stop_drain = Arc::clone(&stop_flag);
+        let quit_cap = quit_tx.clone();
         let on_ev = Arc::clone(&self.on_event);
         let drain_thread = std::thread::Builder::new()
             .name("aizu-vn-drain".into())
             .spawn(move || {
+                const MAX_SAMPLES: usize = 48_000 * 300; // 5 minutes at 48 kHz
                 let mut scratch = Vec::with_capacity(4096);
                 let mut levels: Vec<u8> = Vec::with_capacity(32);
                 let mut last_emit = Instant::now();
                 let mut accum_sq = 0.0f32;
                 let mut accum_count = 0usize;
+                let mut captured_samples: usize = 0;
                 loop {
                     let stopping = stop_drain.load(Ordering::Acquire);
                     scratch.clear();
@@ -373,17 +397,34 @@ impl VoiceNoteManager {
                         rg.drain_into(&mut scratch);
                     }
                     if !scratch.is_empty() {
-                        for &s in &scratch {
+                        let mut accepted = 0usize;
+                        if let Ok(mut sg) = samples_drain.lock() {
+                            let room = MAX_SAMPLES.saturating_sub(sg.len());
+                            accepted = scratch.len().min(room);
+                            if accepted > 0 {
+                                sg.extend_from_slice(&scratch[..accepted]);
+                            }
+                            captured_samples = sg.len();
+                        }
+                        for &s in &scratch[..accepted] {
                             accum_sq += s * s;
                         }
-                        accum_count += scratch.len();
-                        if let Ok(mut sg) = samples_drain.lock() {
-                            // Cap voice note recording at 5 minutes (14.4M samples).
-                            let room = (48_000 * 300usize).saturating_sub(sg.len());
-                            if room > 0 {
-                                sg.extend_from_slice(&scratch[..scratch.len().min(room)]);
-                            }
+                        accum_count += accepted;
+                    }
+                    // When the 5-minute buffer fills, stop PipeWire capture immediately and freeze
+                    // the displayed duration at 5:00 with flat levels so audio is NEVER silently
+                    // discarded while the UI claims to keep recording!
+                    if captured_samples >= MAX_SAMPLES {
+                        let _ = quit_cap.send(());
+                        if !stopping {
+                            let flat_levels = vec![0u8; levels.len().max(1)];
+                            (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
+                                active: true,
+                                duration_ms: 300_000,
+                                levels: flat_levels,
+                            }));
                         }
+                        break;
                     }
                     if stopping {
                         break;
@@ -402,9 +443,12 @@ impl VoiceNoteManager {
                             levels.remove(0);
                         }
                         levels.push(lvl);
+                        // Derive duration strictly from captured PCM samples (capped at 5:00)
+                        // rather than unbounded wall-clock elapsed time.
+                        let dur_ms = ((captured_samples as u64) * 1000) / (SAMPLE_RATE as u64);
                         (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState {
                             active: true,
-                            duration_ms: started_at.elapsed().as_millis() as u64,
+                            duration_ms: dur_ms.min(300_000),
                             levels: levels.clone(),
                         }));
                     }
@@ -425,10 +469,13 @@ impl VoiceNoteManager {
             drain_thread: Some(drain_thread),
             samples,
             started_at,
+            account_epoch,
         };
         let cancelled = {
             if let Ok(mut g) = self.recorder.lock() {
-                if self.rec_gen.load(Ordering::Acquire) != my_gen {
+                if self.rec_gen.load(Ordering::Acquire) != my_gen
+                    || account_epoch < self.min_account_epoch.load(Ordering::Acquire)
+                {
                     true
                 } else {
                     *g = Some(active);
@@ -454,8 +501,14 @@ impl VoiceNoteManager {
         Err(core_err("Voice recording cancelled".into()))
     }
 
-    /// Stop recording, encode captured audio into a temporary Ogg Opus file, and return `(path, duration_ms)`.
-    pub fn finish_recording(&self, out_dir: &Path) -> Result<(PathBuf, u64), CoreError> {
+    /// Stop recording, encode captured audio in memory, then re-verify the account epoch under
+    /// `db_arc.lock()` (serializing with account-switch `remove_account_media_dirs()`) BEFORE
+    /// writing the temporary Ogg Opus file into `out_dir`!
+    pub fn finish_recording(
+        &self,
+        out_dir: &Path,
+        db_arc: &Mutex<crate::db::SignalDb>,
+    ) -> Result<(PathBuf, u64), CoreError> {
         // Take and release the mutex BEFORE joining threads or emitting events!
         let mut rec = {
             self.recorder
@@ -464,6 +517,7 @@ impl VoiceNoteManager {
                 .take()
                 .ok_or_else(|| core_err("No active voice recording".into()))?
         };
+        let rec_epoch = rec.account_epoch;
         let _ = rec.quit_tx.send(());
         if let Some(t) = rec.pw_thread.take() {
             let _ = t.join();
@@ -474,21 +528,37 @@ impl VoiceNoteManager {
         }
         (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
 
+        if rec_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return Err(core_err("Account switched during voice recording".into()));
+        }
         let pcm = rec
             .samples
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
         let duration_ms = if pcm.is_empty() {
-            rec.started_at.elapsed().as_millis() as u64
+            rec.started_at.elapsed().as_millis().min(300_000) as u64
         } else {
-            ((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)
+            (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)).min(300_000)
         };
         let ogg_bytes = encode_ogg_opus(&pcm).map_err(core_err)?;
+
+        // Serialize temp-media file creation against `persist_linked_account`'s
+        // `remove_account_media_dirs()` under `db_arc.lock()` and verify `rec_epoch` so an
+        // in-flight encode can NEVER recreate Account A's plaintext after relink wipe!
+        let _db_guard = db_arc
+            .lock()
+            .map_err(|_| core_err("db poisoned during voice note write".into()))?;
+        if rec_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return Err(core_err("Account switched during voice note encoding".into()));
+        }
         let _ = std::fs::create_dir_all(out_dir);
-        let file_name = format!("voice-note-{}.ogg", crate::db::now_ms());
+        let file_name = format!("voice-note-{}-{}.ogg", crate::db::now_ms(), uuid::Uuid::new_v4());
         let path = out_dir.join(file_name);
-        std::fs::write(&path, &ogg_bytes).map_err(|e| core_err(format!("write voice note: {e}")))?;
+        if let Err(e) = std::fs::write(&path, &ogg_bytes) {
+            let _ = std::fs::remove_file(&path);
+            return Err(core_err(format!("write voice note: {e}")));
+        }
         Ok((path, duration_ms.max(100)))
     }
 
@@ -518,10 +588,15 @@ impl VoiceNoteManager {
         attachment_index: usize,
         path: &Path,
         output_device: Option<&str>,
+        account_epoch: u64,
     ) -> Result<VoicePlaybackState, CoreError> {
+        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return Err(core_err("Account switched before voice playback".into()));
+        }
         // Toggle pause if the exact same voice note is still actively playing/paused (not EOF!).
         let toggled_state = {
             if let Ok(g) = self.playback.lock()
+                && account_epoch >= self.min_account_epoch.load(Ordering::Acquire)
                 && let Some(active) = g.as_ref()
                 && active.message_id == message_id
                 && active.attachment_index == attachment_index
@@ -546,6 +621,9 @@ impl VoiceNoteManager {
         }
 
         self.stop_playback();
+        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return Err(core_err("Account switched before voice playback".into()));
+        }
         let my_gen = self.play_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
         let raw_bytes = std::fs::read(path).map_err(|e| core_err(format!("read voice note: {e}")))?;
@@ -558,8 +636,10 @@ impl VoiceNoteManager {
         if pcm.is_empty() {
             return Err(core_err("Voice note contained no decodable audio".into()));
         }
-        // Check cancellation BEFORE spawning PipeWire threads (e.g. account relink while decoding)!
-        if self.play_gen.load(Ordering::Acquire) != my_gen {
+        // Check cancellation & account epoch BEFORE spawning PipeWire threads!
+        if self.play_gen.load(Ordering::Acquire) != my_gen
+            || account_epoch < self.min_account_epoch.load(Ordering::Acquire)
+        {
             return Err(core_err("Voice playback cancelled".into()));
         }
 
@@ -642,7 +722,9 @@ impl VoiceNoteManager {
         };
         let cancelled = {
             if let Ok(mut g) = self.playback.lock() {
-                if self.play_gen.load(Ordering::Acquire) != my_gen {
+                if self.play_gen.load(Ordering::Acquire) != my_gen
+                    || account_epoch < self.min_account_epoch.load(Ordering::Acquire)
+                {
                     true
                 } else {
                     *g = Some(active);

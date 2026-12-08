@@ -1,7 +1,8 @@
 //! `aizome_kit::Program` implementation for Aizu 合図 (native Signal client).
 
-use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -31,11 +32,15 @@ use crate::ui::view_root;
 pub struct AizuApp {
     pub state: AizuState,
     _instance: Option<SingleInstance>,
+    /// Exclusive `0700` `O_EXCL` directory created via `tempfile::Builder` for clipboard paste
+    /// staging (impossible for another local user in `/tmp` to pre-create or hijack; wiped on
+    /// account switch and app exit).
+    paste_temp_dir: Option<tempfile::TempDir>,
 }
 
 impl AizuApp {
     pub fn new(options: LaunchOptions) -> Self {
-        Self { state: AizuState::new(options), _instance: None }
+        Self { state: AizuState::new(options), _instance: None, paste_temp_dir: None }
     }
 
     fn state_dir() -> PathBuf {
@@ -238,12 +243,18 @@ impl AizuApp {
         }
     }
 
-    fn paste_temp_dir() -> PathBuf {
+    fn ensure_paste_temp_dir(&mut self) -> Option<PathBuf> {
+        if let Some(ref td) = self.paste_temp_dir {
+            return Some(td.path().to_path_buf());
+        }
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        base.join(format!("aizu-paste-{}", std::process::id()))
+        let td = tempfile::Builder::new().prefix("aizu-paste-").tempdir_in(&base).ok()?;
+        let path = td.path().to_path_buf();
+        self.paste_temp_dir = Some(td);
+        Some(path)
     }
 
     fn unlink_temp_attachments(atts: &[StagedAttachment]) {
@@ -259,7 +270,80 @@ impl AizuApp {
         for d in self.state.drafts.values() {
             Self::unlink_temp_attachments(&d.attachments);
         }
-        let _ = fs::remove_dir_all(Self::paste_temp_dir());
+        self.paste_temp_dir = None;
+    }
+
+    /// Persist the active chat's normal/reply composer draft to SQLCipher synchronously before exit
+    /// so typed drafts survive app close (never persisting an in-progress `ComposerMode::Edit`!).
+    fn persist_active_draft_before_exit(&self) {
+        if self.state.options.demo {
+            return;
+        }
+        let (Some(cid), Some(core)) = (
+            self.state.active_conversation_id.as_deref(),
+            self.state.core.as_ref(),
+        ) else {
+            return;
+        };
+        let draft_text = if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
+            // If a normal/reply draft was stowed before entering Edit mode, persist that instead!
+            let Some(stowed) = self.state.drafts.get(cid) else {
+                return;
+            };
+            stowed.text.clone()
+        } else {
+            self.state.composer.text()
+        };
+        let normalized = if draft_text.trim().is_empty() {
+            ""
+        } else {
+            draft_text.as_str()
+        };
+        let prev = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == cid)
+            .and_then(|c| c.draft.as_deref())
+            .unwrap_or("");
+        if normalized != prev {
+            let _ = core.set_conversation_state(cid, json!({ "draft": normalized }));
+        }
+    }
+
+    /// Stow the current non-edit draft for the active conversation before switching into `Edit` mode.
+    fn stow_active_draft_before_edit(&mut self) {
+        if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
+            return;
+        }
+        let Some(cid) = self.state.active_conversation_id.clone() else {
+            return;
+        };
+        let saved = SavedDraft {
+            text: self.state.composer.text(),
+            attachments: std::mem::take(&mut self.state.staged_attachments),
+            mode: std::mem::take(&mut self.state.composer_mode),
+            mentions: std::mem::take(&mut self.state.active_mentions),
+        };
+        if !saved.is_empty() {
+            self.state.drafts.insert(cid, saved);
+        }
+    }
+
+    /// Restore any draft stowed before entering `ComposerMode::Edit`, or clear the composer if none.
+    fn restore_draft_after_edit(&mut self, cid: &str) {
+        let extra_atts = std::mem::take(&mut self.state.staged_attachments);
+        Self::unlink_temp_attachments(&extra_atts);
+        if let Some(stowed) = self.state.drafts.remove(cid) {
+            self.state.composer = EditorContent::new(&stowed.text);
+            self.state.staged_attachments = stowed.attachments;
+            self.state.composer_mode = stowed.mode;
+            self.state.active_mentions = stowed.mentions;
+        } else {
+            self.state.composer = EditorContent::new("");
+            self.state.composer_mode = ComposerMode::Normal;
+            self.state.active_mentions.clear();
+        }
     }
 
     /// Flush all account-scoped UI caches (conversations, messages, open chat, drafts,
@@ -307,41 +391,49 @@ impl AizuApp {
     }
 
     fn select_conversation(&mut self, id: String, cx: &mut Cx<Msg>) {
-        // Persist FULL draft (text, staged attachments, reply/edit mode, mentions) from previous
-        // conversation so switching chats never drops unsent attachments or leaks temp pastes!
+        // Persist FULL draft (text, staged attachments, reply mode, mentions) from previous
+        // conversation so switching chats never drops unsent attachments or leaks temp pastes.
+        // Never persist an in-progress `ComposerMode::Edit` buffer as an ordinary conversation draft!
         if let Some(prev_id) = self.state.active_conversation_id.clone() {
-            let draft_text = self.state.composer.text();
-            let prev_saved_text = self
-                .state
-                .drafts
-                .get(&prev_id)
-                .map(|d| d.text.clone())
-                .or_else(|| self.state.conversations.iter().find(|c| c.id == prev_id).and_then(|c| c.draft.clone()))
-                .unwrap_or_default();
-            let saved = SavedDraft {
-                text: draft_text.clone(),
-                attachments: std::mem::take(&mut self.state.staged_attachments),
-                mode: std::mem::take(&mut self.state.composer_mode),
-                mentions: std::mem::take(&mut self.state.active_mentions),
-            };
-            if saved.is_empty() {
-                if let Some(old) = self.state.drafts.remove(&prev_id) {
-                    Self::unlink_temp_attachments(&old.attachments);
-                }
+            let prev_mode = std::mem::take(&mut self.state.composer_mode);
+            let prev_atts = std::mem::take(&mut self.state.staged_attachments);
+            let prev_mentions = std::mem::take(&mut self.state.active_mentions);
+            if matches!(prev_mode, ComposerMode::Edit { .. }) {
+                Self::unlink_temp_attachments(&prev_atts);
             } else {
-                self.state.drafts.insert(prev_id.clone(), saved);
-            }
-            if draft_text != prev_saved_text {
-                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == prev_id) {
-                    c.draft = (!draft_text.trim().is_empty()).then_some(draft_text.clone());
+                let draft_text = self.state.composer.text();
+                let prev_saved_text = self
+                    .state
+                    .drafts
+                    .get(&prev_id)
+                    .map(|d| d.text.clone())
+                    .or_else(|| self.state.conversations.iter().find(|c| c.id == prev_id).and_then(|c| c.draft.clone()))
+                    .unwrap_or_default();
+                let saved = SavedDraft {
+                    text: draft_text.clone(),
+                    attachments: prev_atts,
+                    mode: prev_mode,
+                    mentions: prev_mentions,
+                };
+                if saved.is_empty() {
+                    if let Some(old) = self.state.drafts.remove(&prev_id) {
+                        Self::unlink_temp_attachments(&old.attachments);
+                    }
+                } else {
+                    self.state.drafts.insert(prev_id.clone(), saved);
                 }
-                if let Some(core) = self.state.core.clone() {
-                    let prev_copy = prev_id;
-                    let draft_copy = draft_text;
-                    cx.spawn(move || {
-                        let _ = core.set_conversation_state(&prev_copy, json!({ "draft": draft_copy }));
-                        Msg::ActionCompleted(Ok(()))
-                    });
+                let normalized_draft = if draft_text.trim().is_empty() {
+                    String::new()
+                } else {
+                    draft_text.clone()
+                };
+                if normalized_draft != prev_saved_text {
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == prev_id) {
+                        c.draft = (!normalized_draft.is_empty()).then_some(normalized_draft.clone());
+                    }
+                    if let Some(core) = self.state.core.as_ref() {
+                        let _ = core.set_conversation_state(&prev_id, json!({ "draft": normalized_draft }));
+                    }
                 }
             }
         }
@@ -389,9 +481,13 @@ impl AizuApp {
 
         if let Some(core) = self.state.core.clone() {
             let cid = id.clone();
+            let account_gen = self.state.account_gen;
             cx.spawn(move || {
                 let _ = core.mark_read(&cid);
-                Msg::ConversationDetailLoaded(core.get_conversation(&cid).map_err(|e| e.to_string()))
+                Msg::ConversationDetailLoaded {
+                    account_gen,
+                    result: core.get_conversation(&cid).map_err(|e| e.to_string()),
+                }
             });
         }
 
@@ -416,9 +512,10 @@ impl AizuApp {
         let Some(core) = self.state.core.clone() else {
             return;
         };
+        let account_gen = self.state.account_gen;
         cx.spawn(move || {
             let res = core.get_conversation_media(&conversation_id, kind, 60).map_err(|e| e.to_string());
-            Msg::GalleryLoaded { conversation_id, tab, result: res }
+            Msg::GalleryLoaded { account_gen, conversation_id, tab, result: res }
         });
     }
 
@@ -455,7 +552,11 @@ impl AizuApp {
         let is_active = self.state.active_conversation_id.as_deref() == Some(cid.as_str());
         let list = self.state.messages.entry(cid.clone()).or_default();
         let mut was_new = false;
+        let mut was_incoming_edit = false;
         if let Some(slot) = list.iter_mut().find(|m| m.id == msg.id) {
+            if !msg.is_outgoing() && msg.is_edited && (slot.body != msg.body || !slot.is_edited) {
+                was_incoming_edit = true;
+            }
             *slot = msg.clone();
         } else {
             was_new = true;
@@ -479,6 +580,19 @@ impl AizuApp {
                 }
             }
             self.queue_active_media_decodes(cx);
+        } else if was_incoming_edit
+            && is_active
+            && self.state.window_focused
+            && let Some(core) = self.state.core.clone()
+        {
+            // Match Signal-Desktop `handleEditMessage.preload.ts:328`: mark incoming edits in
+            // the open, focused conversation read immediately so `edited_messages` read receipts
+            // and read syncs fire without waiting for the next chat switch!
+            let cid2 = cid.clone();
+            cx.spawn(move || {
+                let _ = core.mark_read(&cid2);
+                Msg::ActionCompleted(Ok(()))
+            });
         }
     }
 
@@ -612,6 +726,7 @@ impl Program for AizuApp {
     }
 
     fn close_requested(&mut self, _window: WindowKey, cx: &mut Cx<Msg>) -> bool {
+        self.persist_active_draft_before_exit();
         self.cleanup_all_temp_attachments();
         if let Some(core) = self.state.core.take() {
             core.shutdown();
@@ -1015,10 +1130,14 @@ impl Program for AizuApp {
                     }
                 }
             }
-            Msg::ConversationDetailLoaded(Ok(detail)) => {
-                self.upsert_conversation(detail);
+            Msg::ConversationDetailLoaded { account_gen, result } => {
+                if account_gen != self.state.account_gen {
+                    return;
+                }
+                if let Ok(detail) = result {
+                    self.upsert_conversation(detail);
+                }
             }
-            Msg::ConversationDetailLoaded(Err(_)) => {}
 
             Msg::MessagesLoaded { account_gen, conversation_id, prepend, result } => {
                 if account_gen != self.state.account_gen {
@@ -1157,9 +1276,15 @@ impl Program for AizuApp {
                     self.state.overlay = Overlay::None;
                 } else if self.state.emoji_popover_open {
                     self.state.emoji_popover_open = false;
+                } else if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
+                    if let Some(cid) = self.state.active_conversation_id.clone() {
+                        self.restore_draft_after_edit(&cid);
+                    } else {
+                        self.state.composer_mode = ComposerMode::Normal;
+                        self.state.composer = EditorContent::new("");
+                    }
                 } else if !matches!(self.state.composer_mode, ComposerMode::Normal) {
                     self.state.composer_mode = ComposerMode::Normal;
-                    self.state.composer = EditorContent::new("");
                 }
             }
             Msg::ComposerUpWhenEmpty => {
@@ -1172,6 +1297,7 @@ impl Program for AizuApp {
                 {
                     let id = last_mine.id.clone();
                     let body = last_mine.body.clone();
+                    self.stow_active_draft_before_edit();
                     self.state.composer_mode = ComposerMode::Edit { message_id: id, original_body: body.clone() };
                     self.state.composer = EditorContent::new(&body);
                 }
@@ -1180,9 +1306,12 @@ impl Program for AizuApp {
                 let Some(target_cid) = self.state.active_conversation_id.clone() else {
                     return;
                 };
+                let Some(paste_dir) = self.ensure_paste_temp_dir() else {
+                    return;
+                };
+                let account_gen = self.state.account_gen;
                 static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
                 let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let paste_dir = Self::paste_temp_dir();
                 let clip = cx.clipboard_read();
                 cx.spawn(move || {
                     let mimes = clip.types();
@@ -1192,24 +1321,34 @@ impl Program for AizuApp {
 
                     let result = picked.and_then(|(mime, ext)| {
                         let bytes = clip.read_type(mime, Duration::from_secs(2), 25 * 1024 * 1024)?;
-                        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&paste_dir);
-                        let _ = fs::set_permissions(&paste_dir, fs::Permissions::from_mode(0o700));
                         let now = chrono::Utc::now();
                         let stamp = now.format("%Y%m%d-%H%M%S");
                         let nanos = now.timestamp_subsec_nanos();
                         let name = format!("clipboard-{stamp}-{seq:04}.{ext}");
                         let dest = paste_dir.join(format!("paste-{stamp}-{nanos:09}-{seq:04}.{ext}"));
-                        if fs::write(&dest, &bytes).is_err() {
+                        // Create exclusively with `0o600` inside our `O_EXCL` `0o700` TempDir so
+                        // no other local user can pre-create, read, or swap the clipboard file!
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&dest)
+                            .ok()?;
+                        if file.write_all(&bytes).is_err() {
+                            drop(file);
                             let _ = fs::remove_file(&dest);
                             return None;
                         }
-                        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-                        Some((target_cid, dest, name, bytes.len() as u64))
+                        Some((account_gen, target_cid, dest, name, bytes.len() as u64))
                     });
                     Msg::ClipboardImageReady(result)
                 });
             }
-            Msg::ClipboardImageReady(Some((target_cid, path, file_name, size_bytes))) => {
+            Msg::ClipboardImageReady(Some((account_gen, target_cid, path, file_name, size_bytes))) => {
+                if account_gen != self.state.account_gen {
+                    let _ = fs::remove_file(&path);
+                    return;
+                }
                 let att = StagedAttachment {
                     path,
                     file_name,
@@ -1236,6 +1375,34 @@ impl Program for AizuApp {
                 };
                 let body = self.state.composer.text();
                 let trimmed = body.trim().to_owned();
+                if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let ComposerMode::Edit { message_id, .. } =
+                        std::mem::take(&mut self.state.composer_mode)
+                    else {
+                        unreachable!();
+                    };
+                    self.restore_draft_after_edit(&cid);
+                    self.state.emoji_popover_open = false;
+                    self.state.last_typing_sent = None;
+                    if self.state.options.demo {
+                        if let Some(list) = self.state.messages.get_mut(&cid)
+                            && let Some(m) = list.iter_mut().find(|m| m.id == message_id)
+                        {
+                            m.body = trimmed;
+                            m.is_edited = true;
+                        }
+                    } else if let Some(core) = self.state.core.clone() {
+                        cx.spawn(move || {
+                            Msg::ActionCompleted(
+                                core.edit_message(&cid, &message_id, &trimmed).map_err(|e| e.to_string()),
+                            )
+                        });
+                    }
+                    return;
+                }
                 if trimmed.is_empty() && self.state.staged_attachments.is_empty() {
                     return;
                 }
@@ -1249,23 +1416,7 @@ impl Program for AizuApp {
                 self.state.snap_bottom_token += 1;
 
                 match mode {
-                    ComposerMode::Edit { message_id, .. } => {
-                        Self::unlink_temp_attachments(&staged);
-                        if self.state.options.demo {
-                            if let Some(list) = self.state.messages.get_mut(&cid)
-                                && let Some(m) = list.iter_mut().find(|m| m.id == message_id)
-                            {
-                                m.body = trimmed;
-                                m.is_edited = true;
-                            }
-                        } else if let Some(core) = self.state.core.clone() {
-                            cx.spawn(move || {
-                                Msg::ActionCompleted(
-                                    core.edit_message(&cid, &message_id, &trimmed).map_err(|e| e.to_string()),
-                                )
-                            });
-                        }
-                    }
+                    ComposerMode::Edit { .. } => unreachable!(),
                     ComposerMode::Normal | ComposerMode::Reply { .. } => {
                         let quote_id = match &mode {
                             ComposerMode::Reply { message_id, .. } => Some(message_id.clone()),
@@ -1388,6 +1539,14 @@ impl Program for AizuApp {
                                 c.last_message_status = Some("delivered".into());
                             }
                         } else if let Some(core) = self.state.core.clone() {
+                            if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
+                                c.draft = None;
+                            }
+                            // Clear any persisted SQLCipher draft synchronously right on submit so
+                            // sidebar/next-launch/Desktop stop showing sent text as Draft without
+                            // racing a new draft typed while send_message is awaiting the network.
+                            let _ = core.set_conversation_state(&cid, json!({ "draft": "" }));
+                            let account_gen = self.state.account_gen;
                             let paths: Vec<PathBuf> = staged.iter().map(|s| s.path.clone()).collect();
                             let temp_paths: Vec<PathBuf> =
                                 staged.iter().filter(|s| s.is_temp).map(|s| s.path.clone()).collect();
@@ -1419,6 +1578,7 @@ impl Program for AizuApp {
                                     })
                                 };
                                 Msg::MessageSent {
+                                    account_gen,
                                     conversation_id: cid_clone,
                                     failed_draft,
                                     result: res,
@@ -1428,50 +1588,82 @@ impl Program for AizuApp {
                     }
                 }
             }
-            Msg::MessageSent { conversation_id, failed_draft, result } => match result {
-                Ok(Some(msg)) => {
-                    self.upsert_message(msg, cx);
-                    self.state.snap_bottom_token += 1;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    // Restore FULL unsent draft (text, staged attachments, reply mode, AND mentions)
-                    // when sending failed before persisting a retryable message row!
+            Msg::MessageSent { account_gen, conversation_id, failed_draft, result } => {
+                if account_gen != self.state.account_gen {
                     if let Some(draft) = failed_draft {
-                        if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str()) {
-                            let composer_empty = self.state.composer.text().trim().is_empty();
-                            if composer_empty && !draft.text.is_empty() {
-                                self.state.composer = EditorContent::new(&draft.text);
-                                if self.state.active_mentions.is_empty() {
+                        Self::unlink_temp_attachments(&draft.attachments);
+                    }
+                    return;
+                }
+                match result {
+                    Ok(Some(msg)) => {
+                        self.upsert_message(msg, cx);
+                        self.state.snap_bottom_token += 1;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Restore/merge FULL unsent draft (text, staged attachments, reply mode,
+                        // AND mentions) when sending failed before persisting a retryable message
+                        // row — NEVER discard text or unlink temp attachments if the user already
+                        // started composing another message!
+                        if let Some(mut draft) = failed_draft {
+                            if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str()) {
+                                let cur_text = self.state.composer.text();
+                                if cur_text.trim().is_empty() {
+                                    if !draft.text.is_empty() {
+                                        self.state.composer = EditorContent::new(&draft.text);
+                                    }
+                                } else if !draft.text.is_empty() {
+                                    let merged = format!("{}\n{}", draft.text, cur_text);
+                                    self.state.composer = EditorContent::new(&merged);
+                                }
+                                if !draft.mentions.is_empty() {
+                                    draft.mentions.append(&mut self.state.active_mentions);
                                     self.state.active_mentions = draft.mentions;
                                 }
-                            }
-                            if self.state.staged_attachments.is_empty() && !draft.attachments.is_empty() {
-                                self.state.staged_attachments = draft.attachments;
-                            } else {
-                                Self::unlink_temp_attachments(&draft.attachments);
-                            }
-                            if matches!(self.state.composer_mode, ComposerMode::Normal)
-                                && !matches!(draft.mode, ComposerMode::Normal)
+                                if !draft.attachments.is_empty() {
+                                    draft.attachments.append(&mut self.state.staged_attachments);
+                                    self.state.staged_attachments = draft.attachments;
+                                }
+                                if matches!(self.state.composer_mode, ComposerMode::Normal)
+                                    && !matches!(draft.mode, ComposerMode::Normal)
+                                {
+                                    self.state.composer_mode = draft.mode;
+                                }
+                            } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
+                                && !draft.is_empty()
                             {
-                                self.state.composer_mode = draft.mode;
-                            }
-                        } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
-                            && !draft.is_empty()
-                        {
-                            if self.state.drafts.contains_key(&conversation_id) {
-                                Self::unlink_temp_attachments(&draft.attachments);
+                                if let Some(existing) = self.state.drafts.get_mut(&conversation_id) {
+                                    if existing.text.trim().is_empty() {
+                                        existing.text = draft.text;
+                                    } else if !draft.text.is_empty() {
+                                        existing.text = format!("{}\n{}", draft.text, existing.text);
+                                    }
+                                    if !draft.attachments.is_empty() {
+                                        draft.attachments.append(&mut existing.attachments);
+                                        existing.attachments = draft.attachments;
+                                    }
+                                    if !draft.mentions.is_empty() {
+                                        draft.mentions.append(&mut existing.mentions);
+                                        existing.mentions = draft.mentions;
+                                    }
+                                    if matches!(existing.mode, ComposerMode::Normal)
+                                        && !matches!(draft.mode, ComposerMode::Normal)
+                                    {
+                                        existing.mode = draft.mode;
+                                    }
+                                } else {
+                                    self.state.drafts.insert(conversation_id, draft);
+                                }
                             } else {
-                                self.state.drafts.insert(conversation_id, draft);
+                                // Chat no longer exists — clean up temp attachments.
+                                Self::unlink_temp_attachments(&draft.attachments);
                             }
-                        } else {
-                            // Account switched or chat removed — never leak old temp attachments!
-                            Self::unlink_temp_attachments(&draft.attachments);
                         }
+                        self.state.status_banner = Some((format!("Failed to send message: {e}"), true));
                     }
-                    self.state.status_banner = Some((format!("Failed to send message: {e}"), true));
                 }
-            },
+            }
 
             Msg::StartReply(message_id) => {
                 if let Some(m) = self.state.active_messages().iter().find(|m| m.id == message_id) {
@@ -1488,6 +1680,7 @@ impl Program for AizuApp {
             Msg::StartEdit(message_id) => {
                 if let Some(m) = self.state.active_messages().iter().find(|m| m.id == message_id) {
                     let body = m.body.clone();
+                    self.stow_active_draft_before_edit();
                     self.state.composer_mode = ComposerMode::Edit { message_id, original_body: body.clone() };
                     self.state.composer = EditorContent::new(&body);
                     cx.focus("composer-input");
@@ -1495,9 +1688,15 @@ impl Program for AizuApp {
             }
             Msg::CancelComposerMode => {
                 let was_edit = matches!(self.state.composer_mode, ComposerMode::Edit { .. });
-                self.state.composer_mode = ComposerMode::Normal;
                 if was_edit {
-                    self.state.composer = EditorContent::new("");
+                    if let Some(cid) = self.state.active_conversation_id.clone() {
+                        self.restore_draft_after_edit(&cid);
+                    } else {
+                        self.state.composer_mode = ComposerMode::Normal;
+                        self.state.composer = EditorContent::new("");
+                    }
+                } else {
+                    self.state.composer_mode = ComposerMode::Normal;
                 }
             }
             Msg::ToggleEmojiPopover => self.state.emoji_popover_open = !self.state.emoji_popover_open,
@@ -1613,10 +1812,10 @@ impl Program for AizuApp {
                     c.is_pinned = next;
                 }
                 if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.set_conversation_state(&id, json!({ "pinned": next })).map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core.set_conversation_state(&id, json!({ "pinned": next })).map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -1626,10 +1825,10 @@ impl Program for AizuApp {
                     c.is_archived = next;
                 }
                 if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.set_conversation_state(&id, json!({ "archived": next })).map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core.set_conversation_state(&id, json!({ "archived": next })).map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -1642,11 +1841,12 @@ impl Program for AizuApp {
                     }
                 }
                 if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.set_conversation_state(&id, json!({ "markedUnread": next }))
-                                .map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core
+                            .set_conversation_state(&id, json!({ "markedUnread": next }))
+                            .map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -1656,11 +1856,12 @@ impl Program for AizuApp {
                     c.mute_expires_at = (mute_until > 0).then_some(mute_until);
                 }
                 if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.set_conversation_state(&conversation_id, json!({ "mutedUntil": mute_until }))
-                                .map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core
+                            .set_conversation_state(&conversation_id, json!({ "mutedUntil": mute_until }))
+                            .map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -1671,11 +1872,12 @@ impl Program for AizuApp {
                 if !self.state.options.demo
                     && let Some(core) = self.state.core.clone()
                 {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.set_expire_timer(&conversation_id, secs as u32)
-                                .map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core
+                            .set_expire_timer(&conversation_id, secs as u32)
+                            .map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -1687,12 +1889,25 @@ impl Program for AizuApp {
                         verified: true,
                     });
                 } else if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || Msg::SafetyNumberLoaded(core.get_safety_number(&cid).map_err(|e| e.to_string())));
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || {
+                        let res = core.get_safety_number(&cid).map_err(|e| e.to_string());
+                        Msg::SafetyNumberLoaded { account_gen, conversation_id: cid, result: res }
+                    });
                 }
             }
-            Msg::SafetyNumberLoaded(Ok(sn)) => self.state.safety_number = Some(sn),
-            Msg::SafetyNumberLoaded(Err(e)) => {
-                self.state.status_banner = Some((format!("Could not compute safety number: {e}"), true));
+            Msg::SafetyNumberLoaded { account_gen, conversation_id, result } => {
+                if account_gen != self.state.account_gen
+                    || self.state.active_conversation_id.as_deref() != Some(conversation_id.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(sn) => self.state.safety_number = Some(sn),
+                    Err(e) => {
+                        self.state.status_banner = Some((format!("Could not compute safety number: {e}"), true));
+                    }
+                }
             }
             Msg::ToggleVerified(cid) => {
                 if self.state.options.demo {
@@ -1722,8 +1937,17 @@ impl Program for AizuApp {
                 }
                 Err(e) => self.state.status_banner = Some((format!("Verification update failed: {e}"), true)),
             },
-            Msg::GalleryLoaded { result: Ok(items), .. } => self.state.gallery_items = items,
-            Msg::GalleryLoaded { result: Err(_), .. } => {}
+            Msg::GalleryLoaded { account_gen, conversation_id, tab, result } => {
+                if account_gen != self.state.account_gen
+                    || self.state.active_conversation_id.as_deref() != Some(conversation_id.as_str())
+                    || self.state.inspector_tab != tab
+                {
+                    return;
+                }
+                if let Ok(items) = result {
+                    self.state.gallery_items = items;
+                }
+            }
 
             // Media & Lightbox
             Msg::MediaDecoded { account_gen, key, result } => {
@@ -2451,11 +2675,17 @@ impl Program for AizuApp {
                     self.select_conversation(target_conversation_id, cx);
                 } else if let Some(core) = self.state.core.clone() {
                     let target = target_conversation_id.clone();
+                    let account_gen = self.state.account_gen;
                     cx.spawn(move || {
                         let res = core
                             .forward_message(&message_id, &target)
                             .map_err(|e| e.to_string());
-                        Msg::MessageSent { conversation_id: target, failed_draft: None, result: res }
+                        Msg::MessageSent {
+                            account_gen,
+                            conversation_id: target,
+                            failed_draft: None,
+                            result: res,
+                        }
                     });
                     self.select_conversation(target_conversation_id, cx);
                 }
@@ -2488,11 +2718,12 @@ impl Program for AizuApp {
                         }
                     }
                 } else if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.respond_message_request(&conversation_id, &action)
-                                .map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core
+                            .respond_message_request(&conversation_id, &action)
+                            .map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -2517,11 +2748,12 @@ impl Program for AizuApp {
                         c.title = title.trim().to_owned();
                     }
                 } else if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.update_group_name(&conversation_id, &title)
-                                .map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core
+                            .update_group_name(&conversation_id, &title)
+                            .map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -2532,10 +2764,10 @@ impl Program for AizuApp {
                         c.is_archived = true;
                     }
                 } else if let Some(core) = self.state.core.clone() {
-                    cx.spawn(move || {
-                        Msg::ConversationDetailLoaded(
-                            core.leave_group(&conversation_id).map_err(|e| e.to_string()),
-                        )
+                    let account_gen = self.state.account_gen;
+                    cx.spawn(move || Msg::ConversationDetailLoaded {
+                        account_gen,
+                        result: core.leave_group(&conversation_id).map_err(|e| e.to_string()),
                     });
                 }
             }
@@ -2614,11 +2846,12 @@ impl Program for AizuApp {
                     self.upsert_message(msg, cx);
                 } else if let Some(core) = self.state.core.clone() {
                     self.state.voice_recording = Default::default();
+                    let account_gen = self.state.account_gen;
                     cx.spawn(move || {
                         let res = core
                             .finish_voice_recording_and_send(&cid)
                             .map_err(|e| e.to_string());
-                        Msg::MessageSent { conversation_id: cid, failed_draft: None, result: res }
+                        Msg::MessageSent { account_gen, conversation_id: cid, failed_draft: None, result: res }
                     });
                 }
             }
@@ -2782,6 +3015,7 @@ impl Program for AizuApp {
                 }
             }
             Msg::QuitRequested => {
+                self.persist_active_draft_before_exit();
                 self.cleanup_all_temp_attachments();
                 if let Some(core) = self.state.core.take() {
                     core.shutdown();

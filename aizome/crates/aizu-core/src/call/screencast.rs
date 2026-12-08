@@ -182,6 +182,7 @@ impl ScreenCastCapture {
             .map_err(|e| format!("spawn screencast converter: {e}"))?;
 
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let pw_mb = Arc::clone(&conv_mailbox);
         let frame_interval = Duration::from_millis((1000 / fps.max(5)) as u64);
 
@@ -189,14 +190,15 @@ impl ScreenCastCapture {
             .name("aizu-screencast".into())
             .spawn(move || {
                 if let Err(e) =
-                    run_pipewire_screencast(quit_rx, pw_fd, node_id, frame_interval, pw_mb)
+                    run_pipewire_screencast(quit_rx, ready_tx.clone(), pw_fd, node_id, frame_interval, pw_mb)
                 {
+                    let _ = ready_tx.try_send(Err(e.clone()));
                     log::warn!("PipeWire ScreenCast stream ended: {e}");
                 }
             })
             .map_err(|e| format!("spawn screencast thread: {e}"))?;
 
-        Ok(Self {
+        let mut cap = Self {
             quit_tx: Some(quit_tx),
             pw_thread: Some(pw_thread),
             conv_stop,
@@ -206,7 +208,30 @@ impl ScreenCastCapture {
             latest,
             width: target_w,
             height: target_h,
-        })
+        };
+
+        // Wait up to 3s for PipeWire to link and enter Paused/Streaming before returning Ok so a
+        // vanished node or PipeWire error NEVER tears down a working camera for a dead stream!
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                cap.stop();
+                return Err("Timed out connecting to PipeWire ScreenCast stream".into());
+            }
+            match ready_rx.recv_timeout(rem.min(Duration::from_millis(100))) {
+                Ok(Ok(())) => return Ok(cap),
+                Ok(Err(e)) => {
+                    cap.stop();
+                    return Err(e);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    cap.stop();
+                    return Err("PipeWire ScreenCast stream exited before connecting".into());
+                }
+            }
+        }
     }
 
     pub fn take_latest(&self) -> Option<CapturedFrame> {
@@ -413,21 +438,27 @@ where
     };
     let still_pending = active_request.lock().ok().and_then(|mut g| g.take());
     if outcome.is_err() {
-        // On timeout or cancellation, dismiss the active Request (if cancel() didn't already)
-        // and close the D-Bus connection so the `aizu-portal-wait` thread exits immediately.
-        if let Some((c, p)) = still_pending {
-            if let Ok(proxy) = zbus::blocking::Proxy::new(
-                &c,
-                "org.freedesktop.portal.Desktop",
-                p.as_str(),
-                "org.freedesktop.portal.Request",
-            ) {
-                let _: Result<(), _> = proxy.call("Close", &());
-            }
-            let _ = c.close();
-        } else {
-            let _ = conn.clone().close();
-        }
+        // On timeout or cancellation, close the portal Request and D-Bus connection on a detached
+        // thread (with a bounded 5s method_timeout on `conn`) so a hung `xdg-desktop-portal` can
+        // NEVER block the picker timeout return, while closing `conn` unblocks `aizu-portal-wait`!
+        let close_conn = conn.clone();
+        let _ = std::thread::Builder::new()
+            .name("aizu-portal-timeout-close".into())
+            .spawn(move || {
+                if let Some((c, p)) = still_pending {
+                    if let Ok(proxy) = zbus::blocking::Proxy::new(
+                        &c,
+                        "org.freedesktop.portal.Desktop",
+                        p.as_str(),
+                        "org.freedesktop.portal.Request",
+                    ) {
+                        let _: Result<(), _> = proxy.call("Close", &());
+                    }
+                    let _ = c.close();
+                } else {
+                    let _ = close_conn.close();
+                }
+            });
     }
     let (code, results) = outcome?;
 
@@ -448,7 +479,12 @@ fn request_portal_screencast_blocking(
     if cancelled.load(Ordering::Acquire) {
         return Err("Screen share cancelled".into());
     }
-    let conn = zbus::blocking::Connection::session()
+    // Configure an explicit 5s D-Bus method timeout so a hung `xdg-desktop-portal` cannot park
+    // `Request::Close` / `CreateSession` / `SelectSources` / `OpenPipeWireRemote` indefinitely!
+    let conn = zbus::blocking::connection::Builder::session()
+        .map_err(|e| format!("D-Bus session builder failed: {e}"))?
+        .method_timeout(Duration::from_secs(5))
+        .build()
         .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
     let proxy = zbus::blocking::Proxy::new(
         &conn,
@@ -561,6 +597,7 @@ struct VideoFormatState {
 
 fn run_pipewire_screencast(
     quit_rx: pw::channel::Receiver<()>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
     pw_fd: OwnedFd,
     node_id: u32,
     frame_interval: Duration,
@@ -592,9 +629,27 @@ fn run_pipewire_screencast(
     let fmt_p = Arc::clone(&fmt_state);
     let fmt_c = Arc::clone(&fmt_state);
     let last_frame = Arc::new(Mutex::new(Instant::now() - frame_interval));
+    let mut ready_state_tx = Some(ready_tx);
+    let loop_err_weak = mainloop.downgrade();
 
     let _listener = stream
         .add_local_listener::<()>()
+        .state_changed(move |_stream, _ud, _old, new| match new {
+            pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming => {
+                if let Some(tx) = ready_state_tx.take() {
+                    let _ = tx.try_send(Ok(()));
+                }
+            }
+            pw::stream::StreamState::Error(err) => {
+                if let Some(tx) = ready_state_tx.take() {
+                    let _ = tx.try_send(Err(format!("PipeWire ScreenCast stream error: {err}")));
+                }
+                if let Some(ml) = loop_err_weak.upgrade() {
+                    ml.quit();
+                }
+            }
+            _ => {}
+        })
         .param_changed(move |stream, _ud, id, param| {
             if id != spa::sys::SPA_PARAM_Format {
                 return;

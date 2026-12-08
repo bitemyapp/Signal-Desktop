@@ -348,28 +348,33 @@ impl NativeCore {
     }
 
     pub fn start_voice_recording(&self) -> Result<VoiceRecordingState, CoreError> {
-        let (vn, input_dev) = {
+        let (vn, input_dev, op_epoch) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
-            (Arc::clone(&sess.voice_notes), sess.net.calls().selected_devices().audio_input)
+            (
+                Arc::clone(&sess.voice_notes),
+                sess.net.calls().selected_devices().audio_input,
+                sess.net.current_account_epoch(),
+            )
         };
-        vn.start_recording(input_dev.as_deref())
+        vn.start_recording(input_dev.as_deref(), op_epoch)
     }
 
     pub fn finish_voice_recording_and_send(
         &self,
         conversation_id: &str,
     ) -> Result<Option<WireMessage>, CoreError> {
-        let (vn, net, temp_dir) = {
+        let (vn, net, db_arc, temp_dir) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
             (
                 Arc::clone(&sess.voice_notes),
                 Arc::clone(&sess.net),
+                Arc::clone(&sess.db),
                 sess.temp_media.path().to_path_buf(),
             )
         };
-        let (ogg_path, duration_ms) = vn.finish_recording(&temp_dir)?;
+        let (ogg_path, duration_ms) = vn.finish_recording(&temp_dir, &db_arc)?;
         let cid = conversation_id.to_owned();
         let att = crate::net::OutboundAttachment {
             path: ogg_path.to_string_lossy().into_owned(),
@@ -380,9 +385,10 @@ impl NativeCore {
             net.send_text_message(&cid, "", None, &[att], &[], None, true, Some(duration_ms))
                 .await
         });
-        if res.is_ok() {
-            let _ = fs::remove_file(&ogg_path);
-        }
+        // Always unlink the temporary plaintext Ogg file whether send succeeded or failed
+        // (`send_text_message` already encrypted & staged into `attachments.noindex` before upload,
+        // and on pre-persist / account-switch error leaving plaintext in `temp_media` would leak!).
+        let _ = fs::remove_file(&ogg_path);
         res
     }
 
@@ -399,6 +405,11 @@ impl NativeCore {
         message_id: &str,
         attachment_index: usize,
     ) -> Result<VoicePlaybackState, CoreError> {
+        let op_epoch = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            sess.net.current_account_epoch()
+        };
         let resolved = self.resolve_attachment(message_id, attachment_index, false)?;
         let path_str = resolved
             .path
@@ -408,7 +419,13 @@ impl NativeCore {
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
             (Arc::clone(&sess.voice_notes), sess.net.calls().selected_devices().audio_output)
         };
-        vn.toggle_playback(message_id, attachment_index, Path::new(&path_str), out_dev.as_deref())
+        vn.toggle_playback(
+            message_id,
+            attachment_index,
+            Path::new(&path_str),
+            out_dev.as_deref(),
+            op_epoch,
+        )
     }
 
     pub fn stop_voice_playback(&self) {

@@ -227,6 +227,8 @@ pub struct EarlyEditRow {
     pub edit_ts: u64,
     pub server_ts: u64,
     pub is_outgoing_sync: bool,
+    pub was_sealed: bool,
+    pub sync_outcomes: Option<Vec<(String, bool)>>,
     pub dm_bytes: Vec<u8>,
 }
 
@@ -1193,6 +1195,26 @@ impl SignalDb {
         (!aci.is_empty()).then(|| aci.to_lowercase())
     }
 
+    /// Fallible variant of `our_aci()` that distinguishes a genuinely absent `uuid_id` row
+    /// (`Ok(None)`) from a transient SQLite read error (`Err`), required for safe migrations.
+    fn try_our_aci(&self) -> Result<Option<String>, CoreError> {
+        let raw_opt: Option<String> = self
+            .conn
+            .query_row("SELECT json FROM items WHERE id = 'uuid_id'", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| core_err(format!("read items.uuid_id: {e}")))?;
+        let Some(raw) = raw_opt else {
+            return Ok(None);
+        };
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| core_err(format!("parse items.uuid_id json: {e}")))?;
+        let Some(uuid_id) = parsed.get("value").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let (aci, _) = split_encoded_id(uuid_id);
+        Ok((!aci.is_empty()).then(|| normalize_service_id(aci)))
+    }
+
     pub fn account_credentials(&self) -> Option<AccountCredentials> {
         let uuid_id = self.get_item("uuid_id")?.as_str()?.to_owned();
         let (aci_raw, dev_opt) = split_encoded_id(&uuid_id);
@@ -1723,6 +1745,8 @@ impl SignalDb {
                     edit_ts INTEGER NOT NULL,
                     server_ts INTEGER NOT NULL,
                     is_outgoing_sync INTEGER NOT NULL,
+                    was_sealed INTEGER NOT NULL DEFAULT 0,
+                    sync_outcomes_json TEXT,
                     dm_bytes BLOB NOT NULL,
                     created_at INTEGER NOT NULL,
                     PRIMARY KEY (owner_aci, conversation_id, sender_sid, target_sent_at, edit_ts)
@@ -1797,15 +1821,30 @@ impl SignalDb {
             );
         }
 
-        let active_owner = self.our_aci().map(|s| normalize_service_id(&s));
+        // Upgrade existing `aizu_early_edits` tables to persist `was_sealed` and `sync_outcomes_json`.
+        let ee_cols = table_columns(&self.conn, "aizu_early_edits");
+        if !ee_cols.contains("was_sealed") {
+            let _ = self.conn.execute(
+                "ALTER TABLE aizu_early_edits ADD COLUMN was_sealed INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+        }
+        if !ee_cols.contains("sync_outcomes_json") {
+            let _ = self.conn.execute(
+                "ALTER TABLE aizu_early_edits ADD COLUMN sync_outcomes_json TEXT",
+                [],
+            );
+        }
 
-        // Migrate any live (<24h) rows from legacy `aizu_send_log` belonging to `active_owner`
+        // Migrate any live (<24h) rows from legacy `aizu_send_log` belonging to the active account
         // into Desktop's canonical `sendLogPayloads` / `sendLogRecipients` / `sendLogMessageIds`
-        // and DROP `aizu_send_log` inside ONE crash-atomic SQLite savepoint so a mid-migration
-        // crash can NEVER leave both tables present and create duplicate sendLogPayloads rows!
+        // and DROP `aizu_send_log` inside ONE crash-atomic SQLite savepoint. Use `try_our_aci()?`
+        // inside the savepoint so a transient read error on `items.uuid_id` rolls back instead of
+        // skipping all rows and dropping `aizu_send_log`!
         if table_exists(&self.conn, "aizu_send_log") {
             let _ = self.in_savepoint("aizu_migrate_send_log_sp", || {
-                if let Some(ref aci) = active_owner {
+                let mig_owner = self.try_our_aci()?;
+                if let Some(ref aci) = mig_owner {
                     let sl_cols = table_columns(&self.conn, "aizu_send_log");
                     let cutoff = now_ms().saturating_sub(24 * 3600 * 1000) as i64;
                     if sl_cols.contains("owner_aci")
@@ -1868,6 +1907,7 @@ impl SignalDb {
             });
         }
 
+        let active_owner = self.our_aci().map(|s| normalize_service_id(&s));
         let prev_meta_owner: Option<String> = self
             .conn
             .query_row(
@@ -2389,6 +2429,8 @@ impl SignalDb {
         edit_ts: u64,
         server_ts: u64,
         is_outgoing_sync: bool,
+        was_sealed: bool,
+        sync_outcomes: Option<&[(String, bool)]>,
         dm_bytes: &[u8],
     ) -> Result<(), CoreError> {
         if self.read_only || target_sent_at == 0 || !table_exists(&self.conn, "aizu_early_edits") {
@@ -2404,11 +2446,14 @@ impl SignalDb {
             "DELETE FROM aizu_early_edits WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
             params![cutoff, &owner_norm],
         );
+        let outcomes_json: Option<String> = sync_outcomes
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::to_string(s).ok());
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO aizu_early_edits
-                 (owner_aci, conversation_id, sender_sid, target_sent_at, edit_ts, server_ts, is_outgoing_sync, dm_bytes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (owner_aci, conversation_id, sender_sid, target_sent_at, edit_ts, server_ts, is_outgoing_sync, was_sealed, sync_outcomes_json, dm_bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     &owner_norm,
                     conversation_id,
@@ -2417,6 +2462,8 @@ impl SignalDb {
                     edit_ts as i64,
                     server_ts as i64,
                     if is_outgoing_sync { 1i64 } else { 0i64 },
+                    if was_sealed { 1i64 } else { 0i64 },
+                    outcomes_json.as_deref(),
                     dm_bytes,
                     now_ms() as i64,
                 ],
@@ -2442,7 +2489,7 @@ impl SignalDb {
         let rows: Vec<EarlyEditRow> = self
             .conn
             .prepare(
-                "SELECT edit_ts, server_ts, is_outgoing_sync, dm_bytes
+                "SELECT edit_ts, server_ts, is_outgoing_sync, was_sealed, sync_outcomes_json, dm_bytes
                  FROM aizu_early_edits
                  WHERE lower(owner_aci) = lower(?1) AND conversation_id = ?2
                    AND lower(sender_sid) = lower(?3) AND target_sent_at = ?4
@@ -2451,11 +2498,17 @@ impl SignalDb {
             .ok()
             .and_then(|mut stmt| {
                 stmt.query_map(params![&owner_norm, conversation_id, &norm, target_ts as i64], |r| {
+                    let outcomes_str: Option<String> = r.get(4)?;
+                    let sync_outcomes = outcomes_str
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Vec<(String, bool)>>(s).ok());
                     Ok(EarlyEditRow {
                         edit_ts: r.get::<_, i64>(0)?.max(0) as u64,
                         server_ts: r.get::<_, i64>(1)?.max(0) as u64,
                         is_outgoing_sync: r.get::<_, i64>(2)? != 0,
-                        dm_bytes: r.get(3)?,
+                        was_sealed: r.get::<_, i64>(3)? != 0,
+                        sync_outcomes,
+                        dm_bytes: r.get(5)?,
                     })
                 })
                 .ok()
@@ -5512,32 +5565,84 @@ impl SignalDb {
                 if !unid.is_empty() {
                     obj.insert("unidentifiedDeliveries".into(), json!(unid));
                 }
-                // Synchronize Signal-Desktop's `sendStateByConversationId` for delivered recipients
-                // so retried Desktop partial-send rows transition cleanly from Failed -> Sent!
-                if let Some(send_states) = obj
-                    .get_mut("sendStateByConversationId")
-                    .and_then(Value::as_object_mut)
+                // Populate/update Signal-Desktop's canonical `sendStateByConversationId` for EVERY
+                // recipient (both delivered -> Sent and undelivered audience -> Failed on error),
+                // even when a brand-new Aizu outgoing row had no map yet, so Desktop never skips
+                // legacy migration and rejects receipts for the 2nd+ group member!
+                let mut delivered_keys: HashSet<String> = HashSet::new();
+                let mut delivered_sids: HashSet<String> = HashSet::new();
+                let mut send_states = obj
+                    .get("sendStateByConversationId")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (sid, _) in delivered_outcomes {
+                    let norm = normalize_service_id(sid);
+                    delivered_sids.insert(norm.clone());
+                    let rcid_opt = self.find_conversation_id_by_service_id(&norm);
+                    let target_key = rcid_opt
+                        .as_deref()
+                        .filter(|k| send_states.contains_key(*k))
+                        .or_else(|| send_states.contains_key(&norm).then_some(norm.as_str()))
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| rcid_opt.clone().unwrap_or_else(|| norm.clone()));
+                    if let Some(rcid) = rcid_opt {
+                        delivered_keys.insert(rcid);
+                    }
+                    delivered_keys.insert(norm);
+                    let entry = send_states
+                        .entry(target_key)
+                        .or_insert_with(|| json!({ "status": "Sent", "updatedAt": now }));
+                    if let Some(eobj) = entry.as_object_mut() {
+                        let cur = eobj.get("status").and_then(Value::as_str).unwrap_or("");
+                        if cur != "Delivered" && cur != "Read" && cur != "Viewed" {
+                            eobj.insert("status".into(), json!("Sent"));
+                            eobj.insert("updatedAt".into(), json!(now));
+                            eobj.remove("error");
+                        }
+                    }
+                }
+                for (k, entry) in send_states.iter_mut() {
+                    if delivered_keys.contains(k)
+                        && let Some(eobj) = entry.as_object_mut()
+                    {
+                        let cur = eobj.get("status").and_then(Value::as_str).unwrap_or("");
+                        if cur != "Delivered" && cur != "Read" && cur != "Viewed" {
+                            eobj.insert("status".into(), json!("Sent"));
+                            eobj.insert("updatedAt".into(), json!(now));
+                            eobj.remove("error");
+                        }
+                    }
+                }
+                if !sent_ok
+                    && let Some(aud) = obj.get("aizuRetryAudience").and_then(Value::as_array)
                 {
-                    let mut delivered_cids: HashSet<String> = HashSet::new();
-                    for (sid, _) in delivered_outcomes {
+                    for sid in aud.iter().filter_map(Value::as_str) {
                         let norm = normalize_service_id(sid);
-                        if let Some(rcid) = self.find_conversation_id_by_service_id(&norm) {
-                            delivered_cids.insert(rcid);
-                        }
-                        delivered_cids.insert(norm);
-                    }
-                    for (k, entry) in send_states.iter_mut() {
-                        if delivered_cids.contains(k)
-                            && let Some(eobj) = entry.as_object_mut()
+                        if delivered_sids.contains(&norm)
+                            || sent_to.iter().any(|s| s.eq_ignore_ascii_case(&norm))
                         {
-                            let cur = eobj.get("status").and_then(Value::as_str).unwrap_or("");
-                            if cur != "Delivered" && cur != "Read" && cur != "Viewed" {
-                                eobj.insert("status".into(), json!("Sent"));
-                                eobj.insert("updatedAt".into(), json!(now));
-                                eobj.remove("error");
-                            }
+                            continue;
+                        }
+                        let rcid_opt = self.find_conversation_id_by_service_id(&norm);
+                        let key = rcid_opt
+                            .as_deref()
+                            .filter(|k| send_states.contains_key(*k))
+                            .or_else(|| send_states.contains_key(&norm).then_some(norm.as_str()))
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| rcid_opt.unwrap_or(norm));
+                        let cur = send_states
+                            .get(&key)
+                            .and_then(|v| v.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !matches!(cur, "Sent" | "Delivered" | "Read" | "Viewed") {
+                            send_states.insert(key, json!({ "status": "Failed", "updatedAt": now }));
                         }
                     }
+                }
+                if !send_states.is_empty() {
+                    obj.insert("sendStateByConversationId".into(), Value::Object(send_states));
                 }
             }
             // Start disappearing timer on first successful delivery (even partial) and NEVER
@@ -10645,5 +10750,67 @@ mod tests {
             ],
             "middle-revision insert at index 1 must keep -1 and 0 fixed and shift 1 -> 2"
         );
+
+        // 17. Round 11 GPT M3: `finalize_outgoing_message_send` populates `sendStateByConversationId`
+        //     for BOTH delivered ("Sent") and failed ("Failed" from `aizuRetryAudience`) recipients!
+        let bob = "33333333-3333-4333-8333-333333333333";
+        let alice_cid = db_idx.ensure_direct_conversation(alice, Some("Alice")).unwrap();
+        let bob_cid = db_idx.ensure_direct_conversation(bob, Some("Bob")).unwrap();
+        let grp_cid = db_idx
+            .ensure_group_conversation("grp-r11-sendstate", Some(&B64.encode([0x55u8; 32])))
+            .unwrap();
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r11-ss",
+                    "conversationId": grp_cid,
+                    "type": "outgoing",
+                    "sent_at": 2000,
+                    "timestamp": 2000,
+                    "received_at": 2000,
+                    "received_at_ms": 2000,
+                    "body": "group send state check",
+                    "aizuRetryAudience": [alice, bob],
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .finalize_outgoing_message_send(
+                "m-r11-ss",
+                false,
+                Some("partial failure"),
+                &[(alice.to_owned(), true)],
+                0,
+                2500,
+            )
+            .unwrap();
+        let raw_ss = db_idx.get_message_raw("m-r11-ss").unwrap();
+        let ss_map = raw_ss["sendStateByConversationId"]
+            .as_object()
+            .expect("sendStateByConversationId must be initialized on new Aizu sends");
+        assert_eq!(ss_map.get(&alice_cid).and_then(|v| v["status"].as_str()), Some("Sent"));
+        assert_eq!(ss_map.get(&bob_cid).and_then(|v| v["status"].as_str()), Some("Failed"));
+
+        // 18. Round 11 GPT M2: `aizu_early_edits` persists & returns `was_sealed` and `sync_outcomes`.
+        let outcomes = vec![(alice.to_owned(), true), (bob.to_owned(), false)];
+        db_idx
+            .record_early_edit(
+                our_aci,
+                &grp_cid,
+                our_aci,
+                3000,
+                3100,
+                3100,
+                true,
+                true,
+                Some(&outcomes),
+                b"dm-bytes",
+            )
+            .unwrap();
+        let rows = db_idx.consume_early_edits(our_aci, &grp_cid, our_aci, 3000);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].was_sealed);
+        assert_eq!(rows[0].sync_outcomes.as_deref(), Some(outcomes.as_slice()));
     }
 }

@@ -347,9 +347,10 @@ pub fn persist_linked_account(
         } else {
             let _ = db.remove_item("authCredentialSalt");
         }
-        if let Some(rr) = read_receipts {
-            db.set_setting_bool("read-receipt-setting", rr)?;
-        }
+        // Match Signal-Desktop `ProvisioningCipher.node.ts:151` + `AccountManager.preload.ts:1361`:
+        // an absent `ProvisionMessage.readReceipts` explicitly defaults to `false` (even on
+        // same-account relink where an older local setting may have been `true`).
+        db.set_setting_bool("read-receipt-setting", read_receipts.unwrap_or(false))?;
         // Persist an explicit initial-sync marker so slow (>20s) connects or restarts after linking
         // ALWAYS request Contacts, Blocked, and Configuration from the primary device!
         db.put_item("aizuNeedsInitialSync", &serde_json::json!(true))?;
@@ -1068,6 +1069,15 @@ mod tests {
         assert!(
             db.get_setting_bool("read-receipt-setting", false),
             "ProvisionMessage.readReceipts must be persisted at link time"
+        );
+
+        // Round 11 GPT H10: same-account relink with `read_receipts = None` MUST reset
+        // `read-receipt-setting` back to `false` (matching Desktop ProvisioningCipher.node.ts:151)!
+        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys), None, None)
+            .expect("same-account relink with absent readReceipts");
+        assert!(
+            !db.get_setting_bool("read-receipt-setting", true),
+            "same-account relink with absent readReceipts must reset read-receipt-setting to false"
         );
 
         let reloaded = db.account_credentials().expect("reload credentials");
