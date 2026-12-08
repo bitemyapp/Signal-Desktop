@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
     BodyRangeKind, ConversationKind, CoreError, MediaGalleryItem, MessageKind, MessageStatus,
-    WireAttachment, WireBodyRange, WireConversation, WireDraftVoiceNote, WireGroupMember,
-    WireLinkPreview, WireMessage, WireQuote, WireReaction, WireSearchResult,
+    WireAttachment, WireBodyRange, WireConversation, WireDraftAttachment, WireDraftVoiceNote,
+    WireGroupMember, WireLinkPreview, WireMessage, WireQuote, WireReaction, WireSearchResult,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -1697,6 +1697,7 @@ impl SignalDb {
                 "aizu_pending_body_attachments",
                 "aizu_pending_submissions",
                 "aizu_draft_voice_notes",
+                "aizu_draft_attachments",
                 "aizu_send_log_resends",
                 "aizu_send_log",
                 "aizu_meta",
@@ -1842,6 +1843,15 @@ impl SignalDb {
                     conversation_id TEXT NOT NULL,
                     duration_ms INTEGER NOT NULL,
                     ogg_bytes BLOB NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS aizu_draft_attachments (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner_aci TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    bytes BLOB NOT NULL,
                     created_at INTEGER NOT NULL
                 );
                 -- Metadata-only resend counter referencing Desktop's canonical `sendLogPayloads.id`
@@ -2028,6 +2038,7 @@ impl SignalDb {
                 "aizu_pending_body_attachments",
                 "aizu_pending_submissions",
                 "aizu_draft_voice_notes",
+                "aizu_draft_attachments",
                 "aizu_send_log_resends",
             ] {
                 if table_exists(&self.conn, tbl) {
@@ -3079,6 +3090,22 @@ impl SignalDb {
             [&owner_norm],
         );
         let now = now_ms() as i64;
+        // Backfill any Desktop-originated pending `long-message` rows in normalized
+        // `message_attachments` into `aizu_pending_body_attachments` so Aizu discovers and drains
+        // them cleanly after a Desktop handoff (Round 18 M4)!
+        if table_exists(&self.conn, "message_attachments")
+            && table_exists(&self.conn, "aizu_pending_body_attachments")
+        {
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO aizu_pending_body_attachments
+                 (message_id, owner_aci, created_at, attempts, next_retry_at)
+                 SELECT DISTINCT ma.messageId, ?1, ?2, 0, 0
+                 FROM message_attachments ma
+                 INNER JOIN messages m ON m.id = ma.messageId
+                 WHERE ma.attachmentType = 'long-message' AND COALESCE(ma.pending, 0) = 1",
+                params![&owner_norm, now],
+            );
+        }
         let mut ready = Vec::with_capacity(limit);
         if let Ok(mut stmt) = self.conn.prepare(
             "SELECT message_id, attempts FROM aizu_pending_body_attachments
@@ -3241,8 +3268,9 @@ impl SignalDb {
         })
     }
 
-    /// Return the maximum `sent_at` / `editMessageTimestamp` among recent outgoing messages so
-    /// `SignalNet::next_outgoing_timestamp` stays monotonic even after a backward system clock jump!
+    /// Return the maximum `sent_at` / `editMessageTimestamp` among OUR outgoing messages ONLY
+    /// (never incoming peer edits!) so `SignalNet::next_outgoing_timestamp` stays monotonic even
+    /// after a backward system clock jump without allowing a fast-clock peer to skew our clock!
     pub fn max_outgoing_timestamp(&self) -> u64 {
         if !table_exists(&self.conn, "messages") {
             return 0;
@@ -3258,12 +3286,46 @@ impl SignalDb {
             .unwrap_or(0);
         let max_edit: i64 = if table_exists(&self.conn, "edited_messages") {
             self.conn
-                .query_row("SELECT COALESCE(MAX(sentAt), 0) FROM edited_messages", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COALESCE(MAX(e.sentAt), 0)
+                     FROM edited_messages e
+                     INNER JOIN messages m ON m.id = e.messageId
+                     WHERE COALESCE(m.type, json_extract(m.json, '$.type')) = 'outgoing'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap_or(0)
         } else {
             0
         };
         (max_sent.max(max_edit)).max(0) as u64
+    }
+
+    /// Load a string item value (e.g. `accountEntropyPool`) from Signal-Desktop's `items`.
+    pub fn load_item_string(&self, item_id: &str) -> Option<String> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT json FROM items WHERE id = ?1", [item_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        v.get("value")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Load a numeric item value (e.g. `storageManifestVersion` or `synced_at`) from `items`.
+    pub fn load_item_u64(&self, item_id: &str) -> Option<u64> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT json FROM items WHERE id = ?1", [item_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        v.get("value").and_then(Value::as_u64)
     }
 
     /// Load a binary/base64 item value (e.g. `storageKey` or `masterKey`) from Signal-Desktop's `items`.
@@ -3290,7 +3352,9 @@ impl SignalDb {
     }
 
     /// Update a contact conversation's Storage Service metadata after uploading an updated
-    /// `ContactRecord` (`storageID`, `storageVersion`, and clearing `needsStorageServiceSync`).
+    /// `ContactRecord` (`storageID`, `storageVersion`). ONLY clears `needsStorageServiceSync`
+    /// when Aizu itself marked `aizuStorageSyncOnly: true` so pre-existing offline Desktop changes
+    /// (such as mute/archive) are NEVER dropped!
     pub fn update_conversation_storage_metadata(
         &self,
         service_id: &str,
@@ -3307,10 +3371,92 @@ impl SignalDb {
         {
             obj.insert("storageID".into(), json!(storage_id_b64));
             obj.insert("storageVersion".into(), json!(storage_version));
-            obj.insert("needsStorageServiceSync".into(), json!(false));
+            if obj
+                .remove("aizuStorageSyncOnly")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                obj.insert("needsStorageServiceSync".into(), json!(false));
+            }
             self.upsert_conversation_raw(&cid, &c)?;
         }
         Ok(())
+    }
+
+    /// Apply a remote Signal Storage Service `ContactRecord`'s verification state (`0=DEFAULT`,
+    /// `1=VERIFIED`, `2=UNVERIFIED`) matching Signal-Desktop `storageRecordOps.preload.ts:1747-1774`:
+    /// updates local `identityKeys.verified` + `conversations.json["verified"]` whenever we have no
+    /// local identity key OR our stored `publicKey` matches `remote_pk` (never overwriting a newer
+    /// rotated identity key!). Returns `Ok(Some(WireConversation))` if the conversation changed.
+    pub fn apply_contact_verification_from_storage_service(
+        &self,
+        service_id: &str,
+        remote_pk: &[u8],
+        remote_verified: u8,
+        storage_id_b64: &str,
+        storage_version: u64,
+    ) -> Result<Option<WireConversation>, CoreError> {
+        if self.read_only || remote_pk.is_empty() {
+            return Ok(None);
+        }
+        let sid = normalize_service_id(service_id);
+        let existing_id = self.load_identity_key(&sid);
+        let keys_match = existing_id
+            .as_ref()
+            .is_none_or(|row| row.public_key.as_slice() == remote_pk);
+        if !keys_match {
+            return Ok(None);
+        }
+        let prev_verified = existing_id.as_ref().map(|r| r.verified);
+        let first_use = existing_id.as_ref().is_none_or(|r| r.first_use);
+        let ts = existing_id
+            .as_ref()
+            .map(|r| r.timestamp.max(1))
+            .unwrap_or_else(|| now_ms().max(1) as i64);
+        let mut changed = false;
+        self.in_savepoint("aizu_apply_storage_contact_verify", || {
+            if prev_verified != Some(remote_verified as i64) {
+                let val = json!({
+                    "id": sid,
+                    "publicKey": B64.encode(remote_pk),
+                    "firstUse": first_use,
+                    "timestamp": ts,
+                    "verified": remote_verified,
+                    "nonblockingApproval": true,
+                });
+                let raw = serde_json::to_string(&val).map_err(|e| core_err(e.to_string()))?;
+                self.upsert_key_json_dedup("identityKeys", &sid, &raw)?;
+                changed = true;
+            }
+            if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
+                && let Some(mut c) = self.get_conversation_raw(&cid)
+                && let Some(obj) = c.as_object_mut()
+            {
+                let convo_prev_ver = obj.get("verified").and_then(Value::as_u64);
+                let convo_prev_sid = obj.get("storageID").and_then(Value::as_str);
+                let convo_prev_sv = obj.get("storageVersion").and_then(Value::as_u64);
+                if convo_prev_ver != Some(remote_verified as u64)
+                    || convo_prev_sid != Some(storage_id_b64)
+                    || convo_prev_sv != Some(storage_version)
+                {
+                    if convo_prev_ver != Some(remote_verified as u64) {
+                        changed = true;
+                    }
+                    obj.insert("verified".into(), json!(remote_verified));
+                    obj.insert("storageID".into(), json!(storage_id_b64));
+                    obj.insert("storageVersion".into(), json!(storage_version));
+                    self.upsert_conversation_raw(&cid, &c)?;
+                }
+            }
+            Ok(())
+        })?;
+        if changed
+            && let Some(cid) = self.find_conversation_id_by_service_id(&sid)
+            && let Ok(convo) = self.get_conversation(&cid, false)
+        {
+            return Ok(Some(convo));
+        }
+        Ok(None)
     }
 
     pub fn delete_pending_submission(&self, submission_id: &str) {
@@ -3554,6 +3700,127 @@ impl SignalDb {
             return;
         }
         let _ = self.conn.execute("DELETE FROM aizu_draft_voice_notes WHERE id = ?1", [id]);
+    }
+
+    /// Persist an unsent temporary attachment (e.g., pasted clipboard image after failed submit or
+    /// before clean shutdown) durably inside SQLCipher (`aizu_draft_attachments`) so it is encrypted
+    /// at rest, survives clean exit and crash, and is automatically wiped on account switch!
+    pub fn save_draft_attachment(
+        &self,
+        owner_aci: &str,
+        conversation_id: &str,
+        file_name: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<WireDraftAttachment, CoreError> {
+        if self.read_only {
+            return Err(core_err("Cannot save draft attachment on read-only DB".into()));
+        }
+        if bytes.is_empty() || !table_exists(&self.conn, "aizu_draft_attachments") {
+            return Err(core_err("Draft attachment storage unavailable".into()));
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        if self.our_aci().is_some_and(|a| !a.eq_ignore_ascii_case(&owner_norm)) {
+            return Err(core_err("Account changed before saving draft attachment".into()));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO aizu_draft_attachments
+                 (id, owner_aci, conversation_id, file_name, content_type, bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &id,
+                    &owner_norm,
+                    conversation_id,
+                    file_name,
+                    content_type,
+                    bytes,
+                    now as i64,
+                ],
+            )
+            .map_err(|e| core_err(format!("save_draft_attachment: {e}")))?;
+        Ok(WireDraftAttachment {
+            id,
+            conversation_id: conversation_id.to_owned(),
+            file_name: file_name.to_owned(),
+            content_type: content_type.to_owned(),
+            size_bytes: bytes.len() as u64,
+        })
+    }
+
+    pub fn list_draft_attachments(&self) -> Vec<WireDraftAttachment> {
+        if !table_exists(&self.conn, "aizu_draft_attachments") {
+            return Vec::new();
+        }
+        let Some(owner) = self.our_aci() else {
+            return Vec::new();
+        };
+        if !self.read_only {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_draft_attachments WHERE lower(owner_aci) != lower(?1)",
+                [&owner],
+            );
+        }
+        self.conn
+            .prepare(
+                "SELECT id, conversation_id, file_name, content_type, length(bytes)
+                 FROM aizu_draft_attachments
+                 WHERE lower(owner_aci) = lower(?1)
+                 ORDER BY created_at ASC, rowid ASC",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([&owner], |r| {
+                    Ok(WireDraftAttachment {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        file_name: r.get(2)?,
+                        content_type: r.get(3)?,
+                        size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                    })
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn load_draft_attachment_bytes(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String, String, Vec<u8>)>, CoreError> {
+        if !table_exists(&self.conn, "aizu_draft_attachments") {
+            return Ok(None);
+        }
+        let Some(owner) = self.our_aci() else {
+            return Ok(None);
+        };
+        self.conn
+            .query_row(
+                "SELECT conversation_id, file_name, content_type, bytes
+                 FROM aizu_draft_attachments
+                 WHERE id = ?1 AND lower(owner_aci) = lower(?2)",
+                params![id, &owner],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| core_err(format!("load_draft_attachment_bytes: {e}")))
+    }
+
+    pub fn delete_draft_attachment(&self, id: &str) {
+        if self.read_only || !table_exists(&self.conn, "aizu_draft_attachments") {
+            return;
+        }
+        let _ = self.conn.execute("DELETE FROM aizu_draft_attachments WHERE id = ?1", [id]);
     }
 
     /// Clear a conversation's saved draft ONLY if its monotonic `draftTimestamp` still equals
@@ -3800,6 +4067,10 @@ impl SignalDb {
 
     /// Upsert a contact received from `SyncMessage::Contacts` (`ContactDetails`).
     /// Returns `(conversation_id, replaced_avatar_rel_path)` so callers can prune stale avatar files outside the DB lock.
+    /// Matches Signal-Desktop `ts/services/contactSync.preload.ts:66-105`:
+    /// - Sets/clears `name` and `inbox_position` from the contact sync entry.
+    /// - Applies `expireTimer` ONLY during initial sync (respecting `expireTimerVersion`) so a
+    ///   delayed non-initial contact sync can NEVER lengthen a newer disappearing-message timer!
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_contact_from_sync(
         &self,
@@ -3807,6 +4078,8 @@ impl SignalDb {
         e164: Option<&str>,
         name: Option<&str>,
         expire_timer: Option<u32>,
+        expire_timer_version: Option<u32>,
+        is_initial_sync: bool,
         inbox_position: Option<u32>,
         avatar_rel_path: Option<&str>,
         avatar_local_key: Option<&str>,
@@ -3819,6 +4092,7 @@ impl SignalDb {
             return Ok((None, None));
         }
 
+        let is_new_convo = existing_id.is_none();
         let (cid, mut obj) = if let Some(id) = existing_id {
             let v = self.get_conversation_raw(&id).unwrap_or_else(|| json!({ "id": id, "type": "private" }));
             (id, v)
@@ -3852,9 +4126,23 @@ impl SignalDb {
                 && !n.is_empty()
             {
                 m.insert("name".into(), Value::String(n.to_owned()));
+            } else {
+                m.remove("name");
             }
-            if let Some(t) = expire_timer {
-                m.insert("expireTimer".into(), json!(t));
+            // Match Desktop `contactSync.preload.ts:87-105`: apply `expireTimer` ONLY during
+            // initial sync (and respect monotonic `expireTimerVersion` when already set!).
+            if is_initial_sync
+                && let Some(t) = expire_timer
+            {
+                let cur_ver = m
+                    .get("expireTimerVersion")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let incoming_ver = expire_timer_version.unwrap_or(1);
+                if is_new_convo || cur_ver == 0 || incoming_ver >= cur_ver {
+                    m.insert("expireTimer".into(), json!(t));
+                    m.insert("expireTimerVersion".into(), json!(incoming_ver));
+                }
             }
             if let Some(pos) = inbox_position {
                 if pos > 0 {
@@ -3862,6 +4150,8 @@ impl SignalDb {
                 } else {
                     m.remove("inbox_position");
                 }
+            } else {
+                m.remove("inbox_position");
             }
             if let Some(path) = avatar_rel_path {
                 old_avatar = m
@@ -3879,6 +4169,64 @@ impl SignalDb {
         }
         self.upsert_conversation_raw(&cid, &obj)?;
         Ok((Some(cid), old_avatar))
+    }
+
+    /// Match Signal-Desktop `ts/services/contactSync.preload.ts:240-262`:
+    /// after a COMPLETE contact sync (`complete == true`), clear address-book contact names
+    /// (`name`, `systemGivenName`, `systemFamilyName`, `systemFullName`) and `inbox_position`
+    /// on all non-self direct conversations omitted from the sync so removed phone contacts no
+    /// longer qualify as trusted system contacts for call IP privacy or auto-downloads!
+    pub fn clear_omitted_contact_sync_names(
+        &self,
+        seen_cids: &HashSet<String>,
+        our_aci: &str,
+    ) -> Vec<WireConversation> {
+        if self.read_only {
+            return Vec::new();
+        }
+        let our_norm = normalize_service_id(our_aci);
+        let Ok(idx) = ConvoIndex::load(&self.conn, Some(&our_norm)) else {
+            return Vec::new();
+        };
+        let mut updated = Vec::new();
+        for (cid, raw) in idx.by_id {
+            if seen_cids.contains(&cid) {
+                continue;
+            }
+            if raw.get("type").and_then(Value::as_str) == Some("group") {
+                continue;
+            }
+            let is_me = raw
+                .get("serviceId")
+                .or_else(|| raw.get("uuid"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| normalize_service_id(s) == our_norm);
+            if is_me {
+                continue;
+            }
+            let has_address_book_fields = raw.get("name").is_some_and(|v| !v.is_null())
+                || raw.get("systemGivenName").is_some_and(|v| !v.is_null())
+                || raw.get("systemFamilyName").is_some_and(|v| !v.is_null())
+                || raw.get("systemFullName").is_some_and(|v| !v.is_null())
+                || raw.get("inbox_position").is_some_and(|v| !v.is_null());
+            if !has_address_book_fields {
+                continue;
+            }
+            let mut next = raw;
+            if let Some(obj) = next.as_object_mut() {
+                obj.remove("name");
+                obj.remove("systemGivenName");
+                obj.remove("systemFamilyName");
+                obj.remove("systemFullName");
+                obj.remove("inbox_position");
+            }
+            if self.upsert_conversation_raw(&cid, &next).is_ok()
+                && let Ok(w) = self.get_conversation(&cid, false)
+            {
+                updated.push(w);
+            }
+        }
+        updated
     }
 
     pub fn set_blocked_status(&self, conversation_id: &str, blocked: bool) -> Result<Option<WireConversation>, CoreError> {
@@ -7032,7 +7380,14 @@ impl SignalDb {
         if self.read_only {
             return Ok(0);
         }
-        let cutoff = now_ms().saturating_sub(min_age_ms) as i64;
+        // When `min_age_ms == 0` (process startup — zero active workers exist!), recover ALL
+        // interrupted outgoing `Sending` rows regardless of timestamp so backward system clock
+        // rollbacks can never strand future-stamped rows without a Retry button!
+        let cutoff = if min_age_ms == 0 {
+            i64::MAX
+        } else {
+            now_ms().saturating_sub(min_age_ms) as i64
+        };
         let select_cols = self.message_select_columns();
         let sql = format!(
             "SELECT {select_cols} FROM messages \
@@ -8500,8 +8855,18 @@ impl SignalDb {
                 // Match Signal-Desktop `VerifiedStatus`: DEFAULT=0, VERIFIED=1, UNVERIFIED=2, and mark
                 // `needsStorageServiceSync: true` (`conversations.preload.ts:3169,5926`) so shared
                 // Desktop profiles also upload the updated verification state to Storage Service!
+                // Record `aizuStorageSyncOnly: true` ONLY if the conversation wasn't already dirty,
+                // so a subsequent Aizu Storage Service upload never clears an unrelated offline
+                // Desktop mute/archive change!
+                let was_already_dirty = obj
+                    .get("needsStorageServiceSync")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 obj.insert("verified".into(), json!(row.verified));
                 obj.insert("needsStorageServiceSync".into(), json!(true));
+                if !was_already_dirty {
+                    obj.insert("aizuStorageSyncOnly".into(), json!(true));
+                }
                 self.upsert_conversation_raw(&cid, &c)?;
             }
             let queued_id = if let Some((owner_aci, ts, content_bytes)) = verified_sync {
@@ -10837,6 +11202,8 @@ mod tests {
                 Some("Alice Sync"),
                 Some(30),
                 Some(1),
+                true,
+                Some(1),
                 None,
                 None,
             )
@@ -13123,6 +13490,195 @@ mod tests {
         assert_eq!(
             last_l1["sendStateByConversationId"][&alice_cid]["status"].as_str(),
             Some("Failed")
+        );
+
+        // 43. Round 18 C2: Durable SQLCipher `aizu_draft_attachments` roundtrip & deletion.
+        let saved_att = db_idx
+            .save_draft_attachment(our_aci, &alice_cid, "clip.png", "image/png", b"\x89PNG-test")
+            .unwrap();
+        assert_eq!(db_idx.list_draft_attachments().len(), 1);
+        let loaded_att = db_idx
+            .load_draft_attachment_bytes(&saved_att.id)
+            .unwrap()
+            .expect("saved draft attachment must load");
+        assert_eq!(loaded_att.1, "clip.png");
+        assert_eq!(loaded_att.3, b"\x89PNG-test");
+        db_idx.delete_draft_attachment(&saved_att.id);
+        assert!(db_idx.list_draft_attachments().is_empty());
+
+        // 44. Round 18 M1: `max_outgoing_timestamp` ignores fast-clock INCOMING peer edits!
+        let before_max = db_idx.max_outgoing_timestamp();
+        let peer_fast_ts = before_max + 9_000_000_000;
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r18-incoming-fast",
+                    "conversationId": alice_cid,
+                    "type": "incoming",
+                    "sourceServiceId": alice,
+                    "body": "fast clock peer",
+                    "sent_at": peer_fast_ts,
+                    "timestamp": peer_fast_ts,
+                    "received_at": now_ms(),
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .record_edited_message_row("m-r18-incoming-fast", &alice_cid, peer_fast_ts + 500, 0)
+            .unwrap();
+        assert_eq!(
+            db_idx.max_outgoing_timestamp(),
+            before_max,
+            "incoming peer edit timestamp must NEVER skew our outgoing clock!"
+        );
+
+        // 45. Round 18 M2: `mark_interrupted_sending_messages_as_failed(0)` recovers a future-stamped
+        //     outgoing `Sending` row after backward clock rollback!
+        let rollback_future_ts = now_ms() + 86_400_000;
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r18-future-sending",
+                    "conversationId": alice_cid,
+                    "type": "outgoing",
+                    "body": "stuck after clock rollback",
+                    "sent": false,
+                    "sent_at": rollback_future_ts,
+                    "timestamp": rollback_future_ts,
+                    "received_at": rollback_future_ts,
+                }),
+                false,
+            )
+            .unwrap();
+        let rec_future = db_idx.mark_interrupted_sending_messages_as_failed(0).unwrap();
+        assert!(rec_future >= 1, "future-stamped interrupted send must recover on startup");
+        let after_future = db_idx.get_message_raw("m-r18-future-sending").unwrap();
+        assert!(
+            after_future["errors"].as_array().is_some_and(|a| !a.is_empty()),
+            "future-stamped interrupted send must gain retryable errors"
+        );
+
+        // 46. Round 18 M4: `list_ready_pending_body_attachments` discovers Desktop-originated
+        //     normalized `message_attachments` (`long-message`, `pending = 1`) not yet in
+        //     `aizu_pending_body_attachments`!
+        let desk_long_ts = now_ms() + 200;
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r18-desktop-norm-long",
+                    "conversationId": alice_cid,
+                    "type": "incoming",
+                    "sourceServiceId": alice,
+                    "body": "desktop prefix",
+                    "sent_at": desk_long_ts,
+                    "timestamp": desk_long_ts,
+                    "received_at": desk_long_ts,
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .conn
+            .execute(
+                "INSERT INTO message_attachments
+                 (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType, transitCdnKey, transitCdnNumber, pending)
+                 VALUES ('m-r18-desktop-norm-long', -1, 'long-message', 0, ?1, ?2, 5000, 'text/x-signal-plain', 'desk-cdn-key', 2, 1)",
+                params![&alice_cid, desk_long_ts as i64],
+            )
+            .unwrap();
+        let ready_m4 = db_idx.list_ready_pending_body_attachments(our_aci, 20);
+        assert!(
+            ready_m4.iter().any(|(id, _)| id == "m-r18-desktop-norm-long"),
+            "Desktop-originated pending normalized long-message row must be discovered automatically"
+        );
+
+        // 47. Round 18 M8 + H2: `update_conversation_storage_metadata` preserves pre-existing
+        //     Desktop `needsStorageServiceSync: true` (e.g. offline mute), AND
+        //     `apply_contact_verification_from_storage_service` clears a verified badge!
+        let m8_peer = "cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd";
+        let m8_cid = db_idx.ensure_direct_conversation(m8_peer, Some("M8Peer")).unwrap();
+        let m8_pk = vec![0x44u8; 33];
+        db_idx.save_identity_key(m8_peer, &m8_pk).unwrap();
+        {
+            let mut raw = db_idx.get_conversation_raw(&m8_cid).unwrap();
+            raw["needsStorageServiceSync"] = json!(true); // Pre-existing Desktop mute!
+            db_idx.upsert_conversation_raw(&m8_cid, &raw).unwrap();
+        }
+        let _ = db_idx
+            .set_verified_explicit_with_sync(m8_peer, &m8_pk, true, None)
+            .unwrap();
+        db_idx
+            .update_conversation_storage_metadata(m8_peer, "c3RvcmFnZS1pZA==", 42)
+            .unwrap();
+        assert_eq!(
+            db_idx
+                .get_conversation_raw(&m8_cid)
+                .unwrap()
+                .get("needsStorageServiceSync")
+                .and_then(Value::as_bool),
+            Some(true),
+            "pre-existing Desktop needsStorageServiceSync must NOT be cleared by Aizu verify upload"
+        );
+        let cleared_convo = db_idx
+            .apply_contact_verification_from_storage_service(
+                m8_peer,
+                &m8_pk,
+                0,
+                "c3RvcmFnZS1pZDI=",
+                43,
+            )
+            .unwrap();
+        assert!(cleared_convo.is_some());
+        assert_eq!(db_idx.load_identity_key(m8_peer).unwrap().verified, 0);
+
+        // 48. Round 18 H8 + H9: Complete contact sync clears removed address-book names (restoring
+        //     strict call IP privacy!), and non-initial contact sync does NOT lengthen expireTimer!
+        let h8_peer = "dededede-dede-4ded-8ded-dededededede";
+        let (h8_cid_opt, _) = db_idx
+            .upsert_contact_from_sync(
+                Some(h8_peer),
+                Some("+15558889999"),
+                Some("Removed Friend"),
+                Some(3600),
+                Some(2),
+                true,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let h8_cid = h8_cid_opt.unwrap();
+        assert!(db_idx.is_signal_connection(h8_peer));
+        // Non-initial contact sync attempting to lengthen timer from 3600 -> 604800 must be ignored!
+        let _ = db_idx
+            .upsert_contact_from_sync(
+                Some(h8_peer),
+                Some("+15558889999"),
+                Some("Removed Friend"),
+                Some(604_800),
+                Some(1),
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            db_idx.get_conversation_raw(&h8_cid).unwrap()["expireTimer"].as_u64(),
+            Some(3600),
+            "delayed non-initial contact sync must NOT lengthen an existing disappearing timer"
+        );
+        // Complete contact sync omitting h8_peer clears its address-book name!
+        let cleared_h8 = db_idx.clear_omitted_contact_sync_names(&HashSet::new(), our_aci);
+        assert!(cleared_h8.iter().any(|c| c.id == h8_cid));
+        assert!(
+            db_idx.get_conversation_raw(&h8_cid).unwrap().get("name").is_none(),
+            "omitted contact must have address-book name cleared after complete sync"
+        );
+        assert!(
+            !db_idx.is_signal_connection(h8_peer),
+            "removed address-book contact with no other trust signal must NOT qualify as direct-call Signal Connection"
         );
     }
 }

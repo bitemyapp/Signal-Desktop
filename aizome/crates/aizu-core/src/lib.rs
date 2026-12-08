@@ -21,8 +21,8 @@ use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
     CoreError, CoreEvent, CoreMetrics, InitResult, MediaDeviceKind, MediaDevicesSnapshot,
     MediaGalleryItem, ResolvedMedia, VoicePlaybackState, VoiceRecordingState, WireCallState,
-    WireConversation, WireDraftVoiceNote, WireLinkingState, WireMessage, WireSafetyNumber,
-    WireSearchResult,
+    WireConversation, WireDraftAttachment, WireDraftVoiceNote, WireLinkingState, WireMessage,
+    WireSafetyNumber, WireSearchResult,
 };
 use libsignal_core::ServiceId;
 use serde_json::Value;
@@ -53,6 +53,7 @@ pub struct TakenVoiceNote {
 pub enum ComposerAttachment {
     FilePath(PathBuf),
     DraftVoiceNote { draft_id: String, duration_ms: u64 },
+    DraftAttachment { draft_id: String, file_name: String, content_type: String },
 }
 
 const AIZU_SIGNAL_VERSION: &str = "8.37.0-rust";
@@ -354,6 +355,7 @@ impl NativeCore {
                         is_voice_note: false,
                         voice_duration_ms: None,
                         draft_voice_note_id: None,
+                        draft_attachment_id: None,
                     });
                 }
                 ComposerAttachment::DraftVoiceNote { draft_id, duration_ms } => {
@@ -394,6 +396,65 @@ impl NativeCore {
                         is_voice_note: true,
                         voice_duration_ms: Some(eff_dur),
                         draft_voice_note_id: Some(draft_id.clone()),
+                        draft_attachment_id: None,
+                    });
+                }
+                ComposerAttachment::DraftAttachment {
+                    draft_id,
+                    file_name,
+                    content_type,
+                } => {
+                    let loaded = {
+                        let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+                        if net.current_account_epoch() != op_epoch {
+                            for p in &temp_files_to_unlink {
+                                let _ = fs::remove_file(p);
+                            }
+                            return Err(core_err("Account changed before sending draft attachment".into()));
+                        }
+                        db.load_draft_attachment_bytes(draft_id)?
+                    };
+                    let Some((_orig_cid, stored_name, stored_ct, raw_bytes)) = loaded else {
+                        for p in &temp_files_to_unlink {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(core_err("Saved draft attachment is no longer available".into()));
+                    };
+                    let eff_name = if stored_name.is_empty() {
+                        file_name.clone()
+                    } else {
+                        stored_name
+                    };
+                    let eff_ct = if stored_ct.is_empty() {
+                        content_type.clone()
+                    } else {
+                        stored_ct
+                    };
+                    let ext = Path::new(&eff_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("bin");
+                    let tmp_path = temp_dir.join(format!(
+                        "draft-att-{}-{}.{ext}",
+                        crate::db::now_ms(),
+                        uuid::Uuid::new_v4()
+                    ));
+                    if let Err(e) = fs::write(&tmp_path, &raw_bytes) {
+                        let _ = fs::remove_file(&tmp_path);
+                        for p in &temp_files_to_unlink {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(core_err(format!("stage draft attachment: {e}")));
+                    }
+                    temp_files_to_unlink.push(tmp_path.clone());
+                    atts.push(crate::net::OutboundAttachment {
+                        path: tmp_path.to_string_lossy().into_owned(),
+                        file_name: Some(eff_name),
+                        content_type: Some(eff_ct),
+                        is_voice_note: false,
+                        voice_duration_ms: None,
+                        draft_voice_note_id: None,
+                        draft_attachment_id: Some(draft_id.clone()),
                     });
                 }
             }
@@ -433,6 +494,12 @@ impl NativeCore {
         let net = self.net()?;
         self.rt
             .block_on(async move { net.transmit_persisted_outgoing_message(persisted).await })
+    }
+
+    pub fn mark_persisted_message_interrupted(&self, persisted: net::PersistedOutgoingMessage) {
+        if let Ok(net) = self.net() {
+            net.mark_persisted_message_interrupted(persisted);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,6 +594,44 @@ impl NativeCore {
     pub fn delete_draft_voice_note(&self, draft_id: &str) {
         let _ = self.with_db(|db| {
             db.delete_draft_voice_note(draft_id);
+            Ok(())
+        });
+    }
+
+    /// Persist a temporary attachment file (e.g. clipboard image) into SQLCipher
+    /// (`aizu_draft_attachments`) so clean exit never discards unsent clipboard images!
+    pub fn save_draft_attachment_from_path(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        file_path: &Path,
+        file_name: &str,
+        content_type: &str,
+    ) -> Result<WireDraftAttachment, CoreError> {
+        let bytes = fs::read(file_path)
+            .map_err(|e| core_err(format!("read temp attachment before saving draft: {e}")))?;
+        let (db_arc, net) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (Arc::clone(&sess.db), Arc::clone(&sess.net))
+        };
+        let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+        if net.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed before saving draft attachment".into()));
+        }
+        let owner = db
+            .our_aci()
+            .ok_or_else(|| core_err("Not linked (missing local ACI)".into()))?;
+        db.save_draft_attachment(&owner, conversation_id, file_name, content_type, &bytes)
+    }
+
+    pub fn list_draft_attachments(&self) -> Result<Vec<WireDraftAttachment>, CoreError> {
+        self.with_db(|db| Ok(db.list_draft_attachments()))
+    }
+
+    pub fn delete_draft_attachment(&self, draft_id: &str) {
+        let _ = self.with_db(|db| {
+            db.delete_draft_attachment(draft_id);
             Ok(())
         });
     }
@@ -847,6 +952,7 @@ impl NativeCore {
             is_voice_note: true,
             voice_duration_ms: Some(duration_ms),
             draft_voice_note_id: Some(durable_draft.id.clone()),
+            draft_attachment_id: None,
         };
         let cid_send = cid.clone();
         let net_for_send = Arc::clone(&net);
@@ -939,7 +1045,7 @@ impl NativeCore {
         message_id: &str,
         body: &str,
     ) -> Result<Option<String>, CoreError> {
-        self.edit_message_with_mentions(conversation_id, message_id, body, &[])
+        self.edit_message_with_mentions(conversation_id, message_id, body, &[], None)
     }
 
     pub fn edit_message_with_mentions(
@@ -948,14 +1054,17 @@ impl NativeCore {
         message_id: &str,
         body: &str,
         mentions: &[(String, String)],
+        expected_base_ts: Option<u64>,
     ) -> Result<Option<String>, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
         let mid = message_id.to_owned();
         let body = body.to_owned();
         let mentions = mentions.to_vec();
-        self.rt
-            .block_on(async move { net.send_edit_with_mentions(&cid, &mid, &body, &mentions).await })
+        self.rt.block_on(async move {
+            net.send_edit_with_mentions(&cid, &mid, &body, &mentions, expected_base_ts)
+                .await
+        })
     }
 
     pub fn delete_message(&self, message_id: &str, for_everyone: bool) -> Result<(), CoreError> {

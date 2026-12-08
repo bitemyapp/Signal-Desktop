@@ -593,13 +593,29 @@ impl VoiceNoteManager {
 
     /// Advance the account-epoch floor to `min_epoch` (fencing out any in-flight starts or Ogg
     /// writes from older accounts or relink prep windows) and cancel/stop any active recording and playback.
+    /// Does NOT purge `unsaved_recordings`: callers explicitly call `rebind_unsaved_recordings_epoch`
+    /// on same-account relink/rollback or `clear_unsaved_recordings` ONLY after a different-account wipe!
     pub fn invalidate_epoch_and_stop(&self, min_epoch: u64) {
         self.min_account_epoch.fetch_max(min_epoch, Ordering::AcqRel);
-        if let Ok(mut list) = self.unsaved_recordings.lock() {
-            list.retain(|r| r.op_epoch >= min_epoch);
-        }
         self.cancel_recording();
         self.stop_playback();
+    }
+
+    /// Rebind retained unsaved recordings to `new_epoch` after a same-account relink or failed
+    /// relink rollback so encoded audio captured before relinking is NEVER lost!
+    pub fn rebind_unsaved_recordings_epoch(&self, new_epoch: u64) {
+        if let Ok(mut list) = self.unsaved_recordings.lock() {
+            for r in list.iter_mut() {
+                r.op_epoch = new_epoch;
+            }
+        }
+    }
+
+    /// Purge all retained unsaved recordings ONLY after switching to a DIFFERENT Signal account!
+    pub fn clear_unsaved_recordings(&self) {
+        if let Ok(mut list) = self.unsaved_recordings.lock() {
+            list.clear();
+        }
     }
 
     /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device,

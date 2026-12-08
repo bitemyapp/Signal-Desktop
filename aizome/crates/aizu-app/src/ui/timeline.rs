@@ -1019,7 +1019,11 @@ fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<
         "Delete Message…",
         Msg::RequestDeleteMessage {
             message_id: msg.id.clone(),
-            can_delete_for_everyone: msg.is_outgoing() && !msg.is_deleted && !is_note_to_self && within_24h,
+            can_delete_for_everyone: msg.is_outgoing()
+                && !msg.is_deleted
+                && !is_note_to_self
+                && within_24h
+                && !matches!(msg.status, Some(MessageStatus::Sending | MessageStatus::Error)),
         },
     ));
     Menu::new("Message").items(items)

@@ -371,10 +371,32 @@ impl AizuApp {
         let ext = att
             .path
             .extension()
+            .or_else(|| Path::new(&att.file_name).extension())
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm")
+    }
+
+    fn content_type_for_staged(att: &StagedAttachment) -> &'static str {
+        let ext = att
+            .path
+            .extension()
+            .or_else(|| Path::new(&att.file_name).extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
+            "pdf" => "application/pdf",
+            _ if att.is_image => "image/png",
+            _ => "application/octet-stream",
+        }
     }
 
     /// Build a durable `StagedAttachment` chip from a SQLCipher `WireDraftVoiceNote`.
@@ -389,6 +411,54 @@ impl AizuApp {
             is_voice_note: true,
             duration_ms: Some(draft.duration_ms),
             draft_voice_note_id: Some(draft.id.clone()),
+            draft_attachment_id: None,
+        }
+    }
+
+    /// Build a durable `StagedAttachment` chip from a SQLCipher `WireDraftAttachment`.
+    fn staged_from_draft_attachment(draft: &aizu_protocol::WireDraftAttachment) -> StagedAttachment {
+        let is_image = draft.content_type.starts_with("image/");
+        StagedAttachment {
+            path: PathBuf::new(),
+            file_name: draft.file_name.clone(),
+            size_bytes: draft.size_bytes,
+            is_image,
+            is_temp: false,
+            is_voice_note: false,
+            duration_ms: None,
+            draft_voice_note_id: None,
+            draft_attachment_id: Some(draft.id.clone()),
+        }
+    }
+
+    /// Attach a durable SQLCipher-backed recovered attachment (e.g. clipboard image) without duplicates.
+    fn attach_recovered_draft_attachment(&mut self, draft: aizu_protocol::WireDraftAttachment) {
+        let att = Self::staged_from_draft_attachment(&draft);
+        let already_staged = self
+            .state
+            .staged_attachments
+            .iter()
+            .any(|a| a.draft_attachment_id.as_deref() == Some(draft.id.as_str()))
+            || self.state.drafts.values().any(|d| {
+                d.attachments
+                    .iter()
+                    .any(|a| a.draft_attachment_id.as_deref() == Some(draft.id.as_str()))
+            });
+        if already_staged {
+            return;
+        }
+        let is_active =
+            self.state.active_conversation_id.as_deref() == Some(draft.conversation_id.as_str());
+        let in_edit = matches!(self.state.composer_mode, ComposerMode::Edit { .. });
+        if is_active && !in_edit {
+            self.state.staged_attachments.push(att);
+        } else {
+            self.state
+                .drafts
+                .entry(draft.conversation_id)
+                .or_default()
+                .attachments
+                .push(att);
         }
     }
 
@@ -491,6 +561,65 @@ impl AizuApp {
                 .unwrap_or_default();
             if !self.persist_conversation_draft_text(&cid, &text) {
                 all_ok = false;
+            }
+        }
+        // Durably persist ALL unsent temporary attachments (e.g. clipboard images pasted or
+        // restored after a failed submit!) into SQLCipher `aizu_draft_attachments` BEFORE
+        // `cleanup_all_temp_attachments()` unlinks `/tmp` so freeing disk space and closing
+        // NEVER discards a clipboard image (Round 18 C2)!
+        if let Some(core) = self.state.core.clone() {
+            let op_epoch = core.current_account_epoch();
+            if let Some(cid) = self.state.active_conversation_id.clone()
+                && !matches!(self.state.composer_mode, ComposerMode::Edit { .. })
+            {
+                for att in &mut self.state.staged_attachments {
+                    if att.is_temp && att.draft_attachment_id.is_none() {
+                        let ct = Self::content_type_for_staged(att);
+                        match core.save_draft_attachment_from_path(
+                            op_epoch,
+                            &cid,
+                            &att.path,
+                            &att.file_name,
+                            ct,
+                        ) {
+                            Ok(saved) => {
+                                let _ = fs::remove_file(&att.path);
+                                att.path = PathBuf::new();
+                                att.is_temp = false;
+                                att.draft_attachment_id = Some(saved.id);
+                            }
+                            Err(e) => {
+                                log::warn!("save_draft_attachment_from_path({cid}) failed: {e}");
+                                all_ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+            for (cid, draft) in &mut self.state.drafts {
+                for att in &mut draft.attachments {
+                    if att.is_temp && att.draft_attachment_id.is_none() {
+                        let ct = Self::content_type_for_staged(att);
+                        match core.save_draft_attachment_from_path(
+                            op_epoch,
+                            cid,
+                            &att.path,
+                            &att.file_name,
+                            ct,
+                        ) {
+                            Ok(saved) => {
+                                let _ = fs::remove_file(&att.path);
+                                att.path = PathBuf::new();
+                                att.is_temp = false;
+                                att.draft_attachment_id = Some(saved.id);
+                            }
+                            Err(e) => {
+                                log::warn!("save_draft_attachment_from_path({cid}) failed: {e}");
+                                all_ok = false;
+                            }
+                        }
+                    }
+                }
             }
         }
         all_ok
@@ -693,11 +822,15 @@ impl AizuApp {
         self.state.group_rename_draft = None;
         self.state.staged_attachments = next_draft.attachments;
         self.state.emoji_popover_open = false;
-        if let Some((mid, orig_body, attempted_body, attempted_mentions)) =
+        if let Some((mid, orig_body, base_revision_ts, attempted_body, attempted_mentions)) =
             self.state.pending_failed_edits.remove(&id)
         {
             self.stow_active_draft_before_edit();
-            self.state.composer_mode = ComposerMode::Edit { message_id: mid, original_body: orig_body };
+            self.state.composer_mode = ComposerMode::Edit {
+                message_id: mid,
+                original_body: orig_body,
+                base_revision_ts,
+            };
             self.state.composer = EditorContent::new(&attempted_body);
             self.state.active_mentions = attempted_mentions;
         }
@@ -865,6 +998,7 @@ impl AizuApp {
                 is_voice_note: false,
                 duration_ms: None,
                 draft_voice_note_id: None,
+                draft_attachment_id: None,
             });
         }
     }
@@ -1103,10 +1237,16 @@ impl Program for AizuApp {
 
                     if init.status == "linked" {
                         self.state.phase = Phase::Ready;
-                        // Hydrate any durable recovered voice notes saved in SQLCipher across restarts!
+                        // Hydrate any durable recovered voice notes & clipboard attachments saved
+                        // in SQLCipher across restarts!
                         if let Ok(saved_vns) = handle.list_draft_voice_notes() {
                             for vn in saved_vns {
                                 self.attach_recovered_voice_note(vn);
+                            }
+                        }
+                        if let Ok(saved_atts) = handle.list_draft_attachments() {
+                            for att in saved_atts {
+                                self.attach_recovered_draft_attachment(att);
                             }
                         }
                         self.load_conversations(cx);
@@ -1238,11 +1378,16 @@ impl Program for AizuApp {
                 CoreEvent::LinkingState(st) => {
                     if st.step.eq_ignore_ascii_case("Done") || st.step.eq_ignore_ascii_case("Complete") {
                         self.state.phase = Phase::Ready;
-                        if let Some(core) = self.state.core.clone()
-                            && let Ok(saved_vns) = core.list_draft_voice_notes()
-                        {
-                            for vn in saved_vns {
-                                self.attach_recovered_voice_note(vn);
+                        if let Some(core) = self.state.core.clone() {
+                            if let Ok(saved_vns) = core.list_draft_voice_notes() {
+                                for vn in saved_vns {
+                                    self.attach_recovered_voice_note(vn);
+                                }
+                            }
+                            if let Ok(saved_atts) = core.list_draft_attachments() {
+                                for att in saved_atts {
+                                    self.attach_recovered_draft_attachment(att);
+                                }
                             }
                         }
                         self.load_conversations(cx);
@@ -1607,6 +1752,7 @@ impl Program for AizuApp {
                     })
                 {
                     let id = last_mine.id.clone();
+                    let base_revision_ts = last_mine.edit_timestamp.unwrap_or(last_mine.timestamp);
                     let (editable_body, edit_mentions) =
                         aizu_core::rich_text::decode_rich_text_for_editing(
                             &last_mine.body,
@@ -1616,6 +1762,7 @@ impl Program for AizuApp {
                     self.state.composer_mode = ComposerMode::Edit {
                         message_id: id,
                         original_body: editable_body.clone(),
+                        base_revision_ts,
                     };
                     self.state.composer = EditorContent::new(&editable_body);
                     self.state.active_mentions = edit_mentions;
@@ -1677,6 +1824,7 @@ impl Program for AizuApp {
                     is_voice_note: false,
                     duration_ms: None,
                     draft_voice_note_id: None,
+                    draft_attachment_id: None,
                 };
                 if matches!(self.state.phase, Phase::Ready)
                     && self.state.active_conversation_id.as_deref() == Some(target_cid.as_str())
@@ -1701,8 +1849,11 @@ impl Program for AizuApp {
                     if trimmed.is_empty() {
                         return;
                     }
-                    let ComposerMode::Edit { message_id, original_body } =
-                        std::mem::take(&mut self.state.composer_mode)
+                    let ComposerMode::Edit {
+                        message_id,
+                        original_body,
+                        base_revision_ts,
+                    } = std::mem::take(&mut self.state.composer_mode)
                     else {
                         unreachable!();
                     };
@@ -1723,13 +1874,20 @@ impl Program for AizuApp {
                         let account_gen = self.state.account_gen;
                         cx.spawn(move || {
                             let res = core
-                                .edit_message_with_mentions(&cid, &message_id, &trimmed, &edit_mentions)
+                                .edit_message_with_mentions(
+                                    &cid,
+                                    &message_id,
+                                    &trimmed,
+                                    &edit_mentions,
+                                    Some(base_revision_ts),
+                                )
                                 .map_err(|e| e.to_string());
                             Msg::EditCompleted {
                                 account_gen,
                                 conversation_id: cid,
                                 message_id,
                                 original_body,
+                                base_revision_ts,
                                 attempted_body: trimmed,
                                 attempted_mentions: edit_mentions,
                                 result: res,
@@ -1990,6 +2148,11 @@ impl Program for AizuApp {
                     });
                 };
 
+                let has_non_voice_unit = pending_text.is_some()
+                    || staged
+                        .iter()
+                        .any(|s| !(s.is_voice_note || s.draft_voice_note_id.is_some()));
+
                 for s in staged {
                     if s.is_voice_note || s.draft_voice_note_id.is_some() {
                         flush_visual_run(
@@ -2017,7 +2180,13 @@ impl Program for AizuApp {
                                 attachments: Vec::new(),
                             });
                         }
-                        let qid = pending_quote_id.take();
+                        // Only attach a reply quote to a leading voice note when there are NO
+                        // non-voice units (text/photos/files) in this submission (Round 18 L1)!
+                        let qid = if !has_non_voice_unit {
+                            pending_quote_id.take()
+                        } else {
+                            None
+                        };
                         let unit_mode = if qid.is_some() {
                             std::mem::replace(&mut pending_mode, ComposerMode::Normal)
                         } else {
@@ -2138,6 +2307,12 @@ impl Program for AizuApp {
                                         draft_id: did.clone(),
                                         duration_ms: s.duration_ms.unwrap_or(100),
                                     }
+                                } else if let Some(ref did) = s.draft_attachment_id {
+                                    aizu_core::ComposerAttachment::DraftAttachment {
+                                        draft_id: did.clone(),
+                                        file_name: s.file_name.clone(),
+                                        content_type: Self::content_type_for_staged(s).to_owned(),
+                                    }
                                 } else {
                                     aizu_core::ComposerAttachment::FilePath(s.path.clone())
                                 }
@@ -2198,9 +2373,19 @@ impl Program for AizuApp {
                     }
                     drop(submit_guard);
 
-                    // Pass 2 (network I/O): skip if clean shutdown began (persisted rows already
-                    // live in SQLCipher and startup recovers them into retryable bubbles).
-                    if !core_send.is_shutting_down() {
+                    // Pass 2 (network I/O):
+                    // - If `failed_submit_id.is_some()`, `prepare_clean_shutdown` WILL veto closing,
+                    //   so still transmit any units that persisted cleanly!
+                    // - If `core_send.is_shutting_down()` is true and Pass 1 had zero failures,
+                    //   explicitly mark persisted units as interrupted/retryable (`Error` +
+                    //   `MessageUpdated`) so if shutdown is later vetoed for another reason (e.g.
+                    //   an unsaved voice note) they immediately expose Retry instead of stranding
+                    //   in `Sending` (Round 18 M5)!
+                    if core_send.is_shutting_down() && failed_submit_id.is_none() {
+                        for persisted in persisted_units {
+                            core_send.mark_persisted_message_interrupted(persisted);
+                        }
+                    } else {
                         for persisted in persisted_units {
                             match core_send.transmit_persisted_message(persisted) {
                                 Ok(w) => {
@@ -2396,6 +2581,7 @@ impl Program for AizuApp {
                 conversation_id,
                 message_id,
                 original_body,
+                base_revision_ts,
                 attempted_body,
                 attempted_mentions,
                 result,
@@ -2417,21 +2603,35 @@ impl Program for AizuApp {
                         ));
                     }
                     Err(e) => {
-                        // Never discard the user's edited text or mentions when an edit fails BEFORE committing!
-                        if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str())
-                            && !matches!(self.state.composer_mode, ComposerMode::Edit { .. })
-                        {
-                            self.stow_active_draft_before_edit();
-                            self.state.composer_mode =
-                                ComposerMode::Edit { message_id, original_body };
-                            self.state.composer = EditorContent::new(&attempted_body);
-                            self.state.active_mentions = attempted_mentions;
-                            cx.focus("composer-input");
-                        } else if self.state.conversations.iter().any(|c| c.id == conversation_id) {
-                            self.state.pending_failed_edits.insert(
-                                conversation_id,
-                                (message_id, original_body, attempted_body, attempted_mentions),
-                            );
+                        let superseded_by_remote = e.contains("edited on another device");
+                        // Never discard the user's edited text or mentions when an edit fails BEFORE
+                        // committing (unless a newer linked-device edit superseded our base revision,
+                        // in which case reopening the stale edit would overwrite the newer revision!).
+                        if !superseded_by_remote {
+                            if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str())
+                                && !matches!(self.state.composer_mode, ComposerMode::Edit { .. })
+                            {
+                                self.stow_active_draft_before_edit();
+                                self.state.composer_mode = ComposerMode::Edit {
+                                    message_id,
+                                    original_body,
+                                    base_revision_ts,
+                                };
+                                self.state.composer = EditorContent::new(&attempted_body);
+                                self.state.active_mentions = attempted_mentions;
+                                cx.focus("composer-input");
+                            } else if self.state.conversations.iter().any(|c| c.id == conversation_id) {
+                                self.state.pending_failed_edits.insert(
+                                    conversation_id,
+                                    (
+                                        message_id,
+                                        original_body,
+                                        base_revision_ts,
+                                        attempted_body,
+                                        attempted_mentions,
+                                    ),
+                                );
+                            }
                         }
                         self.state.status_banner = Some((format!("Failed to edit message: {e}"), true));
                     }
@@ -2469,12 +2669,14 @@ impl Program for AizuApp {
                     && !matches!(m.status, Some(MessageStatus::Error | MessageStatus::Sending))
                     && m.error_text.is_none()
                 {
+                    let base_revision_ts = m.edit_timestamp.unwrap_or(m.timestamp);
                     let (editable_body, edit_mentions) =
                         aizu_core::rich_text::decode_rich_text_for_editing(&m.body, &m.body_ranges);
                     self.stow_active_draft_before_edit();
                     self.state.composer_mode = ComposerMode::Edit {
                         message_id,
                         original_body: editable_body.clone(),
+                        base_revision_ts,
                     };
                     self.state.composer = EditorContent::new(&editable_body);
                     self.state.active_mentions = edit_mentions;
@@ -2518,6 +2720,11 @@ impl Program for AizuApp {
                         && let Some(core) = self.state.core.as_ref()
                     {
                         core.delete_draft_voice_note(&did);
+                    }
+                    if let Some(did) = removed.draft_attachment_id
+                        && let Some(core) = self.state.core.as_ref()
+                    {
+                        core.delete_draft_attachment(&did);
                     }
                 }
             }

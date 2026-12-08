@@ -97,6 +97,7 @@ pub enum ComposerMode {
     Edit {
         message_id: String,
         original_body: String,
+        base_revision_ts: u64,
     },
 }
 
@@ -110,6 +111,7 @@ pub struct StagedAttachment {
     pub is_voice_note: bool,
     pub duration_ms: Option<u64>,
     pub draft_voice_note_id: Option<String>,
+    pub draft_attachment_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -272,6 +274,7 @@ pub enum Msg {
         conversation_id: String,
         message_id: String,
         original_body: String,
+        base_revision_ts: u64,
         attempted_body: String,
         attempted_mentions: Vec<(String, String)>,
         result: Result<Option<String>, String>,
@@ -509,7 +512,8 @@ pub struct AizuState {
     /// Failed edit buffers preserved per conversation
     /// (`(message_id, original_body, attempted_body, attempted_mentions)`)
     /// so an offline or transient edit error never discards the user's replacement text or mentions!
-    pub pending_failed_edits: HashMap<String, (String, String, String, Vec<(String, String)>)>,
+    pub pending_failed_edits:
+        HashMap<String, (String, String, u64, String, Vec<(String, String)>)>,
     pub active_mentions: Vec<(String, String)>,
     pub revealed_spoilers: HashSet<String>,
     pub voice_recording: VoiceRecordingState,

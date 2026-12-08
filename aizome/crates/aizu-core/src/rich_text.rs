@@ -126,18 +126,44 @@ pub fn proto_body_ranges_to_json(ranges: &[BodyRange]) -> Vec<Value> {
 ///
 /// And replaces each `@DisplayName` matching `mentions` with `U+FFFC` + a `MentionAci` `BodyRange`
 /// using exact UTF-16 code-unit offsets (matching Signal iOS/Android/Desktop).
-/// Append `text` to `out`, substituting `@DisplayName` tokens matching `sorted_mentions`
-/// with `U+FFFC` + `MentionAci` `BodyRange`s using UTF-16 code-unit offsets.
-fn append_text_with_mentions(
-    text: &str,
+/// Find the byte offset of the matching closing `delim` in `s`, skipping nested `**` pairs when
+/// searching for a single `*` italic delimiter.
+fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
+    if delim != "*" {
+        return s.find(delim);
+    }
+    let bytes = s.as_bytes();
+    let mut j = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'*' {
+            if j + 1 < bytes.len() && bytes[j + 1] == b'*' {
+                j += 2;
+                continue;
+            }
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Recursively encode `input` into `out` + UTF-16 `BodyRange`s, supporting nested styles (e.g.
+/// `**bold ||spoiler||**`) and `@DisplayName` mentions.
+fn encode_rich_text_into(
+    input: &str,
     sorted_mentions: &[(&str, &str)],
     out: &mut String,
     ranges: &mut Vec<BodyRange>,
     utf16_pos: &mut u32,
+    depth: u8,
 ) {
+    let bytes = input.as_bytes();
     let mut i = 0usize;
-    while i < text.len() {
-        let rest = &text[i..];
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+
+        // 1. Check for @Mention token.
         if rest.starts_with('@') {
             let after_at = &rest[1..];
             if let Some((name, aci)) = sorted_mentions.iter().find(|(n, _)| {
@@ -160,6 +186,80 @@ fn append_text_with_mentions(
                 continue;
             }
         }
+
+        // 2. Check for inline style delimiters: **, ~~, ||, `, *
+        let prev_char = input[..i].chars().next_back();
+        let style_match: Option<(&str, i32)> = if depth >= 6 {
+            None
+        } else if rest.starts_with("**") {
+            Some(("**", signalservice::body_range::Style::Bold as i32))
+        } else if rest.starts_with("~~") {
+            Some(("~~", signalservice::body_range::Style::Strikethrough as i32))
+        } else if rest.starts_with("||") {
+            Some(("||", signalservice::body_range::Style::Spoiler as i32))
+        } else if rest.starts_with('`') {
+            Some(("`", signalservice::body_range::Style::Monospace as i32))
+        } else if rest.starts_with('*') && prev_char.is_none_or(|c| !c.is_alphanumeric()) {
+            Some(("*", signalservice::body_range::Style::Italic as i32))
+        } else {
+            None
+        };
+
+        if let Some((delim, style_val)) = style_match {
+            let inner_start = i + delim.len();
+            if inner_start < input.len()
+                && let Some(rel_end) = find_closing_delim(&input[inner_start..], delim)
+                && rel_end > 0
+            {
+                let inner = &input[inner_start..inner_start + rel_end];
+                let after_close = input[inner_start + rel_end + delim.len()..].chars().next();
+                // Keep delimiter matching conservative so plain expressions like
+                // `2*3 + 4*5` or `a || b || c` are never corrupted.
+                let valid = if delim == "*" {
+                    !inner.starts_with(char::is_whitespace)
+                        && !inner.ends_with(char::is_whitespace)
+                        && !inner.contains('\n')
+                        && after_close.is_none_or(|c| !c.is_alphanumeric())
+                } else if delim == "`" {
+                    !inner.contains("\n\n")
+                } else {
+                    !inner.starts_with(char::is_whitespace)
+                        && !inner.ends_with(char::is_whitespace)
+                        && !inner.contains("\n\n")
+                };
+                if valid {
+                    let start_u16 = *utf16_pos;
+                    if delim == "`" {
+                        let len_u16 = inner.encode_utf16().count() as u32;
+                        out.push_str(inner);
+                        *utf16_pos += len_u16;
+                    } else {
+                        encode_rich_text_into(
+                            inner,
+                            sorted_mentions,
+                            out,
+                            ranges,
+                            utf16_pos,
+                            depth + 1,
+                        );
+                    }
+                    let len_u16 = utf16_pos.saturating_sub(start_u16);
+                    if len_u16 > 0 {
+                        ranges.push(BodyRange {
+                            start: Some(start_u16),
+                            length: Some(len_u16),
+                            associated_value: Some(signalservice::body_range::AssociatedValue::Style(
+                                style_val,
+                            )),
+                        });
+                    }
+                    i = inner_start + rel_end + delim.len();
+                    continue;
+                }
+            }
+        }
+
+        // 3. Regular UTF-8 char.
         let ch = rest.chars().next().unwrap();
         out.push(ch);
         *utf16_pos += ch.len_utf16() as u32;
@@ -183,111 +283,14 @@ pub fn encode_outbound_rich_text(
         .collect();
     sorted_mentions.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let rest = &input[i..];
-
-        // 1. Check for @Mention token.
-        if rest.starts_with('@') {
-            let after_at = &rest[1..];
-            if let Some((name, aci)) = sorted_mentions.iter().find(|(n, _)| {
-                if !after_at.starts_with(*n) {
-                    return false;
-                }
-                let next_ch = after_at[n.len()..].chars().next();
-                next_ch.is_none_or(|c| !c.is_alphanumeric() && c != '_')
-            }) {
-                out.push(MENTION_PLACEHOLDER);
-                ranges.push(BodyRange {
-                    start: Some(utf16_pos),
-                    length: Some(1),
-                    associated_value: Some(signalservice::body_range::AssociatedValue::MentionAci(
-                        aci.to_lowercase(),
-                    )),
-                });
-                utf16_pos += 1;
-                i += 1 + name.len();
-                continue;
-            }
-        }
-
-        // 2. Check for inline style delimiters: **, ~~, ||, `, *
-        let prev_char = input[..i].chars().next_back();
-        let style_match: Option<(&str, i32)> = if rest.starts_with("**") {
-            Some(("**", signalservice::body_range::Style::Bold as i32))
-        } else if rest.starts_with("~~") {
-            Some(("~~", signalservice::body_range::Style::Strikethrough as i32))
-        } else if rest.starts_with("||") {
-            Some(("||", signalservice::body_range::Style::Spoiler as i32))
-        } else if rest.starts_with('`') {
-            Some(("`", signalservice::body_range::Style::Monospace as i32))
-        } else if rest.starts_with('*') && prev_char.is_none_or(|c| !c.is_alphanumeric()) {
-            Some(("*", signalservice::body_range::Style::Italic as i32))
-        } else {
-            None
-        };
-
-        if let Some((delim, style_val)) = style_match {
-            let inner_start = i + delim.len();
-            if inner_start < input.len()
-                && let Some(rel_end) = input[inner_start..].find(delim)
-                && rel_end > 0
-            {
-                let inner = &input[inner_start..inner_start + rel_end];
-                let after_close = input[inner_start + rel_end + delim.len()..].chars().next();
-                // Keep delimiter matching conservative so plain expressions like
-                // `2*3 + 4*5` or `a || b || c` are never corrupted.
-                let valid = if delim == "*" {
-                    !inner.starts_with(char::is_whitespace)
-                        && !inner.ends_with(char::is_whitespace)
-                        && !inner.contains('\n')
-                        && after_close.is_none_or(|c| !c.is_alphanumeric())
-                } else if delim == "`" {
-                    !inner.contains("\n\n")
-                } else {
-                    !inner.starts_with(char::is_whitespace)
-                        && !inner.ends_with(char::is_whitespace)
-                        && !inner.contains("\n\n")
-                };
-                if valid {
-                    let start_u16 = utf16_pos;
-                    if delim == "`" {
-                        let len_u16 = inner.encode_utf16().count() as u32;
-                        out.push_str(inner);
-                        utf16_pos += len_u16;
-                    } else {
-                        append_text_with_mentions(
-                            inner,
-                            &sorted_mentions,
-                            &mut out,
-                            &mut ranges,
-                            &mut utf16_pos,
-                        );
-                    }
-                    let len_u16 = utf16_pos.saturating_sub(start_u16);
-                    if len_u16 > 0 {
-                        ranges.push(BodyRange {
-                            start: Some(start_u16),
-                            length: Some(len_u16),
-                            associated_value: Some(signalservice::body_range::AssociatedValue::Style(
-                                style_val,
-                            )),
-                        });
-                    }
-                    i = inner_start + rel_end + delim.len();
-                    continue;
-                }
-            }
-        }
-
-        // 3. Regular UTF-8 char.
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        utf16_pos += ch.len_utf16() as u32;
-        i += ch.len_utf8();
-    }
+    encode_rich_text_into(
+        input,
+        &sorted_mentions,
+        &mut out,
+        &mut ranges,
+        &mut utf16_pos,
+        0,
+    );
 
     let db_json = proto_body_ranges_to_json(&ranges);
     (out, ranges, db_json)
@@ -295,8 +298,9 @@ pub fn encode_outbound_rich_text(
 
 /// Reconstruct editable inline-markdown + `@DisplayName` composer text and `(display_name, aci)`
 /// mention mappings from a message's stored `body` + UTF-16 `body_ranges` so editing a single word
-/// preserves untouched `@mentions` and inline formatting (`**bold**`, `*italic*`, `~~strike~~`,
-/// `||spoiler||`, `` `code` ``) across the revision!
+/// preserves untouched `@mentions` (disambiguating colliding display names across distinct ACIs!)
+/// and nested/overlapping inline formatting (`**bold**`, `*italic*`, `~~strike~~`, `||spoiler||`,
+/// `` `code` ``) across the revision!
 pub fn decode_rich_text_for_editing(
     body: &str,
     ranges: &[WireBodyRange],
@@ -304,9 +308,7 @@ pub fn decode_rich_text_for_editing(
     if ranges.is_empty() {
         return (body.to_owned(), Vec::new());
     }
-    let mut mention_at_u16: std::collections::HashMap<u32, (String, String)> =
-        std::collections::HashMap::new();
-    let mut mentions_out: Vec<(String, String)> = Vec::new();
+    let mut raw_mentions: Vec<(u32, String, String)> = Vec::new();
     let mut style_spans: Vec<(u32, u32, &'static str)> = Vec::new();
     let total_u16 = body.encode_utf16().count() as u32;
 
@@ -329,13 +331,7 @@ pub fn decode_rich_text_for_editing(
                         .unwrap_or(aci.as_str());
                     let display = raw_name.trim_start_matches('@').to_owned();
                     let aci_low = aci.to_lowercase();
-                    if !mentions_out
-                        .iter()
-                        .any(|(n, a)| n == &display && a.eq_ignore_ascii_case(&aci_low))
-                    {
-                        mentions_out.push((display.clone(), aci_low.clone()));
-                    }
-                    mention_at_u16.insert(start, (display, aci_low));
+                    raw_mentions.push((start, display, aci_low));
                 }
             }
             BodyRangeKind::Bold => style_spans.push((start, end, "**")),
@@ -346,10 +342,46 @@ pub fn decode_rich_text_for_editing(
         }
     }
 
-    // Keep non-overlapping outer style spans in ascending start order (matching `encode_outbound_rich_text`,
-    // which parses non-nested style spans around plain text & mentions), and move any leading or
-    // trailing whitespace outside non-monospace delimiters so `encode_outbound_rich_text` always
-    // re-parses spans authored by Signal-Desktop/iOS/Android!
+    // Disambiguate colliding display names targeting distinct ACIs (e.g. two different `@Alex`
+    // members in one group message) so re-encoding NEVER redirects one person's mention to the other!
+    let mut acis_by_name: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (_, display, aci_low) in &raw_mentions {
+        let list = acis_by_name.entry(display.clone()).or_default();
+        if !list.iter().any(|a| a == aci_low) {
+            list.push(aci_low.clone());
+        }
+    }
+    let mut mention_at_u16: std::collections::HashMap<u32, (String, String)> =
+        std::collections::HashMap::new();
+    let mut mentions_out: Vec<(String, String)> = Vec::new();
+    for (start, display, aci_low) in raw_mentions {
+        let effective_display = match acis_by_name.get(&display) {
+            Some(acis) if acis.len() > 1 => {
+                let short4: String = aci_low.chars().take(4).collect();
+                let short4_collides = acis
+                    .iter()
+                    .filter(|a| a.chars().take(4).collect::<String>() == short4)
+                    .count()
+                    > 1;
+                let tag: String = if short4_collides {
+                    aci_low.chars().take(8).collect()
+                } else {
+                    short4
+                };
+                format!("{display} ({tag})")
+            }
+            _ => display,
+        };
+        if !mentions_out
+            .iter()
+            .any(|(n, a)| n == &effective_display && a == &aci_low)
+        {
+            mentions_out.push((effective_display.clone(), aci_low.clone()));
+        }
+        mention_at_u16.insert(start, (effective_display, aci_low));
+    }
+
     let mut u16_chars: Vec<(u32, u32, char)> = Vec::new();
     {
         let mut pos = 0u32;
@@ -359,53 +391,112 @@ pub fn decode_rich_text_for_editing(
             pos += len;
         }
     }
-    for sp in &mut style_spans {
-        if sp.2 == "`" {
+    let trim_ws = |spans: &mut Vec<(u32, u32, &'static str)>| {
+        for sp in spans.iter_mut() {
+            if sp.2 == "`" {
+                continue;
+            }
+            while let Some(&(_, next_pos, ch)) = u16_chars.iter().find(|&&(s, _, _)| s == sp.0) {
+                if sp.0 < sp.1 && ch.is_whitespace() {
+                    sp.0 = next_pos;
+                } else {
+                    break;
+                }
+            }
+            while let Some(&(prev_pos, _, ch)) = u16_chars.iter().find(|&&(_, e, _)| e == sp.1) {
+                if sp.0 < sp.1 && ch.is_whitespace() {
+                    sp.1 = prev_pos;
+                } else {
+                    break;
+                }
+            }
+        }
+        spans.retain(|sp| sp.0 < sp.1);
+    };
+
+    // Split any partially crossing style spans (`a.0 < b.0 < a.1 < b.1`) into strictly nested /
+    // disjoint spans so nested spoilers inside bold AND partially overlapping spans all survive!
+    // Also split any non-monospace style that crosses a monospace boundary (since `encode_rich_text_into`
+    // treats monospace as verbatim leaf text).
+    trim_ws(&mut style_spans);
+    style_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+    style_spans.dedup();
+
+    let mut nested_styles: Vec<(u32, u32, &'static str)> = Vec::new();
+    let mut work: std::collections::VecDeque<(u32, u32, &'static str)> = style_spans.into();
+    let mut split_guard = 0usize;
+    while let Some((s, e, delim)) = work.pop_front() {
+        if s >= e {
             continue;
         }
-        while let Some(&(_, next_pos, ch)) = u16_chars.iter().find(|&&(s, _, _)| s == sp.0) {
-            if sp.0 < sp.1 && ch.is_whitespace() {
-                sp.0 = next_pos;
-            } else {
+        // Check if this span crosses any already-accepted span.
+        let mut split_at: Option<u32> = None;
+        for &(as_, ae, ad) in &nested_styles {
+            if delim == ad && s < ae && as_ < e {
+                // Identical style overlapping an existing one — clip to uncovered tail.
+                if s >= as_ && e <= ae {
+                    split_at = Some(u32::MAX); // fully redundant
+                    break;
+                }
+                if s < ae && e > ae {
+                    split_at = Some(ae);
+                    break;
+                }
+            } else if (as_ < s && s < ae && ae < e) || (s < as_ && as_ < e && e < ae) {
+                split_at = Some(if as_ < s { ae } else { as_ });
                 break;
             }
         }
-        while let Some(&(prev_pos, _, ch)) = u16_chars.iter().find(|&&(_, e, _)| e == sp.1) {
-            if sp.0 < sp.1 && ch.is_whitespace() {
-                sp.1 = prev_pos;
-            } else {
-                break;
+        if split_at == Some(u32::MAX) {
+            continue;
+        }
+        if let Some(cut) = split_at
+            && split_guard < 128
+        {
+            split_guard += 1;
+            if s < cut {
+                work.push_front((s, cut, delim));
             }
+            if cut < e {
+                work.push_front((cut, e, delim));
+            }
+        } else {
+            nested_styles.push((s, e, delim));
         }
     }
-    style_spans.retain(|sp| sp.0 < sp.1);
-    style_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut clean_styles: Vec<(u32, u32, &'static str)> = Vec::new();
-    for sp in style_spans {
-        if clean_styles.last().is_none_or(|prev| sp.0 >= prev.1) {
-            clean_styles.push(sp);
-        }
-    }
+    trim_ws(&mut nested_styles);
+    // Order outer spans first (`start ASC, end DESC`, monospace innermost when bounds match).
+    nested_styles.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| (a.2 == "`").cmp(&(b.2 == "`")))
+    });
 
-    let mut out = String::with_capacity(body.len() + clean_styles.len() * 4);
+    let mut out = String::with_capacity(body.len() + nested_styles.len() * 4);
     let mut u16_pos = 0u32;
     let mut style_idx = 0usize;
-    let mut active_close: Option<(u32, &'static str)> = None;
+    let mut active_stack: Vec<(u32, &'static str)> = Vec::new();
 
     for ch in body.chars() {
-        if let Some((end_u16, delim)) = active_close
-            && u16_pos >= end_u16
-        {
-            out.push_str(delim);
-            active_close = None;
-        }
-        while active_close.is_none() && style_idx < clean_styles.len() {
-            let (s, e, delim) = clean_styles[style_idx];
-            if s == u16_pos {
+        while let Some(&(end_u16, delim)) = active_stack.last() {
+            if u16_pos >= end_u16 {
                 out.push_str(delim);
-                active_close = Some((e, delim));
-                style_idx += 1;
+                active_stack.pop();
+            } else {
                 break;
+            }
+        }
+        while style_idx < nested_styles.len() {
+            let (s, e, delim) = nested_styles[style_idx];
+            if s == u16_pos {
+                // Skip opening nested styles inside an active monospace span (verbatim leaf).
+                let inside_mono = active_stack.iter().any(|&(_, d)| d == "`");
+                let already_open = active_stack.iter().any(|&(_, d)| d == delim);
+                if !inside_mono && !already_open {
+                    out.push_str(delim);
+                    active_stack.push((e, delim));
+                }
+                style_idx += 1;
             } else if s < u16_pos {
                 style_idx += 1;
             } else {
@@ -422,7 +513,7 @@ pub fn decode_rich_text_for_editing(
         }
         u16_pos += ch.len_utf16() as u32;
     }
-    if let Some((_, delim)) = active_close {
+    while let Some((_, delim)) = active_stack.pop() {
         out.push_str(delim);
     }
 
@@ -585,5 +676,71 @@ mod tests {
         let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
         assert!(re_body.contains(MENTION_PLACEHOLDER));
         assert_eq!(re_ranges.len(), 3);
+    }
+
+    #[test]
+    fn decode_rich_text_preserves_nested_overlapping_styles_and_duplicate_mention_names() {
+        let alex1 = "11111111-1111-4111-8111-111111111111";
+        let alex2 = "22222222-2222-4222-8222-222222222222";
+        // Body: "\u{FFFC} and \u{FFFC} secret message"
+        // Bold covers "secret message" (8..22), Spoiler overlaps/nests on "secret" (8..14),
+        // Italic crosses Bold boundary from "and " into "secret" (2..14)!
+        let body = format!("{MENTION_PLACEHOLDER} and {MENTION_PLACEHOLDER} secret message");
+        let ranges = vec![
+            WireBodyRange {
+                start: 0,
+                length: 1,
+                kind: BodyRangeKind::Mention,
+                mention_aci: Some(alex1.into()),
+                mention_name: Some("Alex".into()),
+            },
+            WireBodyRange {
+                start: 6,
+                length: 1,
+                kind: BodyRangeKind::Mention,
+                mention_aci: Some(alex2.into()),
+                mention_name: Some("Alex".into()),
+            },
+            WireBodyRange {
+                start: 8,
+                length: 14,
+                kind: BodyRangeKind::Bold,
+                mention_aci: None,
+                mention_name: None,
+            },
+            WireBodyRange {
+                start: 8,
+                length: 6,
+                kind: BodyRangeKind::Spoiler,
+                mention_aci: None,
+                mention_name: None,
+            },
+        ];
+        let (editable, edit_mentions) = decode_rich_text_for_editing(&body, &ranges);
+        assert_eq!(edit_mentions.len(), 2);
+        let edited = editable.replace("message", "note");
+        let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+        let mention_acis: Vec<&str> = re_ranges
+            .iter()
+            .filter_map(|r| match r.associated_value.as_ref()? {
+                signalservice::body_range::AssociatedValue::MentionAci(a) => Some(a.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mention_acis, vec![alex1, alex2], "distinct @Alex mentions must keep distinct ACIs");
+        assert!(
+            re_ranges.iter().any(|r| matches!(
+                r.associated_value,
+                Some(signalservice::body_range::AssociatedValue::Style(3))
+            )),
+            "nested spoiler inside bold must survive edit (editable={editable:?}, re_body={re_body:?}, re_ranges={re_ranges:?})"
+        );
+        assert!(
+            re_ranges.iter().any(|r| matches!(
+                r.associated_value,
+                Some(signalservice::body_range::AssociatedValue::Style(1))
+            )),
+            "outer bold span must survive edit"
+        );
     }
 }

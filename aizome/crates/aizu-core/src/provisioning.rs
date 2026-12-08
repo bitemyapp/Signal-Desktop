@@ -38,8 +38,32 @@ pub struct ParsedProvisioning {
     pub e164: Option<String>,
     pub profile_key: Option<Vec<u8>>,
     pub auth_credential_salt: Option<Vec<u8>>,
+    pub master_key: Option<Vec<u8>>,
+    pub account_entropy_pool: Option<String>,
     pub read_receipts: Option<bool>,
     pub provisioning_code: String,
+}
+
+/// Derive the 32-byte SVR master key (`masterKey`) from Signal's 64-character `AccountEntropyPool`
+/// (`HKDF-SHA256(salt=0^32, ikm=aep.as_bytes(), info="20240801_SIGNAL_SVR_MASTER_KEY") -> 32 B`),
+/// matching official `libsignal-account-keys::AccountEntropyPool::derive_svr_key` and
+/// Signal-Desktop `ts/Crypto.node.ts:219`.
+pub fn derive_master_key_from_aep(account_entropy_pool: &str) -> [u8; 32] {
+    use hmac::{Hmac, Mac as _};
+    use sha2::Sha256;
+    // RFC 5869 HKDF-Extract with None salt == 32 zero bytes for SHA-256.
+    let mut extract =
+        Hmac::<Sha256>::new_from_slice(&[0u8; 32]).expect("HMAC-SHA256 accepts 32-byte key");
+    extract.update(account_entropy_pool.as_bytes());
+    let prk = extract.finalize().into_bytes();
+    // RFC 5869 HKDF-Expand for L=32 (1 block: info || 0x01).
+    let mut expand =
+        Hmac::<Sha256>::new_from_slice(&prk).expect("HMAC-SHA256 accepts 32-byte PRK");
+    expand.update(b"20240801_SIGNAL_SVR_MASTER_KEY");
+    expand.update(&[1u8]);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&expand.finalize().into_bytes());
+    out
 }
 
 /// Complete generated prekey set for one identity (ACI or PNI).
@@ -149,6 +173,11 @@ pub fn decrypt_and_parse_provision_envelope(
     let e164 = msg.number.filter(|s| !s.is_empty());
     let profile_key = msg.profile_key.filter(|b| !b.is_empty());
     let auth_credential_salt = msg.auth_credential_salt.filter(|b| !b.is_empty());
+    let master_key = msg.master_key.filter(|b| b.len() == 32);
+    let account_entropy_pool = msg
+        .account_entropy_pool
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let read_receipts = msg.read_receipts;
 
     Ok(ParsedProvisioning {
@@ -161,6 +190,8 @@ pub fn decrypt_and_parse_provision_envelope(
         e164,
         profile_key,
         auth_credential_salt,
+        master_key,
+        account_entropy_pool,
         read_receipts,
         provisioning_code,
     })
@@ -273,7 +304,7 @@ pub fn build_link_device_request_json(
             "spqr": true,
             "usernameChangeSyncMessage": true,
             "optionalPhoneNumber": !has_e164,
-            "storage": false,
+            "storage": true,
         }),
     );
 
@@ -310,19 +341,22 @@ pub fn build_link_device_request_json(
 ///   while preserving conversation & message history.
 /// - Different-account link: wipes ALL prior account history, conversations, attachments, identities,
 ///   and protocol state before saving the new account!
+#[allow(clippy::too_many_arguments)]
 pub fn persist_linked_account(
     db: &SignalDb,
     creds: &AccountCredentials,
     aci_keys: &GeneratedIdentityPreKeys,
     pni_keys: Option<&GeneratedIdentityPreKeys>,
     auth_credential_salt: Option<&[u8]>,
+    master_key: Option<&[u8]>,
+    account_entropy_pool: Option<&str>,
     read_receipts: Option<bool>,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     // Wrap the ENTIRE account-switch/relink persistence (wipe or protocol clear + credentials +
-    // salt + read-receipt preference + initial-sync marker + ACI/PNI signed, last-resort, and
-    // one-time prekeys + Desktop next-ID counters) in ONE crash-atomic SQLite SAVEPOINT so a crash
-    // can NEVER leave a registered device with credentials committed but advertised private prekeys
-    // missing!
+    // salt + masterKey/accountEntropyPool + read-receipt preference + initial-sync marker +
+    // ACI/PNI signed, last-resort, and one-time prekeys + Desktop next-ID counters) in ONE
+    // crash-atomic SQLite SAVEPOINT so a crash can NEVER leave a registered device with
+    // credentials committed but advertised private prekeys missing!
     let wiped_different_account = db.in_savepoint("aizu_persist_link_atomic", || {
         // Match Signal-Desktop `ts/util/isRelinkingToSameAccount.std.ts` (`AccountManager.createAccount`):
         // Read previous ACI / E164 independently of `account_credentials()` (which returns None on
@@ -347,6 +381,24 @@ pub fn persist_linked_account(
         } else {
             let _ = db.remove_item("authCredentialSalt");
         }
+        // Persist `accountEntropyPool` and `masterKey` (deriving `masterKey` from AEP when
+        // `ProvisionMessage.masterKey` is omitted, matching Desktop `background.preload.ts:3750`)
+        // so freshly QR-linked profiles have full Signal Storage Service encryption support!
+        let derived_mk: Option<Vec<u8>> = master_key
+            .filter(|k| k.len() == 32)
+            .map(|k| k.to_vec())
+            .or_else(|| {
+                account_entropy_pool
+                    .filter(|s| !s.is_empty())
+                    .map(|aep| derive_master_key_from_aep(aep).to_vec())
+            });
+        if let Some(aep) = account_entropy_pool.filter(|s| !s.is_empty()) {
+            db.put_item("accountEntropyPool", &serde_json::json!(aep))?;
+        }
+        if let Some(mk) = derived_mk {
+            db.put_item("masterKey", &serde_json::json!(B64.encode(&mk)))?;
+            let _ = db.remove_item("storageKey");
+        }
         // Match Signal-Desktop `ProvisioningCipher.node.ts:151` + `AccountManager.preload.ts:1361`:
         // an absent `ProvisionMessage.readReceipts` explicitly defaults to `false` (even on
         // same-account relink where an older local setting may have been `true`).
@@ -366,7 +418,7 @@ pub fn persist_linked_account(
     if wiped_different_account {
         db.remove_account_media_dirs();
     }
-    Ok(())
+    Ok(wiped_different_account)
 }
 
 fn persist_identity_prekeys(
@@ -1064,17 +1116,42 @@ mod tests {
             pni_registration_id: Some(pni_keys.registration_id),
             sender_certificate: None,
         };
-        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys), None, Some(true))
-            .expect("persist");
+        let sample_aep = "a".repeat(64);
+        persist_linked_account(
+            &db,
+            &creds,
+            &aci_keys,
+            Some(&pni_keys),
+            None,
+            None,
+            Some(&sample_aep),
+            Some(true),
+        )
+        .expect("persist");
         assert!(
             db.get_setting_bool("read-receipt-setting", false),
             "ProvisionMessage.readReceipts must be persisted at link time"
         );
+        assert_eq!(
+            db.load_item_bytes("masterKey").as_deref(),
+            Some(derive_master_key_from_aep(&sample_aep).as_slice()),
+            "persist_linked_account must derive and persist masterKey from accountEntropyPool"
+        );
 
         // Round 11 GPT H10: same-account relink with `read_receipts = None` MUST reset
         // `read-receipt-setting` back to `false` (matching Desktop ProvisioningCipher.node.ts:151)!
-        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys), None, None)
-            .expect("same-account relink with absent readReceipts");
+        let wiped_same = persist_linked_account(
+            &db,
+            &creds,
+            &aci_keys,
+            Some(&pni_keys),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("same-account relink with absent readReceipts");
+        assert!(!wiped_same, "same-account relink must return wiped_different_account=false");
         assert!(
             !db.get_setting_bool("read-receipt-setting", true),
             "same-account relink with absent readReceipts must reset read-receipt-setting to false"
