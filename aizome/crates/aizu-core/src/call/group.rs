@@ -844,6 +844,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     &mut remotes,
                     &mut frame_crypto,
                     &live_group.members,
+                    &live_group.blocked_members,
                     &args.creds.aci,
                     &sender_sid,
                     demux_id,
@@ -1030,11 +1031,12 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
             }
             Some((failed_ratchet, failed_sid)) = key_fail_rx.recv() => {
                 // Transient signaling failure delivering our current send key to `failed_sid`:
-                // unmark their demux IDs from `known_key_targets` and SID from `keyed_member_sids`
-                // so the next heartbeat retries!
+                // unmark ONLY their active demux IDs from `known_key_targets` so the next heartbeat
+                // retries delivery — NEVER remove `norm_failed` from `keyed_member_sids`! A prior
+                // send for this same `ratchet_counter` may already have succeeded, so keeping them
+                // in `keyed_member_sids` guarantees revocation ALWAYS rotates to a fresh secret!
                 if frame_crypto.current_send_key().0 == failed_ratchet {
                     let norm_failed = crate::db::normalize_service_id(&failed_sid);
-                    keyed_member_sids.remove(&norm_failed);
                     for (&demux, r) in &remotes {
                         if r.service_id
                             .as_deref()
@@ -1271,6 +1273,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         &mut remotes,
                         &mut frame_crypto,
                         &live_group.members,
+                        &live_group.blocked_members,
                         &args.creds.aci,
                         &sender_sid,
                         demux_id,
@@ -1840,7 +1843,13 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         }
                     }
                     LAYER_AUDIO if pt == OPUS_PT => {
-                        if let Some(plain_opus) = frame_crypto.decrypt_frame(remote_demux, payload) {
+                        let is_blocked_sender = remotes
+                            .get(&remote_demux)
+                            .and_then(|r| r.service_id.as_deref())
+                            .is_some_and(|s| live_group.blocked_members.contains(&crate::db::normalize_service_id(s)));
+                        if !is_blocked_sender
+                            && let Some(plain_opus) = frame_crypto.decrypt_frame(remote_demux, payload)
+                        {
                             let r = remotes.entry(remote_demux).or_insert_with(|| {
                                 RemoteParticipantState::new(remote_demux, None, format!("Participant #{remote_demux}"))
                             });
@@ -1860,6 +1869,13 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         }
                     }
                     LAYER_VIDEO0 if pt == VP8_PT || pt == RED_PT => {
+                        let is_blocked_sender = remotes
+                            .get(&remote_demux)
+                            .and_then(|r| r.service_id.as_deref())
+                            .is_some_and(|s| live_group.blocked_members.contains(&crate::db::normalize_service_id(s)));
+                        if is_blocked_sender {
+                            continue;
+                        }
                         let vp8_payload = if pt == RED_PT {
                             match unwrap_red_primary(payload) {
                                 Some((VP8_PT, d)) => d,
@@ -2039,12 +2055,19 @@ fn apply_remote_media_key(
     remotes: &mut HashMap<u32, RemoteParticipantState>,
     frame_crypto: &mut FrameCryptoContext,
     members: &[(String, String)],
+    blocked_members: &HashSet<String>,
     our_aci: &str,
     sender_sid: &str,
     demux_id: u32,
     ratchet_counter: u8,
     secret: [u8; 32],
 ) -> bool {
+    let sender_norm = crate::db::normalize_service_id(sender_sid);
+    if !sender_norm.eq_ignore_ascii_case(our_aci) && blocked_members.contains(&sender_norm) {
+        log::debug!("ignoring group call MediaKey from blocked member");
+        frame_crypto.remove_receive_secret(demux_id);
+        return false;
+    }
     let member_name = members
         .iter()
         .find(|(s, _)| s.eq_ignore_ascii_case(sender_sid))
@@ -2300,6 +2323,20 @@ fn apply_membership_snapshot(
         &live_group.members,
         &creds.aci,
     );
+    // Suppress blocked group members' incoming media immediately (matching Desktop
+    // `GroupCallRemoteParticipant.dom.tsx:180`): drop receive secrets, video state, and buffered PCM!
+    for r in remotes.values_mut() {
+        if let Some(sid) = r.service_id.as_deref()
+            && !sid.eq_ignore_ascii_case(&creds.aci)
+            && live_group
+                .blocked_members
+                .contains(&crate::db::normalize_service_id(sid))
+        {
+            frame_crypto.remove_receive_secret(r.demux_id);
+            r.video_enabled = false;
+            r.pending_pcm.clear();
+        }
+    }
     // Also detect ANY member who previously received our active send key (e.g. via initial fanout
     // even if they never joined the call!) and has since been removed from the group OR blocked!
     let revoked_keyed_sids: Vec<String> = keyed_member_sids
@@ -2838,14 +2875,15 @@ mod tests {
         let mut known_targets: HashSet<u32> = HashSet::new();
         let mut crypto = FrameCryptoContext::random();
 
+        let empty_blocked: HashSet<String> = HashSet::new();
         // Non-member MediaKey and Leaving must be rejected.
-        assert!(!apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, mallory, 0x200, 0, [0x99; 32]));
+        assert!(!apply_remote_media_key(&mut remotes, &mut crypto, &members, &empty_blocked, our_aci, mallory, 0x200, 0, [0x99; 32]));
         assert!(!apply_remote_leaving(&mut remotes, &mut crypto, &mut known_targets, &members, our_aci, mallory, 0x200));
 
         // Suppose Bob sends a spoofed MediaKey claiming Alice's demux_id (0x200) BEFORE SFU peek_info arrives.
         let mut bob_fake_sender = FrameCryptoContext::new([0x11; 32]);
         let fake_ct = bob_fake_sender.encrypt_frame(b"spoofed");
-        assert!(apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, bob, 0x200, 0, [0x11; 32]));
+        assert!(apply_remote_media_key(&mut remotes, &mut crypto, &members, &empty_blocked, our_aci, bob, 0x200, 0, [0x11; 32]));
         assert!(crypto.decrypt_frame(0x200, &fake_ct).is_some());
 
         // Also seed an early-RTP nameless entry for Bob's real demux_id (0x300) with service_id=None.
@@ -2873,9 +2911,9 @@ mod tests {
         assert_eq!(remotes.get(&0x300).unwrap().display_name, "Bob");
 
         // Now Bob cannot overwrite Alice's MediaKey or forge Alice's Leaving, while Alice's real MediaKey succeeds.
-        assert!(!apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, bob, 0x200, 0, [0x22; 32]));
+        assert!(!apply_remote_media_key(&mut remotes, &mut crypto, &members, &empty_blocked, our_aci, bob, 0x200, 0, [0x22; 32]));
         assert!(!apply_remote_leaving(&mut remotes, &mut crypto, &mut known_targets, &members, our_aci, bob, 0x200));
-        assert!(apply_remote_media_key(&mut remotes, &mut crypto, &members, our_aci, alice, 0x200, 0, [0x33; 32]));
+        assert!(apply_remote_media_key(&mut remotes, &mut crypto, &members, &empty_blocked, our_aci, alice, 0x200, 0, [0x33; 32]));
 
         // When Alice leaves via peek_info, rotation targets include Bob + our_aci and EXCLUDE Alice!
         let (_, left_now, departed_sids) = apply_sfu_peek_info(
@@ -2973,5 +3011,22 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(revoked_non_joiners, vec![alice.to_owned()]);
+
+        // 6. Round 14 H2: `apply_remote_media_key` MUST reject MediaKeys from blocked group
+        //    members and evict any existing receive secret for their demux_id!
+        assert!(
+            !apply_remote_media_key(
+                &mut remotes,
+                &mut crypto,
+                &blocked_group.members,
+                &blocked_group.blocked_members,
+                our_aci,
+                alice,
+                0x200,
+                1,
+                [0x44; 32],
+            ),
+            "blocked group member MediaKey must be rejected"
+        );
     }
 }

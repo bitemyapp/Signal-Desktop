@@ -107,6 +107,9 @@ pub struct StagedAttachment {
     pub size_bytes: u64,
     pub is_image: bool,
     pub is_temp: bool,
+    pub is_voice_note: bool,
+    pub duration_ms: Option<u64>,
+    pub draft_voice_note_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -189,12 +192,16 @@ pub enum Msg {
     SaveNativeKeyringBinding,
     NativeKeyringSaved(Result<(), String>),
     CoreBootFinished {
+        core_gen: u64,
         profile: SignalProfile,
         candidate: KeyCandidate,
         backup_note: Option<String>,
         result: Result<(NativeCore, InitResult), String>,
     },
-    CoreEvent(CoreEvent),
+    CoreEvent {
+        core_gen: u64,
+        event: CoreEvent,
+    },
     CancelLinking,
     StartLinkingNewDevice,
     LinkingStarted(Result<WireLinkingState, String>),
@@ -253,6 +260,14 @@ pub enum Msg {
         failed_draft: Option<SavedDraft>,
         result: Result<Option<WireMessage>, String>,
     },
+    EditCompleted {
+        account_gen: u64,
+        conversation_id: String,
+        message_id: String,
+        original_body: String,
+        attempted_body: String,
+        result: Result<(), String>,
+    },
     StartReply(String),
     StartEdit(String),
     CancelComposerMode,
@@ -300,7 +315,11 @@ pub enum Msg {
         conversation_id: String,
         result: Result<WireSafetyNumber, String>,
     },
-    ToggleVerified(String),
+    SetVerified {
+        conversation_id: String,
+        expected_safety_number: String,
+        verified: bool,
+    },
     VerifiedToggled {
         account_gen: u64,
         conversation_id: String,
@@ -442,6 +461,7 @@ pub struct AizuState {
     pub provenance: SessionProvenance,
 
     pub core: Option<NativeCore>,
+    pub core_gen: u64,
     pub account_gen: u64,
     pub socket_status: SocketStatusSnapshot,
     pub core_metrics: Option<CoreMetrics>,
@@ -474,6 +494,9 @@ pub struct AizuState {
 
     pub composer: EditorContent,
     pub drafts: HashMap<String, SavedDraft>,
+    /// Failed edit buffers preserved per conversation (`(message_id, original_body, attempted_body)`)
+    /// so an offline or transient edit error never discards the user's replacement text!
+    pub pending_failed_edits: HashMap<String, (String, String, String)>,
     pub active_mentions: Vec<(String, String)>,
     pub revealed_spoilers: HashSet<String>,
     pub voice_recording: VoiceRecordingState,
@@ -511,6 +534,7 @@ impl AizuState {
             active_key_for_save: None,
             provenance: SessionProvenance::default(),
             core: None,
+            core_gen: 0,
             account_gen: 0,
             socket_status: SocketStatusSnapshot::default(),
             core_metrics: None,
@@ -539,6 +563,7 @@ impl AizuState {
             in_chat_results: Vec::new(),
             composer: EditorContent::new(""),
             drafts: HashMap::new(),
+            pending_failed_edits: HashMap::new(),
             active_mentions: Vec::new(),
             revealed_spoilers: HashSet::new(),
             voice_recording: VoiceRecordingState::default(),

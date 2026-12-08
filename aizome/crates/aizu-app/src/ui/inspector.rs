@@ -157,7 +157,11 @@ fn view_info_tab(state: &AizuState, convo: &WireConversation) -> Element<Msg> {
             sn_rows.push(
                 button(if sn.verified { "Clear Verification" } else { "Mark as Verified" })
                     .compact()
-                    .on_press(Msg::ToggleVerified(convo.id.clone()))
+                    .on_press(Msg::SetVerified {
+                        conversation_id: convo.id.clone(),
+                        expected_safety_number: sn.number.clone(),
+                        verified: !sn.verified,
+                    })
                     .into(),
             );
         } else {

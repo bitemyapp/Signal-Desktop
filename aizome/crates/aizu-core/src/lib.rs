@@ -21,7 +21,8 @@ use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
     CoreError, CoreEvent, CoreMetrics, InitResult, MediaDeviceKind, MediaDevicesSnapshot,
     MediaGalleryItem, ResolvedMedia, VoicePlaybackState, VoiceRecordingState, WireCallState,
-    WireConversation, WireLinkingState, WireMessage, WireSafetyNumber, WireSearchResult,
+    WireConversation, WireDraftVoiceNote, WireLinkingState, WireMessage, WireSafetyNumber,
+    WireSearchResult,
 };
 use libsignal_core::ServiceId;
 use serde_json::Value;
@@ -31,7 +32,17 @@ use crate::crypto::{read_local_attachment, safe_join_inside};
 use crate::db::{SignalDb, core_err};
 use crate::net::{EventCallback, SignalNet};
 use crate::store::SignalDbStore;
-use crate::voice_note::VoiceNoteManager;
+pub use crate::voice_note::TakenVoiceRecording;
+use crate::voice_note::{EncodedVoiceNote, VoiceNoteManager};
+
+/// Attachment item submitted from the UI composer: either an on-disk file path or a durable
+/// SQLCipher-backed recovered voice note (`aizu_draft_voice_notes`) that preserves Signal's
+/// `VOICE_MESSAGE` flag and duration across retries and app restarts.
+#[derive(Clone, Debug)]
+pub enum ComposerAttachment {
+    FilePath(PathBuf),
+    DraftVoiceNote { draft_id: String, duration_ms: u64 },
+}
 
 const AIZU_SIGNAL_VERSION: &str = "8.37.0-rust";
 
@@ -257,43 +268,110 @@ impl NativeCore {
         mentions: &[(String, String)],
     ) -> Result<Option<WireMessage>, CoreError> {
         let op_epoch = self.current_account_epoch();
-        self.send_message_with_mentions_for_epoch(
+        let items: Vec<ComposerAttachment> = attachment_paths
+            .iter()
+            .cloned()
+            .map(ComposerAttachment::FilePath)
+            .collect();
+        self.send_message_with_options_for_epoch(
             op_epoch,
             conversation_id,
             body,
             quote_message_id,
-            attachment_paths,
+            &items,
             mentions,
             None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn send_message_with_mentions_for_epoch(
+    pub fn send_message_with_options_for_epoch(
         &self,
         op_epoch: u64,
         conversation_id: &str,
         body: &str,
         quote_message_id: Option<&str>,
-        attachment_paths: &[PathBuf],
+        attachments: &[ComposerAttachment],
         mentions: &[(String, String)],
-        submitted_draft: Option<&str>,
+        expected_draft_ts: Option<u64>,
     ) -> Result<Option<WireMessage>, CoreError> {
-        let net = self.net()?;
+        let (net, db_arc, temp_dir) = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            (
+                Arc::clone(&sess.net),
+                Arc::clone(&sess.db),
+                sess.temp_media.path().to_path_buf(),
+            )
+        };
+        if net.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed before sending message".into()));
+        }
         let cid = conversation_id.to_owned();
         let body = body.to_owned();
         let quote = quote_message_id.map(ToOwned::to_owned);
-        let atts: Vec<crate::net::OutboundAttachment> = attachment_paths
-            .iter()
-            .map(|p| crate::net::OutboundAttachment {
-                path: p.to_string_lossy().into_owned(),
-                file_name: None,
-                content_type: None,
-            })
-            .collect();
+        let mut atts: Vec<crate::net::OutboundAttachment> = Vec::with_capacity(attachments.len());
+        let mut temp_files_to_unlink: Vec<PathBuf> = Vec::new();
+        for item in attachments {
+            match item {
+                ComposerAttachment::FilePath(p) => {
+                    atts.push(crate::net::OutboundAttachment {
+                        path: p.to_string_lossy().into_owned(),
+                        file_name: None,
+                        content_type: None,
+                        is_voice_note: false,
+                        voice_duration_ms: None,
+                        draft_voice_note_id: None,
+                    });
+                }
+                ComposerAttachment::DraftVoiceNote { draft_id, duration_ms } => {
+                    let loaded = {
+                        let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+                        if net.current_account_epoch() != op_epoch {
+                            for p in &temp_files_to_unlink {
+                                let _ = fs::remove_file(p);
+                            }
+                            return Err(core_err("Account changed before sending voice note".into()));
+                        }
+                        db.load_draft_voice_note_bytes(draft_id)?
+                    };
+                    let Some((_orig_cid, stored_dur, ogg_bytes)) = loaded else {
+                        for p in &temp_files_to_unlink {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(core_err("Saved voice note draft is no longer available".into()));
+                    };
+                    let tmp_path = temp_dir.join(format!(
+                        "draft-vn-{}-{}.ogg",
+                        crate::db::now_ms(),
+                        uuid::Uuid::new_v4()
+                    ));
+                    if let Err(e) = fs::write(&tmp_path, &ogg_bytes) {
+                        let _ = fs::remove_file(&tmp_path);
+                        for p in &temp_files_to_unlink {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(core_err(format!("stage draft voice note: {e}")));
+                    }
+                    temp_files_to_unlink.push(tmp_path.clone());
+                    let eff_dur = if stored_dur > 0 { stored_dur } else { *duration_ms };
+                    atts.push(crate::net::OutboundAttachment {
+                        path: tmp_path.to_string_lossy().into_owned(),
+                        file_name: None,
+                        content_type: Some("audio/ogg; codecs=opus".into()),
+                        is_voice_note: true,
+                        voice_duration_ms: Some(eff_dur),
+                        draft_voice_note_id: Some(draft_id.clone()),
+                    });
+                }
+            }
+        }
+        let is_pure_voice_note = body.trim().is_empty()
+            && atts.len() == 1
+            && atts[0].is_voice_note;
+        let top_voice_dur = is_pure_voice_note.then(|| atts[0].voice_duration_ms).flatten();
         let mentions = mentions.to_vec();
-        let draft_owned = submitted_draft.map(ToOwned::to_owned);
-        self.rt.block_on(async move {
+        let res = self.rt.block_on(async move {
             net.send_text_message_with_options(
                 &cid,
                 &body,
@@ -301,13 +379,28 @@ impl NativeCore {
                 &atts,
                 &mentions,
                 None,
-                false,
-                None,
+                is_pure_voice_note,
+                top_voice_dur,
                 Some(op_epoch),
-                draft_owned.as_deref(),
+                expected_draft_ts,
             )
             .await
-        })
+        });
+        for p in temp_files_to_unlink {
+            let _ = fs::remove_file(p);
+        }
+        res
+    }
+
+    pub fn list_draft_voice_notes(&self) -> Result<Vec<WireDraftVoiceNote>, CoreError> {
+        self.with_db(|db| Ok(db.list_draft_voice_notes()))
+    }
+
+    pub fn delete_draft_voice_note(&self, draft_id: &str) {
+        let _ = self.with_db(|db| {
+            db.delete_draft_voice_note(draft_id);
+            Ok(())
+        });
     }
 
     pub fn set_expire_timer(
@@ -431,15 +524,32 @@ impl NativeCore {
         recording_id: u64,
         conversation_id: &str,
     ) -> Result<VoiceRecordingState, CoreError> {
-        let (vn, input_dev) = {
+        let (vn, input_dev, db_arc) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
             (
                 Arc::clone(&sess.voice_notes),
                 sess.net.calls().selected_devices().audio_input,
+                Arc::clone(&sess.db),
             )
         };
-        vn.start_recording(input_dev.as_deref(), op_epoch, recording_id, conversation_id)
+        vn.start_recording(input_dev.as_deref(), op_epoch, recording_id, conversation_id, db_arc)
+    }
+
+    /// Synchronously detach the matching active recorder on the UI thread BEFORE clearing the UI
+    /// recording controls, guaranteeing that starting a second voice note can NEVER destroy the one
+    /// just submitted!
+    pub fn take_voice_recording(
+        &self,
+        expected_recording_id: Option<u64>,
+        conversation_id: &str,
+    ) -> Result<TakenVoiceRecording, CoreError> {
+        let vn = {
+            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
+            Arc::clone(&sess.voice_notes)
+        };
+        vn.take_recording(expected_recording_id, conversation_id)
     }
 
     pub fn finish_voice_recording_and_send(
@@ -447,22 +557,21 @@ impl NativeCore {
         conversation_id: &str,
     ) -> Result<Option<WireMessage>, CoreError> {
         let op_epoch = self.current_account_epoch();
-        self.finish_voice_recording_and_send_for_epoch(op_epoch, None, conversation_id, None)
+        let taken = self.take_voice_recording(None, conversation_id)?;
+        self.finish_taken_voice_recording_and_send(op_epoch, taken)
             .map_err(|(msg, _)| core_err(msg))
     }
 
-    /// Finish recording for `(op_epoch, expected_recording_id, conversation_id)` and send as a voice
-    /// note. If pre-persist delivery fails on the SAME account (e.g., removed from group while
-    /// recording) and `recovery_dir` is provided, moves the encoded Ogg file into `recovery_dir`
-    /// (`0o600`, `create_new`) and returns `Err((msg, Some(recovered_path)))` so the UI preserves
-    /// the recording in `failed_draft` instead of destroying it! Always unlinks the `temp_media` copy.
-    pub fn finish_voice_recording_and_send_for_epoch(
+    /// Encode and send a synchronously taken `TakenVoiceRecording`.
+    /// On same-account pre-persist send error OR mid-recording PipeWire interruption with captured
+    /// audio, persists the encoded Ogg Opus bytes durably into SQLCipher (`aizu_draft_voice_notes`)
+    /// so the recording survives clean app close & crashes and retries with full Signal voice-note
+    /// metadata (`VOICE_MESSAGE` flag + `duration_ms`). Always unlinks the `temp_media` copy!
+    pub fn finish_taken_voice_recording_and_send(
         &self,
         op_epoch: u64,
-        expected_recording_id: Option<u64>,
-        conversation_id: &str,
-        recovery_dir: Option<&Path>,
-    ) -> Result<Option<WireMessage>, (String, Option<PathBuf>)> {
+        taken: TakenVoiceRecording,
+    ) -> Result<Option<WireMessage>, (String, Option<WireDraftVoiceNote>)> {
         let (vn, net, db_arc, temp_dir) = {
             let g = self
                 .session
@@ -476,23 +585,75 @@ impl NativeCore {
                 sess.temp_media.path().to_path_buf(),
             )
         };
+        let cid = taken.conversation_id().to_owned();
+        let persist_durable_draft = |ogg_bytes: &[u8], duration_ms: u64| -> Option<WireDraftVoiceNote> {
+            let db = db_arc.lock().ok()?;
+            if net.current_account_epoch() != op_epoch {
+                return None;
+            }
+            let owner = db.our_aci()?;
+            db.save_draft_voice_note(&owner, &cid, duration_ms, ogg_bytes).ok()
+        };
         if net.current_account_epoch() != op_epoch {
             return Err(("Account switched before finishing voice recording".into(), None));
         }
-        let (ogg_path, duration_ms) = vn
-            .finish_recording(expected_recording_id, conversation_id, &temp_dir, &db_arc)
-            .map_err(|e| (e.to_string(), None))?;
-        let cid = conversation_id.to_owned();
+        let (ogg_bytes, duration_ms) = match vn
+            .encode_taken_recording(taken)
+            .map_err(|e| (e.to_string(), None))?
+        {
+            EncodedVoiceNote::Complete { ogg_bytes, duration_ms, .. } => (ogg_bytes, duration_ms),
+            EncodedVoiceNote::Interrupted { ogg_bytes, duration_ms, error, .. } => {
+                let draft = persist_durable_draft(&ogg_bytes, duration_ms);
+                let msg = if draft.is_some() {
+                    format!("{error} — captured audio saved as draft voice note")
+                } else {
+                    error
+                };
+                return Err((msg, draft));
+            }
+            EncodedVoiceNote::AlreadyRecovered => {
+                return Ok(None);
+            }
+        };
+
+        // Write temporary plaintext Ogg under `db_arc.lock()` fenced on `op_epoch` so an account
+        // switch cannot recreate Account A media after wipe, then unlink unconditionally below.
+        let ogg_path = {
+            let _db_guard = db_arc
+                .lock()
+                .map_err(|_| ("db poisoned during voice note staging".to_owned(), None))?;
+            if net.current_account_epoch() != op_epoch {
+                return Err(("Account switched during voice note encoding".into(), None));
+            }
+            let _ = fs::create_dir_all(&temp_dir);
+            let p = temp_dir.join(format!(
+                "voice-note-{}-{}.ogg",
+                crate::db::now_ms(),
+                uuid::Uuid::new_v4()
+            ));
+            if let Err(e) = fs::write(&p, &ogg_bytes) {
+                let _ = fs::remove_file(&p);
+                drop(_db_guard);
+                let draft = persist_durable_draft(&ogg_bytes, duration_ms);
+                return Err((format!("write voice note: {e}"), draft));
+            }
+            p
+        };
+
         let att = crate::net::OutboundAttachment {
             path: ogg_path.to_string_lossy().into_owned(),
-            file_name: Some("voice-note.ogg".into()),
+            file_name: None,
             content_type: Some("audio/ogg; codecs=opus".into()),
+            is_voice_note: true,
+            voice_duration_ms: Some(duration_ms),
+            draft_voice_note_id: None,
         };
+        let cid_send = cid.clone();
         let net_for_send = Arc::clone(&net);
         let res = self.rt.block_on(async move {
             net_for_send
                 .send_text_message_with_options(
-                    &cid,
+                    &cid_send,
                     "",
                     None,
                     &[att],
@@ -505,50 +666,16 @@ impl NativeCore {
                 )
                 .await
         });
+        let _ = fs::remove_file(&ogg_path);
         match res {
-            Ok(w) => {
-                let _ = fs::remove_file(&ogg_path);
-                Ok(w)
-            }
+            Ok(w) => Ok(w),
             Err(e) => {
-                let recovered = if net.current_account_epoch() == op_epoch
-                    && let Some(rdir) = recovery_dir
-                {
-                    let rec_name = format!(
-                        "voice-note-recovery-{}-{}.ogg",
-                        crate::db::now_ms(),
-                        uuid::Uuid::new_v4()
-                    );
-                    let dest = rdir.join(rec_name);
-                    let saved_ok = fs::read(&ogg_path).ok().and_then(|bytes| {
-                        #[cfg(unix)]
-                        use std::os::unix::fs::OpenOptionsExt;
-                        let mut opts = fs::OpenOptions::new();
-                        opts.write(true).create_new(true);
-                        #[cfg(unix)]
-                        opts.mode(0o600);
-                        let mut f = opts.open(&dest).ok()?;
-                        use std::io::Write;
-                        f.write_all(&bytes).ok()?;
-                        Some(())
-                    });
-                    if saved_ok.is_some() {
-                        if net.current_account_epoch() == op_epoch {
-                            Some(dest)
-                        } else {
-                            let _ = fs::remove_file(&dest);
-                            None
-                        }
-                    } else {
-                        let _ = fs::remove_file(&dest);
-                        None
-                    }
+                let draft = if net.current_account_epoch() == op_epoch {
+                    persist_durable_draft(&ogg_bytes, duration_ms)
                 } else {
                     None
                 };
-                // Always unlink the temporary copy in `temp_media`.
-                let _ = fs::remove_file(&ogg_path);
-                Err((e.to_string(), recovered))
+                Err((e.to_string(), draft))
             }
         }
     }
@@ -953,15 +1080,33 @@ impl NativeCore {
         })
     }
 
-    pub fn set_verified(&self, conversation_id: &str) -> Result<bool, CoreError> {
+    /// Explicitly mark a 1:1 contact as verified or unverified ONLY IF their live identity key
+    /// STILL matches `expected_safety_number`, preventing a stale "Clear Verification" button
+    /// from accidentally verifying a brand-new replacement identity key!
+    pub fn set_verified_explicit(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        expected_safety_number: &str,
+        desired_verified: bool,
+    ) -> Result<bool, CoreError> {
         let (db_arc, net) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
             (Arc::clone(&sess.db), Arc::clone(&sess.net))
         };
-        let (verified, convo, op_epoch) = {
+        if net.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed before updating verification".into()));
+        }
+        let creds = self
+            .rt
+            .block_on(net.credentials())
+            .ok_or_else(|| core_err("Not linked".into()))?;
+        let (remote_sid_str, expected_pk) = {
             let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
-            let op_epoch = net.current_account_epoch();
+            if net.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before updating verification".into()));
+            }
             let c = db
                 .get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
@@ -969,13 +1114,46 @@ impl NativeCore {
                 .get("serviceId")
                 .or_else(|| c.get("aci"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| core_err("Not a 1:1 conversation".into()))?;
-            let v = db.toggle_verified(sid)?;
+                .ok_or_else(|| core_err("Not a 1:1 conversation".into()))?
+                .to_owned();
+            let id_row = db
+                .load_identity_key(&sid)
+                .ok_or_else(|| core_err("No stored identity key for this contact yet".into()))?;
+            (sid, id_row.public_key)
+        };
+
+        let local_sid = ServiceId::parse_from_service_id_string(&creds.aci)
+            .ok_or_else(|| core_err("Invalid local ACI".into()))?;
+        let remote_sid = ServiceId::parse_from_service_id_string(&remote_sid_str)
+            .ok_or_else(|| core_err("Invalid remote ACI".into()))?;
+        let store = SignalDbStore::for_aci(Arc::clone(&db_arc), &creds).map_err(core_err)?;
+        let (live_display, _) = store
+            .compute_safety_number(&local_sid, &remote_sid, &expected_pk)
+            .map_err(core_err)?;
+        if live_display != expected_safety_number {
+            return Err(core_err(
+                "Contact's safety number changed — review the updated safety number before changing verification."
+                    .into(),
+            ));
+        }
+
+        let (verified, convo) = {
+            let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if net.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before updating verification".into()));
+            }
+            let v = db.set_verified_explicit(&remote_sid_str, &expected_pk, desired_verified)?;
             let updated = db.get_conversation(conversation_id, false)?;
-            (v, updated, op_epoch)
+            (v, updated)
         };
         net.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![convo]));
         Ok(verified)
+    }
+
+    pub fn set_verified(&self, conversation_id: &str) -> Result<bool, CoreError> {
+        let sn = self.get_safety_number(conversation_id)?;
+        let op_epoch = self.current_account_epoch();
+        self.set_verified_explicit(op_epoch, conversation_id, &sn.number, !sn.verified)
     }
 
     pub fn retry_message(&self, message_id: &str) -> Result<(), CoreError> {

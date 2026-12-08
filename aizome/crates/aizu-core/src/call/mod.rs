@@ -607,6 +607,7 @@ impl CallManager {
     /// messages from racing ahead of `Offer`). Only async network setup is spawned after
     /// the call slot has been atomically mutated.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_incoming_call_message(
         self: &Arc<Self>,
         net: Arc<SignalNet>,
@@ -616,6 +617,7 @@ impl CallManager {
         call_msg: CallMessage,
         message_age_ms: u64,
         is_pni_dest: bool,
+        pre_call_hide_ip: bool,
     ) {
         // Respect RingRTC multi-device targeting: messages addressed to another one of
         // our devices (e.g. our phone) must not interfere with this desktop device.
@@ -734,6 +736,7 @@ impl CallManager {
                     source_norm,
                     source_device,
                     is_video_call,
+                    pre_call_hide_ip,
                     remote_v4,
                     cmd_rx,
                 )
@@ -870,6 +873,7 @@ impl CallManager {
         source_sid: String,
         source_device: u32,
         is_video_call: bool,
+        pre_call_hide_ip: bool,
         remote_v4: ConnectionParametersV4,
         mut cmd_rx: mpsc::UnboundedReceiver<CallCmd>,
     ) {
@@ -947,6 +951,11 @@ impl CallManager {
         let local_pwd = random_ice_pwd();
         let local_v4 = build_v4_params(keypair.public_key_bytes(), &local_ufrag, &local_pwd);
         let answer_opaque = ringrtc_v4::Answer { v4: Some(local_v4) }.encode_to_vec();
+
+        // Compute `hide_ip` BEFORE transmitting `CallMessage::Answer` (which clears
+        // `discoveredUnregisteredAt` on send), AND honor `pre_call_hide_ip` captured BEFORE the
+        // incoming Offer envelope cleared `discoveredUnregisteredAt`!
+        let hide_ip = pre_call_hide_ip || net.should_hide_call_ip(&source_sid);
 
         // Pre-send Answer immediately (per RingRTC) so ICE establishes while ringing!
         let answer_msg = CallMessage {
@@ -1054,7 +1063,7 @@ impl CallManager {
             silent: false,
         }));
 
-        let hide_ip = net.should_hide_call_ip(&source_sid);
+        let hide_ip = hide_ip || net.should_hide_call_ip(&source_sid);
         run_call_session(CallSessionArgs {
             mgr: self,
             net,

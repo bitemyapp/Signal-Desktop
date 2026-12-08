@@ -293,10 +293,42 @@ struct ActiveRecorder {
     stop_flag: Arc<AtomicBool>,
     capture_dead: Arc<AtomicBool>,
     capture_error: Arc<Mutex<Option<String>>>,
+    recovered_once: Arc<AtomicBool>,
     pw_thread: Option<std::thread::JoinHandle<()>>,
     drain_thread: Option<std::thread::JoinHandle<()>>,
     samples: Arc<Mutex<Vec<f32>>>,
     account_epoch: u64,
+}
+
+/// Owned active recording handle detached synchronously from `VoiceNoteManager` on Finish, so a
+/// subsequent `start_recording` for a second voice note can NEVER cancel or destroy the submitted one!
+pub struct TakenVoiceRecording {
+    rec: ActiveRecorder,
+}
+
+impl TakenVoiceRecording {
+    pub fn conversation_id(&self) -> &str {
+        &self.rec.conversation_id
+    }
+
+    pub fn account_epoch(&self) -> u64 {
+        self.rec.account_epoch
+    }
+}
+
+pub enum EncodedVoiceNote {
+    Complete {
+        ogg_bytes: Vec<u8>,
+        duration_ms: u64,
+        account_epoch: u64,
+    },
+    Interrupted {
+        ogg_bytes: Vec<u8>,
+        duration_ms: u64,
+        account_epoch: u64,
+        error: String,
+    },
+    AlreadyRecovered,
 }
 
 impl ActiveRecorder {
@@ -366,7 +398,7 @@ pub struct VoiceNoteManager {
     next_rec_id: AtomicU64,
     min_rec_id: AtomicU64,
     play_gen: AtomicU64,
-    min_account_epoch: AtomicU64,
+    min_account_epoch: Arc<AtomicU64>,
     live_epoch: Mutex<Option<Arc<AtomicU64>>>,
 }
 
@@ -382,7 +414,7 @@ impl VoiceNoteManager {
             next_rec_id: AtomicU64::new(1),
             min_rec_id: AtomicU64::new(0),
             play_gen: AtomicU64::new(0),
-            min_account_epoch: AtomicU64::new(0),
+            min_account_epoch: Arc::new(AtomicU64::new(0)),
             live_epoch: Mutex::new(None),
         }
     }
@@ -432,6 +464,7 @@ impl VoiceNoteManager {
         account_epoch: u64,
         recording_id: u64,
         conversation_id: &str,
+        db_arc: Arc<Mutex<crate::db::SignalDb>>,
     ) -> Result<VoiceRecordingState, CoreError> {
         let _op_guard = self
             .record_op
@@ -523,6 +556,11 @@ impl VoiceNoteManager {
         let stop_drain = Arc::clone(&stop_flag);
         let dead_drain = Arc::clone(&capture_dead);
         let err_drain = Arc::clone(&capture_error);
+        let recovered_once = Arc::new(AtomicBool::new(false));
+        let recovered_drain = Arc::clone(&recovered_once);
+        let cid_drain = conversation_id.to_owned();
+        let min_epoch_drain = Arc::clone(&self.min_account_epoch);
+        let live_epoch_drain = self.live_epoch.lock().ok().and_then(|g| g.clone());
         let quit_cap = quit_tx.clone();
         let on_ev = Arc::clone(&self.on_event);
         let drain_thread = std::thread::Builder::new()
@@ -537,17 +575,6 @@ impl VoiceNoteManager {
                 let mut captured_samples: usize = 0;
                 loop {
                     let stopping = stop_drain.load(Ordering::Acquire);
-                    if !stopping && dead_drain.load(Ordering::Acquire) {
-                        // PipeWire stream failed mid-recording: immediately clear recording UI
-                        // and notify the user instead of pretending capture is still active!
-                        (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
-                        if let Ok(g) = err_drain.lock()
-                            && let Some(ref msg) = *g
-                        {
-                            (on_ev)(CoreEvent::CoreError(msg.clone()));
-                        }
-                        break;
-                    }
                     scratch.clear();
                     if let Ok(mut rg) = ring_drain.lock() {
                         rg.drain_into(&mut scratch);
@@ -566,6 +593,61 @@ impl VoiceNoteManager {
                             accum_sq += s * s;
                         }
                         accum_count += accepted;
+                    }
+                    if !stopping && dead_drain.load(Ordering::Acquire) {
+                        // PipeWire stream failed mid-recording: NEVER throw away already-captured
+                        // audio! Drain final samples, encode Ogg Opus, persist durably in SQLCipher
+                        // (`aizu_draft_voice_notes`) if non-empty, clear recording UI, and notify!
+                        let err_msg = err_drain
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .unwrap_or_else(|| "Microphone capture interrupted".into());
+                        let pcm = if !recovered_drain.swap(true, Ordering::AcqRel) {
+                            samples_drain
+                                .lock()
+                                .map(|mut g| std::mem::take(&mut *g))
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        (on_ev)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
+                        let epoch_still_valid = || {
+                            account_epoch >= min_epoch_drain.load(Ordering::Acquire)
+                                && live_epoch_drain
+                                    .as_ref()
+                                    .is_none_or(|le| le.load(Ordering::Acquire) == account_epoch)
+                        };
+                        if !pcm.is_empty()
+                            && epoch_still_valid()
+                            && let Ok(ogg_bytes) = encode_ogg_opus(&pcm)
+                        {
+                            let dur_ms = (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64))
+                                .clamp(100, 300_000);
+                            let saved = db_arc.lock().ok().and_then(|db| {
+                                if !epoch_still_valid() {
+                                    return None;
+                                }
+                                let owner = db.our_aci()?;
+                                db.save_draft_voice_note(&owner, &cid_drain, dur_ms, &ogg_bytes)
+                                    .ok()
+                            });
+                            if let Some(draft) = saved {
+                                if epoch_still_valid() {
+                                    (on_ev)(CoreEvent::VoiceRecordingRecovered {
+                                        draft,
+                                        error: format!(
+                                            "{err_msg} — captured audio saved as draft voice note"
+                                        ),
+                                    });
+                                }
+                                break;
+                            }
+                        }
+                        if epoch_still_valid() {
+                            (on_ev)(CoreEvent::CoreError(err_msg));
+                        }
+                        break;
                     }
                     // When the 5-minute buffer fills, stop PipeWire capture immediately and freeze
                     // the displayed duration at 5:00 with flat levels so audio is NEVER silently
@@ -625,6 +707,7 @@ impl VoiceNoteManager {
             stop_flag,
             capture_dead,
             capture_error,
+            recovered_once,
             pw_thread: Some(pw_thread),
             drain_thread: Some(drain_thread),
             samples,
@@ -656,23 +739,19 @@ impl VoiceNoteManager {
         Err(core_err("Voice recording cancelled".into()))
     }
 
-    /// Stop recording (strictly verifying `expected_recording_id` and `expected_conversation_id`
-    /// so a delayed finish from chat A can NEVER steal a newer recording from chat B!), encode
-    /// captured audio in memory, then re-verify the account epoch under `db_arc.lock()` BEFORE
-    /// writing the temporary Ogg Opus file into `out_dir`!
-    pub fn finish_recording(
+    /// Synchronously detach the matching `ActiveRecorder` from `VoiceNoteManager` (microsecond
+    /// mutex `take()`, never joins threads!) so calling `Finish` followed immediately by `Start`
+    /// in another chat can NEVER allow the second `Start` to cancel/destroy the first recording!
+    pub fn take_recording(
         &self,
         expected_recording_id: Option<u64>,
         expected_conversation_id: &str,
-        out_dir: &Path,
-        db_arc: &Mutex<crate::db::SignalDb>,
-    ) -> Result<(PathBuf, u64), CoreError> {
+    ) -> Result<TakenVoiceRecording, CoreError> {
         if let Some(eid) = expected_recording_id {
             self.min_rec_id
                 .fetch_max(eid.saturating_add(1), Ordering::AcqRel);
         }
-        // Take and release the mutex BEFORE joining threads or emitting events!
-        let mut rec = {
+        let rec = {
             let mut g = self
                 .recorder
                 .lock()
@@ -687,36 +766,94 @@ impl VoiceNoteManager {
             g.take()
                 .ok_or_else(|| core_err("No active voice recording".into()))?
         };
-        let rec_epoch = rec.account_epoch;
-        rec.shutdown();
+        Ok(TakenVoiceRecording { rec })
+    }
+
+    /// Shut down a previously taken recording handle and encode captured PCM to Ogg Opus in memory.
+    /// If PipeWire died mid-recording after capturing audio, returns `EncodedVoiceNote::Interrupted`
+    /// (or `AlreadyRecovered` if `drain_thread` already saved it) instead of discarding the audio!
+    pub fn encode_taken_recording(
+        &self,
+        mut taken: TakenVoiceRecording,
+    ) -> Result<EncodedVoiceNote, CoreError> {
+        let rec_epoch = taken.rec.account_epoch;
+        taken.rec.shutdown();
         (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
 
         if !self.is_epoch_valid(rec_epoch) {
             return Err(core_err("Account switched during voice recording".into()));
         }
-        if rec.capture_dead.load(Ordering::Acquire) {
-            let msg = rec
+        let was_dead = taken.rec.capture_dead.load(Ordering::Acquire);
+        let pcm = if !taken.rec.recovered_once.swap(true, Ordering::AcqRel) {
+            taken
+                .rec
+                .samples
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default()
+        } else {
+            return Ok(EncodedVoiceNote::AlreadyRecovered);
+        };
+        if pcm.is_empty() {
+            if was_dead {
+                let msg = taken
+                    .rec
+                    .capture_error
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Microphone capture interrupted".into());
+                return Err(core_err(msg));
+            }
+            return Err(core_err("No microphone audio was captured".into()));
+        }
+        let duration_ms = (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)).clamp(100, 300_000);
+        let ogg_bytes = encode_ogg_opus(&pcm).map_err(core_err)?;
+        if !self.is_epoch_valid(rec_epoch) {
+            return Err(core_err("Account switched during voice note encoding".into()));
+        }
+        if was_dead {
+            let msg = taken
+                .rec
                 .capture_error
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
                 .unwrap_or_else(|| "Microphone capture interrupted".into());
-            return Err(core_err(msg));
+            Ok(EncodedVoiceNote::Interrupted {
+                ogg_bytes,
+                duration_ms,
+                account_epoch: rec_epoch,
+                error: msg,
+            })
+        } else {
+            Ok(EncodedVoiceNote::Complete {
+                ogg_bytes,
+                duration_ms,
+                account_epoch: rec_epoch,
+            })
         }
-        let pcm = rec
-            .samples
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        if pcm.is_empty() {
-            return Err(core_err("No microphone audio was captured".into()));
-        }
-        let duration_ms = (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)).min(300_000);
-        let ogg_bytes = encode_ogg_opus(&pcm).map_err(core_err)?;
+    }
 
-        // Serialize temp-media file creation against `persist_linked_account`'s
-        // `remove_account_media_dirs()` under `db_arc.lock()` and verify `rec_epoch` so an
-        // in-flight encode can NEVER recreate Account A's plaintext after relink wipe!
+    /// Stop recording, encode captured audio in memory, then re-verify the account epoch under
+    /// `db_arc.lock()` BEFORE writing the temporary Ogg Opus file into `out_dir`.
+    pub fn finish_recording(
+        &self,
+        expected_recording_id: Option<u64>,
+        expected_conversation_id: &str,
+        out_dir: &Path,
+        db_arc: &Mutex<crate::db::SignalDb>,
+    ) -> Result<(PathBuf, u64), CoreError> {
+        let taken = self.take_recording(expected_recording_id, expected_conversation_id)?;
+        let (ogg_bytes, duration_ms, rec_epoch) = match self.encode_taken_recording(taken)? {
+            EncodedVoiceNote::Complete { ogg_bytes, duration_ms, account_epoch } => {
+                (ogg_bytes, duration_ms, account_epoch)
+            }
+            EncodedVoiceNote::Interrupted { error, .. } => return Err(core_err(error)),
+            EncodedVoiceNote::AlreadyRecovered => {
+                return Err(core_err("Microphone capture interrupted; audio saved as draft".into()));
+            }
+        };
         let _db_guard = db_arc
             .lock()
             .map_err(|_| core_err("db poisoned during voice note write".into()))?;
@@ -730,7 +867,7 @@ impl VoiceNoteManager {
             let _ = std::fs::remove_file(&path);
             return Err(core_err(format!("write voice note: {e}")));
         }
-        Ok((path, duration_ms.max(100)))
+        Ok((path, duration_ms))
     }
 
     /// Cancel a specific recording ID (or older) without disturbing any newer recording already started.

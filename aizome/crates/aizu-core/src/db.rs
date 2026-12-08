@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use aizu_keyring::os_crypt::SecretHexKey;
 use aizu_protocol::{
     BodyRangeKind, ConversationKind, CoreError, MediaGalleryItem, MessageKind, MessageStatus,
-    WireAttachment, WireBodyRange, WireConversation, WireGroupMember, WireLinkPreview,
-    WireMessage, WireQuote, WireReaction, WireSearchResult,
+    WireAttachment, WireBodyRange, WireConversation, WireDraftVoiceNote, WireGroupMember,
+    WireLinkPreview, WireMessage, WireQuote, WireReaction, WireSearchResult,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -1410,10 +1410,11 @@ impl SignalDb {
         }
     }
 
-    pub fn find_conversation_id_by_service_id(&self, service_id: &str) -> Option<String> {
+    /// O(1) indexed SQL lookup for a conversation ID by `serviceId`/`uuid` — NEVER triggers
+    /// `ConvoIndex::load` full-table scans when a group member has no direct conversation!
+    pub fn find_conversation_id_by_service_id_indexed(&self, service_id: &str) -> Option<String> {
         let norm = normalize_service_id(service_id);
         let bare = norm.strip_prefix("PNI:").unwrap_or(&norm);
-        // Fast SQL column lookup first (avoids full-table JSON reparse under the DB mutex!).
         if self.convo_cols.contains("serviceId") {
             let sql = if self.convo_cols.contains("uuid") {
                 "SELECT id FROM conversations WHERE lower(serviceId) = lower(?1) OR lower(uuid) = lower(?2) LIMIT 1"
@@ -1427,6 +1428,13 @@ impl SignalDb {
             {
                 return Some(id);
             }
+        }
+        None
+    }
+
+    pub fn find_conversation_id_by_service_id(&self, service_id: &str) -> Option<String> {
+        if let Some(id) = self.find_conversation_id_by_service_id_indexed(service_id) {
+            return Some(id);
         }
         let our_aci = self.our_aci();
         let idx = ConvoIndex::load(&self.conn, our_aci.as_deref()).ok()?;
@@ -1648,6 +1656,7 @@ impl SignalDb {
                 "aizu_early_read_syncs",
                 "aizu_early_edits",
                 "aizu_pending_sync_transcripts",
+                "aizu_draft_voice_notes",
                 "aizu_send_log_resends",
                 "aizu_send_log",
                 "aizu_meta",
@@ -1770,6 +1779,14 @@ impl SignalDb {
                     timestamp INTEGER NOT NULL,
                     is_edit INTEGER NOT NULL DEFAULT 0,
                     content_bytes BLOB NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS aizu_draft_voice_notes (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner_aci TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    ogg_bytes BLOB NOT NULL,
                     created_at INTEGER NOT NULL
                 );
                 -- Metadata-only resend counter referencing Desktop's canonical `sendLogPayloads.id`
@@ -1953,6 +1970,7 @@ impl SignalDb {
                 "aizu_early_read_syncs",
                 "aizu_early_edits",
                 "aizu_pending_sync_transcripts",
+                "aizu_draft_voice_notes",
                 "aizu_send_log_resends",
             ] {
                 if table_exists(&self.conn, tbl) {
@@ -2805,47 +2823,59 @@ impl SignalDb {
         self.delete_send_log_for_message(message_id);
     }
 
-    /// Queue a failed linked-device `SyncMessage::Sent` transcript durably so reconnect retries
-    /// deliver it automatically (preventing stranded messages or edits on phone/Desktop!).
+    /// Queue a linked-device `SyncMessage::Sent` transcript durably inside the SAME atomic
+    /// savepoint as finalizing the outgoing message/edit so a crash between peer delivery and
+    /// linked-device sync NEVER strands the message or edit on linked devices!
+    /// Uses a deterministic primary key for full transcripts and a unique UUID key for
+    /// `is_recipient_update` retries so successive partial group retries NEVER overwrite each other.
+    /// Rows survive offline periods indefinitely until delivered or until the message expires/deletes.
     pub fn record_pending_sync_transcript(
         &self,
         owner_aci: &str,
         message_id: &str,
         timestamp: u64,
         is_edit: bool,
+        is_recipient_update: bool,
         content_bytes: &[u8],
-    ) {
+    ) -> Result<Option<String>, CoreError> {
         if self.read_only
             || content_bytes.is_empty()
             || !table_exists(&self.conn, "aizu_pending_sync_transcripts")
         {
-            return;
+            return Ok(None);
         }
         let owner_norm = normalize_service_id(owner_aci);
         if self.our_aci().is_some_and(|a| !a.eq_ignore_ascii_case(&owner_norm)) {
-            return;
+            return Ok(None);
         }
         let now = now_ms();
-        let cutoff = now.saturating_sub(7 * 24 * 3600 * 1000) as i64;
         let _ = self.conn.execute(
-            "DELETE FROM aizu_pending_sync_transcripts WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
-            params![cutoff, &owner_norm],
+            "DELETE FROM aizu_pending_sync_transcripts WHERE lower(owner_aci) != lower(?1)",
+            [&owner_norm],
         );
-        let id = format!("{message_id}:{timestamp}:{}", if is_edit { 1 } else { 0 });
-        let _ = self.conn.execute(
-            "INSERT OR REPLACE INTO aizu_pending_sync_transcripts
-             (id, owner_aci, message_id, timestamp, is_edit, content_bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                &id,
-                &owner_norm,
-                message_id,
-                timestamp as i64,
-                if is_edit { 1i64 } else { 0i64 },
-                content_bytes,
-                now as i64,
-            ],
-        );
+        let edit_flag = if is_edit { 1 } else { 0 };
+        let id = if is_recipient_update {
+            format!("{message_id}:{timestamp}:{edit_flag}:ru:{}", uuid::Uuid::new_v4())
+        } else {
+            format!("{message_id}:{timestamp}:{edit_flag}:full")
+        };
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO aizu_pending_sync_transcripts
+                 (id, owner_aci, message_id, timestamp, is_edit, content_bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &id,
+                    &owner_norm,
+                    message_id,
+                    timestamp as i64,
+                    if is_edit { 1i64 } else { 0i64 },
+                    content_bytes,
+                    now as i64,
+                ],
+            )
+            .map_err(|e| core_err(format!("record_pending_sync_transcript: {e}")))?;
+        Ok(Some(id))
     }
 
     pub fn list_pending_sync_transcripts(
@@ -2857,17 +2887,16 @@ impl SignalDb {
             return Vec::new();
         }
         let owner_norm = normalize_service_id(owner_aci);
-        let cutoff = now_ms().saturating_sub(7 * 24 * 3600 * 1000) as i64;
         let _ = self.conn.execute(
-            "DELETE FROM aizu_pending_sync_transcripts WHERE created_at < ?1 OR lower(owner_aci) != lower(?2)",
-            params![cutoff, &owner_norm],
+            "DELETE FROM aizu_pending_sync_transcripts WHERE lower(owner_aci) != lower(?1)",
+            [&owner_norm],
         );
         self.conn
             .prepare(
                 "SELECT id, message_id, timestamp, is_edit, content_bytes
                  FROM aizu_pending_sync_transcripts
                  WHERE lower(owner_aci) = lower(?1)
-                 ORDER BY created_at ASC
+                 ORDER BY created_at ASC, rowid ASC
                  LIMIT ?2",
             )
             .ok()
@@ -2897,23 +2926,135 @@ impl SignalDb {
         );
     }
 
-    /// Clear a conversation's saved draft ONLY if it still matches `submitted_draft`, intended to
-    /// run inside the SAME atomic SQLite savepoint as `save_message` on send so there is ZERO
-    /// crash data-loss window and ZERO clobbering of a newer draft typed while attachments encrypt!
-    pub fn clear_conversation_draft_if_matches(
+    /// Persist a recovered/failed voice note durably inside SQLCipher (`aizu_draft_voice_notes`)
+    /// so it is encrypted at rest, survives clean exit and crash, preserves voice-note metadata
+    /// (`duration_ms`), and is automatically wiped on account switch!
+    pub fn save_draft_voice_note(
+        &self,
+        owner_aci: &str,
+        conversation_id: &str,
+        duration_ms: u64,
+        ogg_bytes: &[u8],
+    ) -> Result<WireDraftVoiceNote, CoreError> {
+        if self.read_only {
+            return Err(core_err("Cannot save draft voice note on read-only DB".into()));
+        }
+        if ogg_bytes.is_empty() || !table_exists(&self.conn, "aizu_draft_voice_notes") {
+            return Err(core_err("Draft voice note storage unavailable".into()));
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        if self.our_aci().is_some_and(|a| !a.eq_ignore_ascii_case(&owner_norm)) {
+            return Err(core_err("Account changed before saving draft voice note".into()));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO aizu_draft_voice_notes
+                 (id, owner_aci, conversation_id, duration_ms, ogg_bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &id,
+                    &owner_norm,
+                    conversation_id,
+                    duration_ms as i64,
+                    ogg_bytes,
+                    now as i64,
+                ],
+            )
+            .map_err(|e| core_err(format!("save_draft_voice_note: {e}")))?;
+        Ok(WireDraftVoiceNote {
+            id,
+            conversation_id: conversation_id.to_owned(),
+            duration_ms,
+            size_bytes: ogg_bytes.len() as u64,
+        })
+    }
+
+    pub fn list_draft_voice_notes(&self) -> Vec<WireDraftVoiceNote> {
+        if !table_exists(&self.conn, "aizu_draft_voice_notes") {
+            return Vec::new();
+        }
+        let Some(owner) = self.our_aci() else {
+            return Vec::new();
+        };
+        if !self.read_only {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_draft_voice_notes WHERE lower(owner_aci) != lower(?1)",
+                [&owner],
+            );
+        }
+        self.conn
+            .prepare(
+                "SELECT id, conversation_id, duration_ms, length(ogg_bytes)
+                 FROM aizu_draft_voice_notes
+                 WHERE lower(owner_aci) = lower(?1)
+                 ORDER BY created_at ASC, rowid ASC",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([&owner], |r| {
+                    Ok(WireDraftVoiceNote {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        duration_ms: r.get::<_, i64>(2)?.max(0) as u64,
+                        size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn load_draft_voice_note_bytes(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, u64, Vec<u8>)>, CoreError> {
+        if !table_exists(&self.conn, "aizu_draft_voice_notes") {
+            return Ok(None);
+        }
+        let Some(owner) = self.our_aci() else {
+            return Ok(None);
+        };
+        self.conn
+            .query_row(
+                "SELECT conversation_id, duration_ms, ogg_bytes
+                 FROM aizu_draft_voice_notes
+                 WHERE id = ?1 AND lower(owner_aci) = lower(?2)",
+                params![id, &owner],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| core_err(format!("load_draft_voice_note_bytes: {e}")))
+    }
+
+    pub fn delete_draft_voice_note(&self, id: &str) {
+        if self.read_only || !table_exists(&self.conn, "aizu_draft_voice_notes") {
+            return;
+        }
+        let _ = self.conn.execute("DELETE FROM aizu_draft_voice_notes WHERE id = ?1", [id]);
+    }
+
+    /// Clear a conversation's saved draft ONLY if its monotonic `draftTimestamp` still equals
+    /// `expected_draft_ts` (inside `aizu_persist_outgoing_atomic` alongside `save_message`), so
+    /// even typing identical text as a new draft while attachments encrypt is NEVER erased!
+    pub fn clear_conversation_draft_if_matches_ts(
         &self,
         conversation_id: &str,
-        submitted_draft: &str,
+        expected_draft_ts: u64,
     ) -> Result<Option<WireConversation>, CoreError> {
         let Some(mut val) = self.get_conversation_raw(conversation_id) else {
             return Ok(None);
         };
-        let cur = val
-            .get("draft")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if cur.is_empty() || cur != submitted_draft.trim() {
+        let cur_ts = val.get("draftTimestamp").and_then(Value::as_u64);
+        if cur_ts != Some(expected_draft_ts) {
             return Ok(None);
         }
         if let Some(o) = val.as_object_mut() {
@@ -2924,12 +3065,13 @@ impl SignalDb {
         Ok(self.get_conversation(conversation_id, false).ok())
     }
 
-    /// Lightweight O(group_size) group display-name + blocked-set resolver for group calls
-    /// (avoids scanning and parsing EVERY conversation row via `build_conversation_index`!).
+    /// Lightweight O(1) indexed display-name + blocked resolver for group calls: uses ONLY indexed
+    /// SQL column lookup (NEVER falls back to `ConvoIndex::load` full-table JSON scans when a
+    /// group member has no direct conversation row!).
     pub fn resolve_member_display_and_blocked(&self, sid: &str) -> (String, bool) {
         let norm = normalize_service_id(sid);
         let convo_opt = self
-            .find_conversation_id_by_service_id(&norm)
+            .find_conversation_id_by_service_id_indexed(&norm)
             .and_then(|cid| self.get_conversation_raw(&cid));
         let blocked = self.is_sender_blocked(&norm, convo_opt.as_ref());
         let name = convo_opt
@@ -4143,8 +4285,13 @@ impl SignalDb {
                     o.remove("draft");
                     o.remove("draftTimestamp");
                 } else {
+                    let prev_ts = o.get("draftTimestamp").and_then(Value::as_u64).unwrap_or(0);
+                    let next_ts = patch
+                        .get("draftTimestamp")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| now_ms().max(prev_ts.saturating_add(1)));
                     o.insert("draft".into(), Value::String(draft.to_owned()));
-                    o.insert("draftTimestamp".into(), json!(now_ms()));
+                    o.insert("draftTimestamp".into(), json!(next_ts));
                 }
             }
         }
@@ -5225,6 +5372,14 @@ impl SignalDb {
     fn delete_send_log_for_message(&self, message_id: &str) {
         if self.read_only || message_id.is_empty() {
             return;
+        }
+        // Always purge any queued linked-device sync transcripts for expired, erased, or deleted
+        // messages so disappearing-message content never lingers in `aizu_pending_sync_transcripts`!
+        if table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            let _ = self.conn.execute(
+                "DELETE FROM aizu_pending_sync_transcripts WHERE message_id = ?1",
+                [message_id],
+            );
         }
         if table_exists(&self.conn, "sendLogMessageIds") {
             if table_exists(&self.conn, "aizu_send_log_resends") {
@@ -7359,13 +7514,26 @@ impl SignalDb {
         }
     }
 
-    pub fn toggle_verified(&self, service_id: &str) -> Result<bool, CoreError> {
+    /// Explicitly set verified state (`true` -> VERIFIED=1, `false` -> DEFAULT=0) ONLY IF the
+    /// stored identity key STILL matches `expected_public_key`, preventing a stale "Clear
+    /// Verification" click from accidentally verifying a brand-new replacement identity key!
+    pub fn set_verified_explicit(
+        &self,
+        service_id: &str,
+        expected_public_key: &[u8],
+        desired_verified: bool,
+    ) -> Result<bool, CoreError> {
         let sid = normalize_service_id(service_id);
         let mut row = self
             .load_identity_key(&sid)
             .ok_or_else(|| core_err(format!("No identity key stored for {sid}")))?;
-        let now_verified = row.verified != 1;
-        row.verified = if now_verified { 1 } else { 0 };
+        if row.public_key.as_slice() != expected_public_key {
+            return Err(core_err(
+                "Contact's safety number changed — review the updated safety number before changing verification."
+                    .into(),
+            ));
+        }
+        row.verified = if desired_verified { 1 } else { 0 };
         let val = json!({
             "id": sid,
             "publicKey": B64.encode(&row.public_key),
@@ -7384,7 +7552,15 @@ impl SignalDb {
             obj.insert("verified".into(), json!(row.verified));
             let _ = self.upsert_conversation_raw(&cid, &c);
         }
-        Ok(now_verified)
+        Ok(desired_verified)
+    }
+
+    pub fn toggle_verified(&self, service_id: &str) -> Result<bool, CoreError> {
+        let sid = normalize_service_id(service_id);
+        let row = self
+            .load_identity_key(&sid)
+            .ok_or_else(|| core_err(format!("No identity key stored for {sid}")))?;
+        self.set_verified_explicit(&sid, &row.public_key, row.verified != 1)
     }
 
     /// Set explicit verified state from `SyncMessage::Verified` (0=Default, 1=Verified, 2=Unverified).
@@ -11259,37 +11435,122 @@ mod tests {
             "original revision in editHistory should record Bob's delayed original delivery"
         );
 
-        // 21. Round 13 C2: `clear_conversation_draft_if_matches` clears matching draft and preserves newer draft.
-        db_idx
+        // 21. Round 14 C2 + H9: `clear_conversation_draft_if_matches_ts` clears ONLY when monotonic
+        //     `draftTimestamp` matches — even typing IDENTICAL text as a newer draft is preserved!
+        let saved_d1 = db_idx
             .set_conversation_state(&alice_cid, &json!({ "draft": "hello draft" }))
             .unwrap();
+        let ts1 = saved_d1.draft_timestamp.expect("draftTimestamp set");
+        let saved_d2 = db_idx
+            .set_conversation_state(&alice_cid, &json!({ "draft": "hello draft" }))
+            .unwrap();
+        let ts2 = saved_d2.draft_timestamp.expect("second draftTimestamp set");
+        assert!(ts2 > ts1, "subsequent draft writes must have strictly increasing draftTimestamp");
         assert!(
             db_idx
-                .clear_conversation_draft_if_matches(&alice_cid, "different newer draft")
+                .clear_conversation_draft_if_matches_ts(&alice_cid, ts1)
                 .unwrap()
                 .is_none(),
-            "non-matching draft must NOT be cleared"
-        );
-        assert_eq!(
-            db_idx.get_conversation_raw(&alice_cid).unwrap()["draft"].as_str(),
-            Some("hello draft")
+            "stale draftTimestamp must NOT clear a newer saved draft even with identical text"
         );
         let cleared = db_idx
-            .clear_conversation_draft_if_matches(&alice_cid, "  hello draft ")
+            .clear_conversation_draft_if_matches_ts(&alice_cid, ts2)
             .unwrap()
-            .expect("matching draft must be cleared");
+            .expect("exact matching draftTimestamp must clear draft");
         assert!(cleared.draft.is_none());
 
-        // 22. Round 13 H8: `aizu_pending_sync_transcripts` persists across reads and purges on local delete.
-        db_idx.record_pending_sync_transcript(our_aci, "m-r13-edit-ru", 4500, true, b"sync-proto");
+        // 22. Round 14 H6 + H11 + M1: `aizu_pending_sync_transcripts` preserves successive
+        //     `is_recipient_update` rows with distinct keys, survives >7d offline, and purges on
+        //     local delete AND disappearing-message expiry!
+        let ru1 = db_idx
+            .record_pending_sync_transcript(our_aci, "m-r13-edit-ru", 4500, true, true, b"sync-bob")
+            .unwrap()
+            .expect("ru1 id");
+        let ru2 = db_idx
+            .record_pending_sync_transcript(our_aci, "m-r13-edit-ru", 4500, true, true, b"sync-charlie")
+            .unwrap()
+            .expect("ru2 id");
+        assert_ne!(ru1, ru2, "successive recipient updates must not overwrite each other");
+        // Backdate created_at by 10 days -> must NOT be discarded while message is alive (H11).
+        let ten_days_ago = now_ms().saturating_sub(10 * 24 * 3600 * 1000) as i64;
+        db_idx
+            .conn
+            .execute(
+                "UPDATE aizu_pending_sync_transcripts SET created_at = ?1 WHERE id = ?2",
+                params![ten_days_ago, &ru1],
+            )
+            .unwrap();
         let pending = db_idx.list_pending_sync_transcripts(our_aci, 10);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].message_id, "m-r13-edit-ru");
-        assert!(pending[0].is_edit);
+        assert_eq!(pending.len(), 2, "live transcripts older than 7 days must be retained");
         db_idx.delete_message_local("m-r13-edit-ru").unwrap();
         assert!(
             db_idx.list_pending_sync_transcripts(our_aci, 10).is_empty(),
             "local delete must purge queued sync transcripts for deleted message"
         );
+        // Expiring disappearing message MUST also purge `aizu_pending_sync_transcripts` (H6).
+        let exp_ts = now_ms().saturating_sub(60_000);
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r14-exp-sync",
+                    "conversationId": alice_cid,
+                    "type": "outgoing",
+                    "body": "disappearing secret",
+                    "sent_at": exp_ts,
+                    "timestamp": exp_ts,
+                    "received_at": exp_ts,
+                    "expireTimer": 10,
+                    "expirationStartTimestamp": exp_ts,
+                    "expires_at": exp_ts + 10_000,
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .record_pending_sync_transcript(our_aci, "m-r14-exp-sync", exp_ts, false, false, b"exp-sync")
+            .unwrap();
+        assert_eq!(db_idx.list_pending_sync_transcripts(our_aci, 10).len(), 1);
+        let purged_exp = db_idx.purge_expired_messages(now_ms()).unwrap();
+        assert!(purged_exp.iter().any(|(m, _)| m == "m-r14-exp-sync"));
+        assert!(
+            db_idx.list_pending_sync_transcripts(our_aci, 10).is_empty(),
+            "expired disappearing message must purge its queued sync transcript"
+        );
+
+        // 23. Round 14 C1: `set_verified_explicit` rejects stale identity key (never verifying a
+        //     replacement key when "Clear Verification" races with a key change!).
+        let old_pk = vec![0x05; 33];
+        let new_pk = vec![0x06; 33];
+        db_idx.save_identity_key(alice, &old_pk).unwrap();
+        assert!(db_idx.set_verified_explicit(alice, &old_pk, true).unwrap());
+        db_idx.save_identity_key(alice, &new_pk).unwrap();
+        assert!(
+            db_idx.set_verified_explicit(alice, &old_pk, false).is_err(),
+            "set_verified_explicit must reject key mismatch after identity rotation"
+        );
+        assert!(
+            db_idx.set_verified_explicit(alice, &old_pk, true).is_err(),
+            "stale verification request must never approve replacement key"
+        );
+        assert_eq!(db_idx.load_identity_key(alice).unwrap().verified, 2);
+
+        // 24. Round 14 C4: Durable SQLCipher `aizu_draft_voice_notes` roundtrip & deletion.
+        db_idx
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO items (id, json) VALUES ('uuid_id', ?1)",
+                [serde_json::to_string(&json!({ "id": "uuid_id", "value": our_aci })).unwrap()],
+            )
+            .unwrap();
+        let vn = db_idx
+            .save_draft_voice_note(our_aci, &alice_cid, 4200, b"OggS-test-voice-bytes")
+            .unwrap();
+        assert_eq!(vn.duration_ms, 4200);
+        assert_eq!(db_idx.list_draft_voice_notes().len(), 1);
+        let loaded_vn = db_idx.load_draft_voice_note_bytes(&vn.id).unwrap().unwrap();
+        assert_eq!(loaded_vn.1, 4200);
+        assert_eq!(loaded_vn.2, b"OggS-test-voice-bytes");
+        db_idx.delete_draft_voice_note(&vn.id);
+        assert!(db_idx.list_draft_voice_notes().is_empty());
     }
 }

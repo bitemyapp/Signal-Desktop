@@ -583,6 +583,15 @@ pub struct MediaDevicesSnapshot {
     pub selected_video_input: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireDraftVoiceNote {
+    pub id: String,
+    pub conversation_id: String,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceRecordingState {
@@ -622,6 +631,9 @@ pub enum CoreEvent {
     /// Signals that a Group v2 conversation has an active (or ended) group call.
     GroupCallActive { conversation_id: String, era_id: Option<String> },
     VoiceRecordingState(VoiceRecordingState),
+    /// Emitted when a mid-recording PipeWire failure occurs after capturing audio; the captured
+    /// audio has already been encoded and saved durably in SQLCipher (`aizu_draft_voice_notes`).
+    VoiceRecordingRecovered { draft: WireDraftVoiceNote, error: String },
     VoicePlaybackState(Option<VoicePlaybackState>),
     CoreError(String),
     Exited(Option<i32>),

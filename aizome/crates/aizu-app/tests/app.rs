@@ -394,10 +394,13 @@ fn group_call_multi_participant_stage_and_active_banner() {
     h.send(Msg::SelectConversation(group_id.clone()));
 
     // Active group call banner renders when an active era is advertised.
-    h.send(Msg::CoreEvent(aizu_protocol::CoreEvent::GroupCallActive {
-        conversation_id: group_id.clone(),
-        era_id: Some("era-demo-1".into()),
-    }));
+    h.send(Msg::CoreEvent {
+        core_gen: h.program().state.core_gen,
+        event: aizu_protocol::CoreEvent::GroupCallActive {
+            conversation_id: group_id.clone(),
+            era_id: Some("era-demo-1".into()),
+        },
+    });
     assert!(h.texts(w).iter().any(|t| t.contains("Group call in progress")));
 
     // Joining/starting a group video call mounts the multi-participant stage.
