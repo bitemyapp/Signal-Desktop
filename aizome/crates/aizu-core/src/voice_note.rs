@@ -292,8 +292,26 @@ struct ActiveRecorder {
     pw_thread: Option<std::thread::JoinHandle<()>>,
     drain_thread: Option<std::thread::JoinHandle<()>>,
     samples: Arc<Mutex<Vec<f32>>>,
-    started_at: Instant,
     account_epoch: u64,
+}
+
+impl ActiveRecorder {
+    fn shutdown(&mut self) {
+        let _ = self.quit_tx.send(());
+        if let Some(t) = self.pw_thread.take() {
+            let _ = t.join();
+        }
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(t) = self.drain_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ActiveRecorder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 struct ActivePlayback {
@@ -309,33 +327,81 @@ struct ActivePlayback {
     duration_ms: u64,
 }
 
+impl ActivePlayback {
+    fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = self.quit_tx.send(());
+        if let Some(t) = self.pw_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.watch_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ActivePlayback {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Manages voice-note recording and inline playback over PipeWire.
 pub struct VoiceNoteManager {
     on_event: EventCb,
+    /// Serializes concurrent `start_recording` / `toggle_playback` calls so two overlapping
+    /// worker starts can never displace and leak each other's PipeWire threads.
+    record_op: Mutex<()>,
+    playback_op: Mutex<()>,
     recorder: Mutex<Option<ActiveRecorder>>,
     playback: Mutex<Option<ActivePlayback>>,
-    /// Monotonic generation counters + account-epoch floor fenced under `recorder`/`playback`
-    /// locks so relink / shutdown teardown can NEVER race with an in-flight Account A audio decode,
-    /// PipeWire startup, or Ogg file write!
+    /// Monotonic generation counters + account-epoch floor + live epoch reference fenced under
+    /// `recorder`/`playback` locks so relink / shutdown teardown can NEVER race with an in-flight
+    /// Account A audio decode, PipeWire startup, or Ogg file write!
     rec_gen: AtomicU64,
     play_gen: AtomicU64,
     min_account_epoch: AtomicU64,
+    live_epoch: Mutex<Option<Arc<AtomicU64>>>,
 }
 
 impl VoiceNoteManager {
     pub fn new(on_event: EventCb) -> Self {
         Self {
             on_event,
+            record_op: Mutex::new(()),
+            playback_op: Mutex::new(()),
             recorder: Mutex::new(None),
             playback: Mutex::new(None),
             rec_gen: AtomicU64::new(0),
             play_gen: AtomicU64::new(0),
             min_account_epoch: AtomicU64::new(0),
+            live_epoch: Mutex::new(None),
         }
     }
 
+    /// Attach `SignalNet`'s authoritative live account epoch atomic so `VoiceNoteManager` verifies
+    /// EXACT epoch equality (not only `>= min_account_epoch`) before installing or persisting!
+    pub fn attach_live_epoch(&self, live_epoch: Arc<AtomicU64>) {
+        if let Ok(mut g) = self.live_epoch.lock() {
+            *g = Some(live_epoch);
+        }
+    }
+
+    fn is_epoch_valid(&self, account_epoch: u64) -> bool {
+        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(g) = self.live_epoch.lock()
+            && let Some(ref live) = *g
+            && live.load(Ordering::Acquire) != account_epoch
+        {
+            return false;
+        }
+        true
+    }
+
     /// Advance the account-epoch floor to `min_epoch` (fencing out any in-flight starts or Ogg
-    /// writes from older accounts) and cancel/stop any active recording and playback.
+    /// writes from older accounts or relink prep windows) and cancel/stop any active recording and playback.
     pub fn invalidate_epoch_and_stop(&self, min_epoch: u64) {
         self.min_account_epoch.fetch_max(min_epoch, Ordering::AcqRel);
         self.cancel_recording();
@@ -348,11 +414,15 @@ impl VoiceNoteManager {
         input_device: Option<&str>,
         account_epoch: u64,
     ) -> Result<VoiceRecordingState, CoreError> {
-        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+        let _op_guard = self
+            .record_op
+            .lock()
+            .map_err(|_| core_err("voice recorder op lock poisoned".into()))?;
+        if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before starting voice recording".into()));
         }
         self.cancel_recording();
-        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+        if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before starting voice recording".into()));
         }
         let my_gen = self.rec_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -360,19 +430,47 @@ impl VoiceNoteManager {
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let ring_pw = Arc::clone(&ring);
         let dev = input_device.map(ToOwned::to_owned);
-        let started_at = Instant::now();
 
         let pw_thread = std::thread::Builder::new()
             .name("aizu-vn-rec".into())
             .spawn(move || {
-                if let Err(e) = run_pw_record(quit_rx, ring_pw, dev.as_deref()) {
+                if let Err(e) = run_pw_record(quit_rx, ready_tx.clone(), ring_pw, dev.as_deref()) {
+                    let _ = ready_tx.try_send(Err(e.clone()));
                     log::warn!("PipeWire voice note capture unavailable ({e})");
                 }
             })
             .map_err(|e| core_err(format!("spawn voice recorder: {e}")))?;
+
+        // Wait up to 2s for PipeWire capture to actually connect & stream (polling cancel/epoch
+        // every 50ms) so failed microphone initialization errors immediately instead of pretending
+        // to record an empty silent voice note!
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        let startup_res = loop {
+            if self.rec_gen.load(Ordering::Acquire) != my_gen || !self.is_epoch_valid(account_epoch) {
+                break Err("Voice recording cancelled".to_owned());
+            }
+            let rem = ready_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break Err("Timed out starting PipeWire microphone capture".to_owned());
+            }
+            match ready_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+                Ok(Ok(())) => break Ok(()),
+                Ok(Err(e)) => break Err(format!("Microphone capture failed: {e}")),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("PipeWire microphone capture exited unexpectedly".to_owned());
+                }
+            }
+        };
+        if let Err(err_msg) = startup_res {
+            let _ = quit_tx.send(());
+            let _ = pw_thread.join();
+            return Err(core_err(err_msg));
+        }
 
         // Companion non-RT thread drains the preallocated ring into `samples` and emits UI meter events.
         let ring_drain = Arc::clone(&ring);
@@ -468,35 +566,27 @@ impl VoiceNoteManager {
             pw_thread: Some(pw_thread),
             drain_thread: Some(drain_thread),
             samples,
-            started_at,
             account_epoch,
         };
-        let cancelled = {
+        let installed = {
             if let Ok(mut g) = self.recorder.lock() {
-                if self.rec_gen.load(Ordering::Acquire) != my_gen
-                    || account_epoch < self.min_account_epoch.load(Ordering::Acquire)
-                {
-                    true
+                if self.rec_gen.load(Ordering::Acquire) != my_gen || !self.is_epoch_valid(account_epoch) {
+                    false
                 } else {
-                    *g = Some(active);
-                    return {
-                        (self.on_event)(CoreEvent::VoiceRecordingState(state.clone()));
-                        Ok(state)
-                    };
+                    let mut displaced = g.replace(active);
+                    drop(g);
+                    if let Some(mut old) = displaced.take() {
+                        old.shutdown();
+                    }
+                    (self.on_event)(CoreEvent::VoiceRecordingState(state.clone()));
+                    return Ok(state);
                 }
             } else {
-                true
+                false
             }
         };
-        if cancelled {
-            let _ = active.quit_tx.send(());
-            if let Some(t) = active.pw_thread.take() {
-                let _ = t.join();
-            }
-            active.stop_flag.store(true, Ordering::Release);
-            if let Some(t) = active.drain_thread.take() {
-                let _ = t.join();
-            }
+        if !installed {
+            active.shutdown();
         }
         Err(core_err("Voice recording cancelled".into()))
     }
@@ -518,17 +608,10 @@ impl VoiceNoteManager {
                 .ok_or_else(|| core_err("No active voice recording".into()))?
         };
         let rec_epoch = rec.account_epoch;
-        let _ = rec.quit_tx.send(());
-        if let Some(t) = rec.pw_thread.take() {
-            let _ = t.join();
-        }
-        rec.stop_flag.store(true, Ordering::Release);
-        if let Some(t) = rec.drain_thread.take() {
-            let _ = t.join();
-        }
+        rec.shutdown();
         (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
 
-        if rec_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+        if !self.is_epoch_valid(rec_epoch) {
             return Err(core_err("Account switched during voice recording".into()));
         }
         let pcm = rec
@@ -536,11 +619,10 @@ impl VoiceNoteManager {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let duration_ms = if pcm.is_empty() {
-            rec.started_at.elapsed().as_millis().min(300_000) as u64
-        } else {
-            (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)).min(300_000)
-        };
+        if pcm.is_empty() {
+            return Err(core_err("No microphone audio was captured".into()));
+        }
+        let duration_ms = (((pcm.len() as u64) * 1000) / (SAMPLE_RATE as u64)).min(300_000);
         let ogg_bytes = encode_ogg_opus(&pcm).map_err(core_err)?;
 
         // Serialize temp-media file creation against `persist_linked_account`'s
@@ -549,7 +631,7 @@ impl VoiceNoteManager {
         let _db_guard = db_arc
             .lock()
             .map_err(|_| core_err("db poisoned during voice note write".into()))?;
-        if rec_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+        if !self.is_epoch_valid(rec_epoch) {
             return Err(core_err("Account switched during voice note encoding".into()));
         }
         let _ = std::fs::create_dir_all(out_dir);
@@ -569,14 +651,7 @@ impl VoiceNoteManager {
             g.take()
         });
         if let Some(mut rec) = rec {
-            let _ = rec.quit_tx.send(());
-            if let Some(t) = rec.pw_thread.take() {
-                let _ = t.join();
-            }
-            rec.stop_flag.store(true, Ordering::Release);
-            if let Some(t) = rec.drain_thread.take() {
-                let _ = t.join();
-            }
+            rec.shutdown();
             (self.on_event)(CoreEvent::VoiceRecordingState(VoiceRecordingState::default()));
         }
     }
@@ -590,13 +665,17 @@ impl VoiceNoteManager {
         output_device: Option<&str>,
         account_epoch: u64,
     ) -> Result<VoicePlaybackState, CoreError> {
-        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+        let _op_guard = self
+            .playback_op
+            .lock()
+            .map_err(|_| core_err("voice playback op lock poisoned".into()))?;
+        if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before voice playback".into()));
         }
         // Toggle pause if the exact same voice note is still actively playing/paused (not EOF!).
         let toggled_state = {
             if let Ok(g) = self.playback.lock()
-                && account_epoch >= self.min_account_epoch.load(Ordering::Acquire)
+                && self.is_epoch_valid(account_epoch)
                 && let Some(active) = g.as_ref()
                 && active.message_id == message_id
                 && active.attachment_index == attachment_index
@@ -621,7 +700,7 @@ impl VoiceNoteManager {
         }
 
         self.stop_playback();
-        if account_epoch < self.min_account_epoch.load(Ordering::Acquire) {
+        if !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Account switched before voice playback".into()));
         }
         let my_gen = self.play_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -637,9 +716,7 @@ impl VoiceNoteManager {
             return Err(core_err("Voice note contained no decodable audio".into()));
         }
         // Check cancellation & account epoch BEFORE spawning PipeWire threads!
-        if self.play_gen.load(Ordering::Acquire) != my_gen
-            || account_epoch < self.min_account_epoch.load(Ordering::Acquire)
-        {
+        if self.play_gen.load(Ordering::Acquire) != my_gen || !self.is_epoch_valid(account_epoch) {
             return Err(core_err("Voice playback cancelled".into()));
         }
 
@@ -720,30 +797,25 @@ impl VoiceNoteManager {
             position_ms,
             duration_ms,
         };
-        let cancelled = {
+        let installed = {
             if let Ok(mut g) = self.playback.lock() {
-                if self.play_gen.load(Ordering::Acquire) != my_gen
-                    || account_epoch < self.min_account_epoch.load(Ordering::Acquire)
-                {
-                    true
+                if self.play_gen.load(Ordering::Acquire) != my_gen || !self.is_epoch_valid(account_epoch) {
+                    false
                 } else {
-                    *g = Some(active);
+                    let mut displaced = g.replace(active);
+                    drop(g);
+                    if let Some(mut old) = displaced.take() {
+                        old.shutdown();
+                    }
                     (self.on_event)(CoreEvent::VoicePlaybackState(Some(st.clone())));
                     return Ok(st);
                 }
             } else {
-                true
+                false
             }
         };
-        if cancelled {
-            active.stop_flag.store(true, Ordering::Release);
-            let _ = active.quit_tx.send(());
-            if let Some(t) = active.pw_thread.take() {
-                let _ = t.join();
-            }
-            if let Some(t) = active.watch_thread.take() {
-                let _ = t.join();
-            }
+        if !installed {
+            active.shutdown();
         }
         Err(core_err("Voice playback cancelled".into()))
     }
@@ -754,14 +826,7 @@ impl VoiceNoteManager {
             g.take()
         });
         if let Some(mut active) = active {
-            active.stop_flag.store(true, Ordering::Release);
-            let _ = active.quit_tx.send(());
-            if let Some(t) = active.pw_thread.take() {
-                let _ = t.join();
-            }
-            if let Some(t) = active.watch_thread.take() {
-                let _ = t.join();
-            }
+            active.shutdown();
             (self.on_event)(CoreEvent::VoicePlaybackState(None));
         }
     }
@@ -822,6 +887,7 @@ fn build_mono_48k_pod() -> Result<Vec<u8>, String> {
 
 fn run_pw_record(
     quit_rx: pw::channel::Receiver<()>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
     ring: Arc<Mutex<FixedPcmRing>>,
     input_device: Option<&str>,
 ) -> Result<(), String> {
@@ -852,8 +918,26 @@ fn run_pw_record(
     let stream = pw::stream::StreamRc::new(core, "aizu-voice-note-capture", props)
         .map_err(|e| e.to_string())?;
 
+    let mut ready_state_tx = Some(ready_tx);
+    let loop_err_weak = mainloop.downgrade();
     let _listener = stream
         .add_local_listener::<()>()
+        .state_changed(move |_stream, _ud, _old, new| match new {
+            pw::stream::StreamState::Streaming => {
+                if let Some(tx) = ready_state_tx.take() {
+                    let _ = tx.try_send(Ok(()));
+                }
+            }
+            pw::stream::StreamState::Error(err) => {
+                if let Some(tx) = ready_state_tx.take() {
+                    let _ = tx.try_send(Err(format!("PipeWire audio stream error: {err}")));
+                }
+                if let Some(ml) = loop_err_weak.upgrade() {
+                    ml.quit();
+                }
+            }
+            _ => {}
+        })
         .process(move |stream, _| unsafe {
             let b = stream.dequeue_raw_buffer();
             if b.is_null() {

@@ -995,6 +995,8 @@ fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<
         && !msg.is_deleted
         && !msg.is_view_once
         && !msg.body.is_empty()
+        && !matches!(msg.status, Some(MessageStatus::Error | MessageStatus::Sending))
+        && msg.error_text.is_none()
         && (is_note_to_self || within_24h)
     {
         items.push(MenuItem::new("Edit Message", Msg::StartEdit(msg.id.clone())));
@@ -1058,6 +1060,7 @@ mod tests {
                 },
             ],
             is_edited: false,
+            edit_timestamp: None,
             is_deleted: false,
             is_view_once: false,
             expire_timer: 0,

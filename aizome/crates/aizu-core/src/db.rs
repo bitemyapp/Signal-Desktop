@@ -3655,6 +3655,65 @@ impl SignalDb {
             .is_some()
     }
 
+    /// Exact match of Signal-Desktop `ts/util/getSignalConnections.preload.ts:13-30` (`isSignalConnection`),
+    /// used to drive 1:1 call IP hiding (`calling.preload.ts:4433`).
+    /// Note: unlike `is_conversation_accepted` / `incoming_call_policy`, legacy
+    /// `messageCountBeforeMessageRequests > 0` alone does NOT qualify a peer as a trusted Signal
+    /// connection when `profileSharing` is false and they are absent from system contacts.
+    pub fn is_signal_connection(&self, source_sid: &str) -> bool {
+        let norm = normalize_service_id(source_sid);
+        if self
+            .our_aci()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&norm))
+        {
+            return false;
+        }
+        let Some(cid) = self.find_conversation_id_by_service_id(&norm) else {
+            return false;
+        };
+        let Some(convo) = self.get_conversation_raw(&cid) else {
+            return false;
+        };
+        let ctype = convo.get("type").and_then(Value::as_str).unwrap_or("private");
+        if ctype != "private" && ctype != "direct" {
+            return false;
+        }
+        let has_sid = convo
+            .get("serviceId")
+            .or_else(|| convo.get("aci"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_sid {
+            return false;
+        }
+        if convo.get("removalStage").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        if self.is_sender_blocked(&norm, Some(&convo)) || self.is_service_id_unregistered(&norm) {
+            return false;
+        }
+        if self.load_identity_key(&norm).is_some_and(|id| id.verified == 2) {
+            return false;
+        }
+        let profile_sharing = convo
+            .get("profileSharing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let in_system_contacts = convo
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+            || convo
+                .get("systemGivenName")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            || convo
+                .get("systemFamilyName")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        profile_sharing || in_system_contacts
+    }
+
     pub fn incoming_call_policy(&self, source_sid: &str) -> IncomingCallPolicy {
         let norm = normalize_service_id(source_sid);
         let cid_opt = self.find_conversation_id_by_service_id(&norm);
@@ -5299,21 +5358,39 @@ impl SignalDb {
 
     /// Merge a linked-device `SyncMessage::Sent` with `is_recipient_update == true` into an
     /// existing outgoing message row (matching Desktop `handleDataMessage.preload.ts:176-227`).
-    /// Returns `Ok(None)` when the target message does not exist (e.g. locally deleted) so the
-    /// caller drops the update without recreating deleted history!
+    /// For edits (`edit_ts = Some(ets)`), returns `Ok(None)` if this device does not yet have
+    /// revision `ets` so the caller falls through to `handle_edit_message` and applies the edit body!
+    /// For ordinary sends, returns `Ok(None)` when target is absent (e.g. locally deleted).
     pub fn merge_recipient_update_transcript(
         &self,
         cid: &str,
         sent_at: u64,
+        edit_ts: Option<u64>,
         delivered_outcomes: &[(String, bool)],
         now: u64,
     ) -> Result<Option<WireMessage>, CoreError> {
-        let Some(existing_id) = self.find_message_id_by_convo_sender_and_sent_at(cid, sent_at, None, true) else {
+        let existing_id = if edit_ts.is_some() {
+            self.find_message_id_for_edit_target(cid, sent_at, None, true)
+                .or_else(|| self.find_message_id_by_convo_sender_and_sent_at(cid, sent_at, None, true))
+        } else {
+            self.find_message_id_by_convo_sender_and_sent_at(cid, sent_at, None, true)
+        };
+        let Some(existing_id) = existing_id else {
             return Ok(None);
         };
         let Some(mut msg) = self.get_message_raw(&existing_id) else {
             return Ok(None);
         };
+        if let Some(ets) = edit_ts {
+            let has_rev = msg.get("editMessageTimestamp").and_then(Value::as_u64) == Some(ets)
+                || msg
+                    .get("editHistory")
+                    .and_then(Value::as_array)
+                    .is_some_and(|h| h.iter().any(|r| r.get("timestamp").and_then(Value::as_u64) == Some(ets)));
+            if !has_rev {
+                return Ok(None);
+            }
+        }
         if let Some(obj) = msg.as_object_mut() {
             if !delivered_outcomes.is_empty() {
                 let mut sent_to: Vec<String> = obj
@@ -5339,19 +5416,37 @@ impl SignalDb {
                 if !unid.is_empty() {
                     obj.insert("unidentifiedDeliveries".into(), json!(unid));
                 }
-                if let Some(send_states) = obj
-                    .get_mut("sendStateByConversationId")
-                    .and_then(Value::as_object_mut)
-                {
+                // Match Desktop `handleDataMessage.preload.ts:196`: update existing entries AND
+                // insert missing `"Sent"` entries so Desktop handoff never rejects receipts for
+                // recipients first reached on a linked device's retry!
+                let upsert_send_states = |states: &mut serde_json::Map<String, Value>| {
                     let mut delivered_keys: HashSet<String> = HashSet::new();
                     for (sid, _) in delivered_outcomes {
                         let norm = normalize_service_id(sid);
-                        if let Some(rcid) = self.find_conversation_id_by_service_id(&norm) {
+                        let rcid_opt = self.find_conversation_id_by_service_id(&norm);
+                        let target_key = rcid_opt
+                            .as_deref()
+                            .filter(|k| states.contains_key(*k))
+                            .or_else(|| states.contains_key(&norm).then_some(norm.as_str()))
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| rcid_opt.clone().unwrap_or_else(|| norm.clone()));
+                        if let Some(rcid) = rcid_opt {
                             delivered_keys.insert(rcid);
                         }
                         delivered_keys.insert(norm);
+                        let entry = states
+                            .entry(target_key)
+                            .or_insert_with(|| json!({ "status": "Sent", "updatedAt": now }));
+                        if let Some(eobj) = entry.as_object_mut() {
+                            let cur = eobj.get("status").and_then(Value::as_str).unwrap_or("");
+                            if cur != "Delivered" && cur != "Read" && cur != "Viewed" {
+                                eobj.insert("status".into(), json!("Sent"));
+                                eobj.insert("updatedAt".into(), json!(now));
+                                eobj.remove("error");
+                            }
+                        }
                     }
-                    for (k, entry) in send_states.iter_mut() {
+                    for (k, entry) in states.iter_mut() {
                         if delivered_keys.contains(k)
                             && let Some(eobj) = entry.as_object_mut()
                         {
@@ -5360,6 +5455,38 @@ impl SignalDb {
                                 eobj.insert("status".into(), json!("Sent"));
                                 eobj.insert("updatedAt".into(), json!(now));
                                 eobj.remove("error");
+                            }
+                        }
+                    }
+                };
+                let is_latest_rev = edit_ts.is_none()
+                    || obj.get("editMessageTimestamp").and_then(Value::as_u64) == edit_ts;
+                if is_latest_rev {
+                    let mut send_states = obj
+                        .get("sendStateByConversationId")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    upsert_send_states(&mut send_states);
+                    if !send_states.is_empty() {
+                        obj.insert("sendStateByConversationId".into(), Value::Object(send_states));
+                    }
+                }
+                if let Some(ets) = edit_ts
+                    && let Some(hist) = obj.get_mut("editHistory").and_then(Value::as_array_mut)
+                {
+                    for rev in hist.iter_mut() {
+                        if rev.get("timestamp").and_then(Value::as_u64) == Some(ets)
+                            && let Some(robj) = rev.as_object_mut()
+                        {
+                            let mut rstates = robj
+                                .get("sendStateByConversationId")
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            upsert_send_states(&mut rstates);
+                            if !rstates.is_empty() {
+                                robj.insert("sendStateByConversationId".into(), Value::Object(rstates));
                             }
                         }
                     }
@@ -5518,12 +5645,14 @@ impl SignalDb {
 
     /// Merge send completion (`sent` or `errors`, plus `expirationStartTimestamp` on success)
     /// into the **latest** persisted DB row so concurrent delivery/read receipts are never clobbered.
+    #[allow(clippy::too_many_arguments)]
     pub fn finalize_outgoing_message_send(
         &self,
         id: &str,
         sent_ok: bool,
         err_text: Option<&str>,
         delivered_outcomes: &[(String, bool)],
+        live_eligible_sids: Option<&HashSet<String>>,
         expire_timer: u32,
         now: u64,
     ) -> Result<WireMessage, CoreError> {
@@ -5531,17 +5660,17 @@ impl SignalDb {
             .get_message_raw(id)
             .ok_or_else(|| core_err(format!("finalize_outgoing_message_send: missing {id}")))?;
         if let Some(obj) = msg.as_object_mut() {
+            let mut sent_to: Vec<String> = obj
+                .get("sent_to")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(normalize_service_id)
+                        .collect()
+                })
+                .unwrap_or_default();
             if !delivered_outcomes.is_empty() {
-                let mut sent_to: Vec<String> = obj
-                    .get("sent_to")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(normalize_service_id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let mut unid: Vec<String> = obj
                     .get("unidentifiedDeliveries")
                     .and_then(Value::as_array)
@@ -5565,10 +5694,16 @@ impl SignalDb {
                 if !unid.is_empty() {
                     obj.insert("unidentifiedDeliveries".into(), json!(unid));
                 }
-                // Populate/update Signal-Desktop's canonical `sendStateByConversationId` for EVERY
-                // recipient (both delivered -> Sent and undelivered audience -> Failed on error),
-                // even when a brand-new Aizu outgoing row had no map yet, so Desktop never skips
-                // legacy migration and rejects receipts for the 2nd+ group member!
+            }
+            // Populate/update Signal-Desktop's canonical `sendStateByConversationId` for EVERY
+            // recipient (both delivered -> Sent, undelivered audience -> Failed on error, and
+            // pruning departed/blocked/unregistered Failed entries on retry even when
+            // `delivered_outcomes` is empty!).
+            let has_existing_map = obj
+                .get("sendStateByConversationId")
+                .and_then(Value::as_object)
+                .is_some();
+            if !delivered_outcomes.is_empty() || has_existing_map || !sent_ok {
                 let mut delivered_keys: HashSet<String> = HashSet::new();
                 let mut delivered_sids: HashSet<String> = HashSet::new();
                 let mut send_states = obj
@@ -5614,6 +5749,33 @@ impl SignalDb {
                         }
                     }
                 }
+                // On retry, prune any `Failed`/`Pending` recipient who is no longer in
+                // `live_eligible_sids` (e.g. left the group, was blocked, or unregistered) so a
+                // departed group member never permanently wedges the message in `Error` status!
+                if let Some(live_sids) = live_eligible_sids {
+                    let departed_keys: Vec<String> = send_states
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+                            if !matches!(status, "Failed" | "Pending") {
+                                return None;
+                            }
+                            let resolved_sid = self
+                                .get_conversation_raw(k)
+                                .and_then(|rc| {
+                                    rc.get("serviceId")
+                                        .or_else(|| rc.get("aci"))
+                                        .and_then(Value::as_str)
+                                        .map(normalize_service_id)
+                                })
+                                .unwrap_or_else(|| normalize_service_id(k));
+                            (!live_sids.contains(&resolved_sid)).then(|| k.clone())
+                        })
+                        .collect();
+                    for dk in departed_keys {
+                        send_states.remove(&dk);
+                    }
+                }
                 if !sent_ok
                     && let Some(aud) = obj.get("aizuRetryAudience").and_then(Value::as_array)
                 {
@@ -5621,6 +5783,7 @@ impl SignalDb {
                         let norm = normalize_service_id(sid);
                         if delivered_sids.contains(&norm)
                             || sent_to.iter().any(|s| s.eq_ignore_ascii_case(&norm))
+                            || live_eligible_sids.is_some_and(|live| !live.contains(&norm))
                         {
                             continue;
                         }
@@ -5643,6 +5806,8 @@ impl SignalDb {
                 }
                 if !send_states.is_empty() {
                     obj.insert("sendStateByConversationId".into(), Value::Object(send_states));
+                } else if has_existing_map {
+                    obj.remove("sendStateByConversationId");
                 }
             }
             // Start disappearing timer on first successful delivery (even partial) and NEVER
@@ -8978,6 +9143,7 @@ fn serialize_message(msg: &Value, idx: &ConvoIndex) -> WireMessage {
         body,
         body_ranges,
         is_edited: msg.get("editHistory").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
+        edit_timestamp: to_u64(msg.get("editMessageTimestamp")).filter(|&t| t > 0),
         is_deleted,
         is_view_once: is_view_once_message_json(msg),
         expire_timer: to_u64(msg.get("expireTimer")).unwrap_or(0),
@@ -10781,6 +10947,7 @@ mod tests {
                 false,
                 Some("partial failure"),
                 &[(alice.to_owned(), true)],
+                None,
                 0,
                 2500,
             )

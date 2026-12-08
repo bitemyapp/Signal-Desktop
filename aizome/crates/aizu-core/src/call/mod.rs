@@ -1518,6 +1518,18 @@ impl VideoSessionState {
         }
     }
 
+    fn reconcile_dead_screencast(&mut self) -> bool {
+        if self.screencast.as_ref().is_some_and(|sc| !sc.is_alive()) {
+            if let Some(mut sc) = self.screencast.take() {
+                sc.stop();
+            }
+            self.screen_sharing = false;
+            self.local_video_enabled = self.camera.is_some();
+            return true;
+        }
+        false
+    }
+
     fn take_latest_local_frame(&self) -> Option<crate::call::video::CapturedFrame> {
         if let Some(sc) = self.screencast.as_ref() {
             sc.take_latest()
@@ -2752,6 +2764,19 @@ async fn run_call_session(mut args: CallSessionArgs) {
                             }
                         }
                     }
+                }
+
+                if video.reconcile_dead_screencast() {
+                    emit_state(
+                        phase,
+                        muted,
+                        remote_muted,
+                        &video,
+                        connected_at_ms,
+                        0,
+                        0,
+                        Some("Screen sharing ended".into()),
+                    );
                 }
 
                 if video.local_video_enabled

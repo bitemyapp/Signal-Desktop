@@ -114,6 +114,7 @@ impl Drop for ScreenCastPickerHandle {
 pub struct ScreenCastCapture {
     quit_tx: Option<pw::channel::Sender<()>>,
     pw_thread: Option<JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
     conv_stop: Arc<AtomicBool>,
     conv_mailbox: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     conv_thread: Option<JoinHandle<()>>,
@@ -183,24 +184,34 @@ impl ScreenCastCapture {
 
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_pw = Arc::clone(&alive);
         let pw_mb = Arc::clone(&conv_mailbox);
         let frame_interval = Duration::from_millis((1000 / fps.max(5)) as u64);
 
         let pw_thread = std::thread::Builder::new()
             .name("aizu-screencast".into())
             .spawn(move || {
-                if let Err(e) =
-                    run_pipewire_screencast(quit_rx, ready_tx.clone(), pw_fd, node_id, frame_interval, pw_mb)
-                {
+                if let Err(e) = run_pipewire_screencast(
+                    quit_rx,
+                    ready_tx.clone(),
+                    Arc::clone(&alive_pw),
+                    pw_fd,
+                    node_id,
+                    frame_interval,
+                    pw_mb,
+                ) {
                     let _ = ready_tx.try_send(Err(e.clone()));
                     log::warn!("PipeWire ScreenCast stream ended: {e}");
                 }
+                alive_pw.store(false, Ordering::Release);
             })
             .map_err(|e| format!("spawn screencast thread: {e}"))?;
 
         let mut cap = Self {
             quit_tx: Some(quit_tx),
             pw_thread: Some(pw_thread),
+            alive,
             conv_stop,
             conv_mailbox,
             conv_thread: Some(conv_thread),
@@ -210,14 +221,15 @@ impl ScreenCastCapture {
             height: target_h,
         };
 
-        // Wait up to 3s for PipeWire to link and enter Paused/Streaming before returning Ok so a
-        // vanished node or PipeWire error NEVER tears down a working camera for a dead stream!
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Wait up to 5s for PipeWire to actually enter `Streaming` (NOT merely `Paused`, which can
+        // immediately transition to `Error` before producing any frames) before returning `Ok` so
+        // a dead stream NEVER stops a working camera!
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 cap.stop();
-                return Err("Timed out connecting to PipeWire ScreenCast stream".into());
+                return Err("Timed out waiting for PipeWire ScreenCast stream to start streaming".into());
             }
             match ready_rx.recv_timeout(rem.min(Duration::from_millis(100))) {
                 Ok(Ok(())) => return Ok(cap),
@@ -228,10 +240,14 @@ impl ScreenCastCapture {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     cap.stop();
-                    return Err("PipeWire ScreenCast stream exited before connecting".into());
+                    return Err("PipeWire ScreenCast stream exited before streaming".into());
                 }
             }
         }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     pub fn take_latest(&self) -> Option<CapturedFrame> {
@@ -598,6 +614,7 @@ struct VideoFormatState {
 fn run_pipewire_screencast(
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+    alive: Arc<AtomicBool>,
     pw_fd: OwnedFd,
     node_id: u32,
     frame_interval: Duration,
@@ -635,12 +652,13 @@ fn run_pipewire_screencast(
     let _listener = stream
         .add_local_listener::<()>()
         .state_changed(move |_stream, _ud, _old, new| match new {
-            pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming => {
+            pw::stream::StreamState::Streaming => {
                 if let Some(tx) = ready_state_tx.take() {
                     let _ = tx.try_send(Ok(()));
                 }
             }
             pw::stream::StreamState::Error(err) => {
+                alive.store(false, Ordering::Release);
                 if let Some(tx) = ready_state_tx.take() {
                     let _ = tx.try_send(Err(format!("PipeWire ScreenCast stream error: {err}")));
                 }

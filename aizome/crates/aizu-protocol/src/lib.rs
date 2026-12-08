@@ -298,6 +298,8 @@ pub struct WireMessage {
     #[serde(default)]
     pub is_edited: bool,
     #[serde(default)]
+    pub edit_timestamp: Option<u64>,
+    #[serde(default)]
     pub is_deleted: bool,
     #[serde(default)]
     pub is_view_once: bool,

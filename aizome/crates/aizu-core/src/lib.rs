@@ -148,14 +148,14 @@ impl NativeCore {
             }
             let mut b = tempfile::Builder::new();
             b.prefix("aizu-media-");
-            let dir = b
-                .tempdir_in(&temp_root)
-                .map_err(|e| core_err(format!("create temp media dir: {e}")))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
+                b.permissions(fs::Permissions::from_mode(0o700));
             }
+            let dir = b
+                .tempdir_in(&temp_root)
+                .map_err(|e| core_err(format!("create temp media dir: {e}")))?;
             let lock_file = acquire_temp_media_lock(dir.path());
             (dir, lock_file)
         };
@@ -347,14 +347,26 @@ impl NativeCore {
             .block_on(async move { net.forward_message(&src, &dst).await })
     }
 
+    pub fn current_account_epoch(&self) -> u64 {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.net.current_account_epoch()))
+            .unwrap_or(0)
+    }
+
     pub fn start_voice_recording(&self) -> Result<VoiceRecordingState, CoreError> {
-        let (vn, input_dev, op_epoch) = {
+        let op_epoch = self.current_account_epoch();
+        self.start_voice_recording_for_epoch(op_epoch)
+    }
+
+    pub fn start_voice_recording_for_epoch(&self, op_epoch: u64) -> Result<VoiceRecordingState, CoreError> {
+        let (vn, input_dev) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
             (
                 Arc::clone(&sess.voice_notes),
                 sess.net.calls().selected_devices().audio_input,
-                sess.net.current_account_epoch(),
             )
         };
         vn.start_recording(input_dev.as_deref(), op_epoch)
@@ -405,11 +417,16 @@ impl NativeCore {
         message_id: &str,
         attachment_index: usize,
     ) -> Result<VoicePlaybackState, CoreError> {
-        let op_epoch = {
-            let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
-            let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
-            sess.net.current_account_epoch()
-        };
+        let op_epoch = self.current_account_epoch();
+        self.toggle_voice_playback_for_epoch(message_id, attachment_index, op_epoch)
+    }
+
+    pub fn toggle_voice_playback_for_epoch(
+        &self,
+        message_id: &str,
+        attachment_index: usize,
+        op_epoch: u64,
+    ) -> Result<VoicePlaybackState, CoreError> {
         let resolved = self.resolve_attachment(message_id, attachment_index, false)?;
         let path_str = resolved
             .path
@@ -458,21 +475,19 @@ impl NativeCore {
     }
 
     pub fn mark_read(&self, conversation_id: &str) -> Result<(), CoreError> {
-        let (newly_read, convo_opt, read_epoch, net_opt) = {
+        let (newly_read, convo_opt, read_epoch, net) = {
             let guard = self.session.lock().map_err(|_| core_err("session lock poisoned".into()))?;
             let sess = guard.as_ref().ok_or_else(|| core_err("Core not initialized".into()))?;
             let db = sess.db.lock().map_err(|_| core_err("db lock poisoned".into()))?;
             let read_epoch = sess.net.current_account_epoch();
             let newly_read = db.mark_read(conversation_id)?;
             let convo_opt = db.get_conversation(conversation_id, false).ok();
-            (newly_read, convo_opt, read_epoch, Some(Arc::clone(&sess.net)))
+            (newly_read, convo_opt, read_epoch, Arc::clone(&sess.net))
         };
         if let Some(convo) = convo_opt {
-            (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo]));
+            net.emit_for_epoch(read_epoch, CoreEvent::ConversationsUpdated(vec![convo]));
         }
-        if !newly_read.is_empty()
-            && let Some(net) = net_opt
-        {
+        if !newly_read.is_empty() {
             let cid = conversation_id.to_owned();
             self.rt.spawn(async move {
                 net.send_read_receipts(read_epoch, &cid, newly_read).await;
@@ -491,8 +506,15 @@ impl NativeCore {
     }
 
     pub fn set_conversation_state(&self, id: &str, patch: Value) -> Result<WireConversation, CoreError> {
-        let convo = self.with_db(|db| db.set_conversation_state(id, &patch))?;
-        (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo.clone()]));
+        let (convo, op_epoch, net) = {
+            let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
+            let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
+            let db = sess.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            let op_epoch = sess.net.current_account_epoch();
+            let convo = db.set_conversation_state(id, &patch)?;
+            (convo, op_epoch, Arc::clone(&sess.net))
+        };
+        net.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![convo.clone()]));
         Ok(convo)
     }
 

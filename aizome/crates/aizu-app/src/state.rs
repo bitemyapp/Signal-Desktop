@@ -229,7 +229,12 @@ pub enum Msg {
     ClearHighlight,
     InChatSearchToggle,
     InChatSearchChanged(String),
-    InChatSearchLoaded(Result<Vec<WireSearchResult>, String>),
+    InChatSearchLoaded {
+        account_gen: u64,
+        conversation_id: String,
+        query: String,
+        result: Result<Vec<WireSearchResult>, String>,
+    },
     JumpToMessage {
         conversation_id: String,
         message_id: String,
@@ -297,6 +302,7 @@ pub enum Msg {
     },
     ToggleVerified(String),
     VerifiedToggled {
+        account_gen: u64,
         conversation_id: String,
         result: Result<bool, String>,
     },
@@ -328,6 +334,7 @@ pub enum Msg {
         dest: Option<PathBuf>,
     },
     AttachmentResolvedForOpen {
+        account_gen: u64,
         message_id: String,
         attachment_index: usize,
         title: String,
@@ -341,7 +348,10 @@ pub enum Msg {
     // 1:1 & Group Voice & Video Calls
     StartAudioCall(String),
     StartVideoCall(String),
-    CallStarted(Result<WireCallState, String>),
+    CallStarted {
+        account_gen: u64,
+        result: Result<WireCallState, String>,
+    },
     AcceptCall {
         call_id: u64,
         with_video: bool,
@@ -367,7 +377,10 @@ pub enum Msg {
     NewChatGroupNameChanged(String),
     NewChatToggleMember(String),
     NewChatSubmit,
-    NewChatCreated(Result<WireConversation, String>),
+    NewChatCreated {
+        account_gen: u64,
+        result: Result<WireConversation, String>,
+    },
     OpenForwardMessage(String),
     ForwardQueryChanged(String),
     ConfirmForwardMessage {
@@ -405,6 +418,7 @@ pub enum Msg {
     OpenGlobalSearch,
     GlobalSearchQuery(String),
     GlobalSearchLoaded {
+        account_gen: u64,
         query: String,
         result: Result<Vec<WireSearchResult>, String>,
     },
