@@ -350,6 +350,7 @@ impl SignalNet {
     fn record_sent_content(
         &self,
         owner_aci: &str,
+        account_epoch: u64,
         message_id: &str,
         timestamp: u64,
         conversation_id: &str,
@@ -362,10 +363,12 @@ impl SignalNet {
             .into_iter()
             .map(|s| normalize_service_id(&s))
             .collect();
-        // Persist in SQLCipher `aizu_send_log` so 24-hour DEM retry recovery survives app restarts
-        // and >256 sends (matching Desktop `handleRetry.preload.ts:196`)!
+        // Persist in Signal-Desktop's canonical `sendLogPayloads` / `sendLogRecipients` /
+        // `sendLogMessageIds` (fenced on `account_epoch` under `self.db.lock()` so a late
+        // account-A send can NEVER touch account B's send log!).
         if content_hint != ContentHint::Implicit
             && let Ok(db) = self.db.lock()
+            && self.current_account_epoch() == account_epoch
         {
             let content_bytes = content.encode_to_vec();
             let hint_i32 = match content_hint {
@@ -377,12 +380,13 @@ impl SignalNet {
                 owner_aci,
                 message_id,
                 timestamp,
-                conversation_id,
-                group_id_bytes.as_deref(),
                 &content_bytes,
                 hint_i32,
                 &recipients_vec,
             );
+        }
+        if self.current_account_epoch() != account_epoch {
+            return;
         }
         if let Ok(mut log) = self.sent_content_log.lock() {
             let now = Instant::now();
@@ -409,16 +413,24 @@ impl SignalNet {
         }
     }
 
-    fn purge_sent_content(&self, message_id: &str) {
+    /// Purge only the in-memory `sent_content_log` leaf lock (never acquires `self.db`!).
+    fn purge_sent_content_mem(&self, message_id: &str) {
         if message_id.is_empty() {
             return;
         }
         if let Ok(mut log) = self.sent_content_log.lock() {
             log.retain(|e| e.message_id != message_id);
         }
-        if let Ok(db) = self.db.lock() {
-            db.delete_aizu_send_log_for_message(message_id);
+    }
+
+    /// Purge both in-memory and SQLCipher send-log rows using an ALREADY-HELD `&SignalDb`
+    /// (prevents recursive `self.db` mutex deadlock inside receive/sync handlers!).
+    fn purge_sent_content_with_db(&self, db: &SignalDb, message_id: &str) {
+        if message_id.is_empty() {
+            return;
         }
+        self.purge_sent_content_mem(message_id);
+        db.delete_send_log_entries_for_message(message_id);
     }
 
     fn peer_send_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1043,65 +1055,66 @@ impl SignalNet {
         (self.on_event)(CoreEvent::SocketStatus(snap));
     }
 
-    /// Spawn the persistent authenticated WebSocket receive loop with automatic reconnect,
-    /// plus the background disappearing-messages expiry sweeper and periodic prekey replenishment.
-    pub fn start_receive_loop(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
-        // Background disappearing-messages sweeper (every 5 seconds).
-        {
-            let this = Arc::clone(self);
-            let mut sweep_shutdown = self.shutdown_tx.subscribe();
-            rt.spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(5));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = sweep_shutdown.changed() => break,
-                        _ = tick.tick() => {
-                            let now = now_ms();
-                            let (purged, aged_vo) = this
+    /// Start local disappearing-message and 30-day unopened view-once sweepers (runs on ALL
+    /// writable opens, including `--offline`, so expired content never persists while open!).
+    pub fn start_expiry_sweeper(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        let this = Arc::clone(self);
+        let mut sweep_shutdown = self.shutdown_tx.subscribe();
+        rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = sweep_shutdown.changed() => break,
+                    _ = tick.tick() => {
+                        let now = now_ms();
+                        let (purged, aged_vo) = this
+                            .db
+                            .lock()
+                            .ok()
+                            .map(|db| {
+                                let p = db.purge_expired_messages(now).unwrap_or_default();
+                                let vo = db.purge_aged_view_once_messages(now).unwrap_or_default();
+                                (p, vo)
+                            })
+                            .unwrap_or_default();
+                        if !purged.is_empty() || !aged_vo.is_empty() {
+                            let mut touched = std::collections::HashSet::new();
+                            for (mid, cid) in purged {
+                                touched.insert(cid.clone());
+                                (this.on_event)(CoreEvent::MessageRemoved {
+                                    id: mid,
+                                    conversation_id: cid,
+                                });
+                            }
+                            for vo_msg in aged_vo {
+                                touched.insert(vo_msg.conversation_id.clone());
+                                (this.on_event)(CoreEvent::MessageUpdated(vo_msg));
+                            }
+                            let updated_convos: Vec<WireConversation> = this
                                 .db
                                 .lock()
                                 .ok()
                                 .map(|db| {
-                                    let p = db.purge_expired_messages(now).unwrap_or_default();
-                                    let vo = db.purge_aged_view_once_messages(now).unwrap_or_default();
-                                    (p, vo)
+                                    touched
+                                        .iter()
+                                        .filter_map(|cid| db.get_conversation(cid, false).ok())
+                                        .collect()
                                 })
                                 .unwrap_or_default();
-                            if !purged.is_empty() || !aged_vo.is_empty() {
-                                let mut touched = std::collections::HashSet::new();
-                                for (mid, cid) in purged {
-                                    touched.insert(cid.clone());
-                                    (this.on_event)(CoreEvent::MessageRemoved {
-                                        id: mid,
-                                        conversation_id: cid,
-                                    });
-                                }
-                                for vo_msg in aged_vo {
-                                    touched.insert(vo_msg.conversation_id.clone());
-                                    (this.on_event)(CoreEvent::MessageUpdated(vo_msg));
-                                }
-                                let updated_convos: Vec<WireConversation> = this
-                                    .db
-                                    .lock()
-                                    .ok()
-                                    .map(|db| {
-                                        touched
-                                            .iter()
-                                            .filter_map(|cid| db.get_conversation(cid, false).ok())
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                if !updated_convos.is_empty() {
-                                    (this.on_event)(CoreEvent::ConversationsUpdated(updated_convos));
-                                }
+                            if !updated_convos.is_empty() {
+                                (this.on_event)(CoreEvent::ConversationsUpdated(updated_convos));
                             }
                         }
                     }
                 }
-            });
-        }
+            }
+        });
+    }
 
+    /// Spawn the persistent authenticated WebSocket receive loop with automatic reconnect,
+    /// plus the background pending-envelope drainer and periodic prekey replenishment.
+    pub fn start_receive_loop(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
         // Dedicated background worker for replaying durably persisted decrypted envelopes
         // (decoupled from the 5-second disappearing-message sweeper so slow group fetches never stall expiry!).
         {
@@ -1354,13 +1367,19 @@ impl SignalNet {
         });
     }
 
-    /// Signal background tasks to stop and disconnect WebSocket cleanly.
+    /// Signal background tasks to stop, immediately invalidate `epoch_tx` (so in-flight async
+    /// workers cannot write to SQLite after shutdown releases the profile lock!), and disconnect sockets.
     pub async fn stop(&self) {
         if self.calls.stop_all() {
             // Give the active call session a brief moment to send CallMessage::Hangup
             // over `auth_conn` before tearing down the authenticated WebSocket.
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
+        // Invalidate epoch + creds FIRST so every in-flight worker (pending drainer, Contacts
+        // CDN fetch, prekey fetch, etc.) fails its post-await epoch fence under `self.db.lock()`.
+        let next_epoch = self.current_account_epoch().saturating_add(1);
+        *self.creds.write().await = None;
+        let _ = self.epoch_tx.send_replace(next_epoch);
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut g) = self.link_cancel_tx.lock()
             && let Some(tx) = g.take()
@@ -1413,7 +1432,7 @@ impl SignalNet {
         // because server receipts carry NO content bytes!
         if env_type == 5 {
             if let Some(sid) = source_sid.as_deref() {
-                self.apply_receipt(sid, &[env_ts], false);
+                self.apply_receipt(envelope_epoch, sid, &[env_ts], false);
             }
             return true;
         }
@@ -1464,6 +1483,14 @@ impl SignalNet {
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case(d) || p.strip_prefix("PNI:").is_some_and(|u| u.eq_ignore_ascii_case(d)))
         });
+
+        // Match Signal-Desktop `MessageReceiver.preload.ts:1395-1398, 1898-1904`:
+        // Envelopes addressed to our PNI are ONLY permitted as PreKey messages (type=3);
+        // drop Sealed Sender (6), Whisper (1), and Plaintext (8) addressed to PNI!
+        if is_pni_dest && env_type != 3 {
+            log::warn!("Dropping non-PreKey envelope (type={env_type}) addressed to PNI");
+            return true;
+        }
 
         let local_sid = if is_pni_dest && creds.pni.is_some() && creds.pni_identity_priv.is_some() {
             creds.pni.clone().unwrap_or_else(|| creds.aci.clone())
@@ -1734,14 +1761,44 @@ impl SignalNet {
                         }
                     };
 
-                    // Persist Sealed Sender TOFU key & clear unregistered flag atomically.
-                    if let Some((ref sender_uuid, ref key_bytes)) = sealed_sender_cert_key
-                        && db.load_identity_key(sender_uuid).is_none()
+                    // Security (Claude R6 H1 / Desktop `#handlePNIChangeNumber` + `MessageReceiver`):
+                    // SyncMessages are ONLY valid when addressed to our ACI — NEVER accept a
+                    // SyncMessage delivered to our PNI!
+                    if is_pni_dest
+                        && matches!(
+                            content.content,
+                            Some(signalservice::content::Content::SyncMessage(_))
+                        )
                     {
-                        if let Err(e) = db.save_identity_key(sender_uuid, key_bytes) {
-                            log::error!("atomic TOFU identity save failed (rolling back): {e}");
-                            storage_failed = true;
-                            return Err(e);
+                        log::warn!("Dropping SyncMessage delivered to PNI destination");
+                        return Ok((None, None, store.take_keychange_events()));
+                    }
+
+                    // Persist Sealed Sender TOFU key & clear unregistered flag atomically
+                    // (checking `try_load_identity_key` so SQL read errors roll back & defer ACK,
+                    // and never overwriting our own ACI or PNI identity row!).
+                    if let Some((ref sender_uuid, ref key_bytes)) = sealed_sender_cert_key {
+                        let is_self_sid = sender_uuid.eq_ignore_ascii_case(&creds.aci)
+                            || creds
+                                .pni
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case(sender_uuid));
+                        if !is_self_sid {
+                            match db.try_load_identity_key(sender_uuid) {
+                                Ok(None) => {
+                                    if let Err(e) = db.save_identity_key(sender_uuid, key_bytes) {
+                                        log::error!("atomic TOFU identity save failed (rolling back): {e}");
+                                        storage_failed = true;
+                                        return Err(e);
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                Err(e) => {
+                                    log::error!("atomic TOFU identity read failed (rolling back): {e}");
+                                    storage_failed = true;
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                     if !sid.eq_ignore_ascii_case(&creds.aci) {
@@ -2034,14 +2091,15 @@ impl SignalNet {
                         server_ts,
                         false,
                         None,
-                    );
+                    )
+                } else {
+                    true
                 }
-                true
             }
             Some(signalservice::content::Content::ReceiptMessage(receipt)) => {
                 if let Some(sid) = source_sid {
                     let is_read = receipt.r#type == Some(1) || receipt.r#type == Some(2);
-                    self.apply_receipt(sid, &receipt.timestamp, is_read);
+                    self.apply_receipt(account_epoch, sid, &receipt.timestamp, is_read);
                 }
                 true
             }
@@ -2052,6 +2110,7 @@ impl SignalNet {
                         creds,
                         account_epoch,
                         sync,
+                        env_ts,
                         server_ts,
                         server_guid,
                         updated_pni,
@@ -2403,7 +2462,7 @@ impl SignalNet {
                 let target_is_outgoing = target_author
                     .as_deref()
                     .is_some_and(|a| a.eq_ignore_ascii_case(&creds.aci));
-                if let Some(mid) = db.find_message_id_by_convo_sender_and_sent_at(
+                if let Some(mid) = db.find_message_id_for_edit_target(
                     &conversation_id,
                     target_ts,
                     target_author.as_deref(),
@@ -2460,7 +2519,7 @@ impl SignalNet {
         if let Some(del) = dm.delete {
             if let Some(target_ts) = del.target_sent_timestamp {
                 let del_ref_ts = if server_ts > 0 { server_ts } else { sent_at };
-                if let Some(mid) = db.find_message_id_by_convo_sender_and_sent_at(
+                if let Some(mid) = db.find_message_id_for_edit_target(
                     &conversation_id,
                     target_ts,
                     source_sid,
@@ -2486,7 +2545,7 @@ impl SignalNet {
                         log::warn!("rejecting expired delete-for-everyone (>48h) for message {mid}");
                         return true;
                     }
-                    self.purge_sent_content(&mid);
+                    self.purge_sent_content_with_db(&db, &mid);
                     if let Ok(Some(updated)) = db.erase_message_contents(
                         &mid,
                         false,
@@ -2506,14 +2565,17 @@ impl SignalNet {
                     } else {
                         source_sid.unwrap_or("")
                     };
-                    if !effective_sender.is_empty() {
-                        db.record_early_delete(
+                    if !effective_sender.is_empty()
+                        && let Err(e) = db.record_early_delete(
                             &creds.aci,
                             &conversation_id,
                             effective_sender,
                             target_ts,
                             del_ref_ts,
-                        );
+                        )
+                    {
+                        log::error!("record_early_delete failed (queued for retry): {e}");
+                        return false;
                     }
                 }
             }
@@ -2587,7 +2649,11 @@ impl SignalNet {
         }
 
         let body = dm.body.unwrap_or_default();
-        if body.is_empty() && dm.attachments.is_empty() && dm.sticker.is_none() {
+        if body.is_empty()
+            && dm.attachments.is_empty()
+            && dm.sticker.is_none()
+            && dm.contact.is_empty()
+        {
             return true;
         }
 
@@ -2654,6 +2720,67 @@ impl SignalNet {
             })
             .collect();
 
+        let sticker_val = dm.sticker.map(|st| {
+            let data_val = st.data.as_ref().map(|a| {
+                let cdn_key = match &a.attachment_identifier {
+                    Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnKey(k)) => Some(k.clone()),
+                    Some(signalservice::attachment_pointer::AttachmentIdentifier::CdnId(id)) => Some(id.to_string()),
+                    None => None,
+                };
+                json!({
+                    "contentType": a.content_type.clone().unwrap_or_else(|| "image/webp".into()),
+                    "size": a.size,
+                    "width": a.width,
+                    "height": a.height,
+                    "cdnKey": cdn_key,
+                    "cdnNumber": a.cdn_number.unwrap_or(2),
+                    "key": a.key.as_deref().map(|k| B64.encode(k)),
+                    "digest": a.digest.as_deref().map(|d| B64.encode(d)),
+                    "pending": true,
+                })
+            });
+            json!({
+                "packId": st.pack_id.as_deref().map(hex::encode),
+                "packKey": st.pack_key.as_deref().map(|k| B64.encode(k)),
+                "stickerId": st.sticker_id,
+                "emoji": st.emoji,
+                "data": data_val,
+            })
+        });
+
+        let contacts_val: Vec<Value> = dm
+            .contact
+            .into_iter()
+            .map(|c| {
+                let name = c.name.map(|n| {
+                    json!({
+                        "nickname": n.nickname,
+                        "givenName": n.given_name,
+                        "familyName": n.family_name,
+                        "prefix": n.prefix,
+                        "suffix": n.suffix,
+                        "middleName": n.middle_name,
+                    })
+                });
+                let number: Vec<Value> = c
+                    .number
+                    .into_iter()
+                    .map(|p| json!({ "value": p.value, "type": p.r#type, "label": p.label }))
+                    .collect();
+                let email: Vec<Value> = c
+                    .email
+                    .into_iter()
+                    .map(|e| json!({ "value": e.value, "type": e.r#type, "label": e.label }))
+                    .collect();
+                json!({
+                    "name": name,
+                    "number": number,
+                    "email": email,
+                    "organization": c.organization,
+                })
+            })
+            .collect();
+
         let body_ranges_json = proto_body_ranges_to_json(&dm.body_ranges);
         let msg_id = uuid::Uuid::new_v4().to_string();
         let received_at = now_ms();
@@ -2680,6 +2807,12 @@ impl SignalNet {
             "attachments": wire_atts,
             "preview": preview_val,
         });
+        if let Some(st) = sticker_val {
+            msg_obj["sticker"] = st;
+        }
+        if !contacts_val.is_empty() {
+            msg_obj["contact"] = Value::Array(contacts_val);
+        }
         if is_outgoing_sync && expire_timer > 0 {
             // Cap incoming `expirationStartTimestamp` at `now_ms()` (matching Desktop `background.preload.ts:3159`).
             let start_ts = sync_expiration_start
@@ -2703,9 +2836,9 @@ impl SignalNet {
         };
         let msg_ref_ts = if server_ts > 0 { server_ts } else { sent_at };
 
-        // Commit message insert, 1:1 disappearing-timer reconciliation, early-delete erasure,
-        // outgoing/early view-once erasure, and early read-sync application in ONE crash-atomic
-        // SQLite SAVEPOINT so a crash can NEVER leave an unerased view-once/deleted row behind!
+        // Commit message insert, 1:1 disappearing-timer reconciliation, buffered early edits,
+        // early-delete erasure, outgoing/early/invalid view-once erasure, and early read-sync
+        // application in ONE crash-atomic SQLite SAVEPOINT!
         let (saved, marked_read_by_early_sync) = match db.in_savepoint("aizu_save_msg_atomic", || {
             // Reconcile 1:1 conversation disappearing timer on ordinary DMs (matching Desktop
             // `handleDataMessage.preload.ts:682-705`), skipping END_SESSION control messages.
@@ -2720,10 +2853,11 @@ impl SignalNet {
                     .and_then(Value::as_u64)
                     .map(|v| v as u32);
                 let should_update = match (expire_timer_ver, cur_ver) {
-                    (Some(iv), Some(cv)) => iv > cv || (iv == cv && expire_timer != cur_timer),
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => expire_timer != cur_timer,
+                    (Some(iv), Some(cv)) if iv > 0 => iv > cv || (iv == cv && expire_timer != cur_timer),
+                    (Some(iv), None) if iv > 0 => true,
+                    // Match Signal-Desktop `conversations.preload.ts:5165`: ignore versionless /
+                    // version-0 ordinary DMs so older/empty version fields never reset timers!
+                    _ => false,
                 };
                 if should_update {
                     obj.insert("expireTimer".into(), json!(expire_timer));
@@ -2736,10 +2870,53 @@ impl SignalNet {
 
             let mut saved = db.save_message(&msg_obj, !is_outgoing_sync)?;
 
-            // Apply early Delete-for-Everyone atomically if it arrived before this message!
+            // Apply buffered out-of-order `EditMessage`s (including chained edits targeting each
+            // applied revision!) atomically before checking deletes/view-once.
+            let mut candidate_ts = vec![sent_at];
+            if !effective_sender.is_empty() {
+                let mut cur_target = sent_at;
+                for _ in 0..12 {
+                    let early_edits =
+                        db.consume_early_edits(&creds.aci, &conversation_id, effective_sender, cur_target);
+                    if early_edits.is_empty() {
+                        break;
+                    }
+                    let mut next_target = None;
+                    for ee in early_edits {
+                        if let Ok(edit_dm) = DataMessage::decode(ee.dm_bytes.as_slice())
+                            && let Some(edited) = apply_edit_to_existing_message(
+                                &db,
+                                creds,
+                                &conversation_id,
+                                &saved.id,
+                                Some(effective_sender),
+                                edit_dm,
+                                cur_target,
+                                ee.edit_ts,
+                                ee.server_ts,
+                                ee.is_outgoing_sync,
+                            )?
+                        {
+                            saved = edited;
+                            if ee.edit_ts > 0 && !candidate_ts.contains(&ee.edit_ts) {
+                                candidate_ts.push(ee.edit_ts);
+                            }
+                            next_target = Some(ee.edit_ts);
+                        }
+                    }
+                    match next_target {
+                        Some(nt) if nt > 0 && nt != cur_target => cur_target = nt,
+                        _ => break,
+                    }
+                }
+            }
+
+            // Apply early Delete-for-Everyone atomically if it arrived before this message
+            // (matching either the original `sent_at` or any applied early-edit revision timestamp)!
             if !effective_sender.is_empty()
-                && let Some(del_ts) =
-                    db.consume_early_delete(&creds.aci, &conversation_id, effective_sender, sent_at)
+                && let Some(del_ts) = candidate_ts.iter().rev().find_map(|&cts| {
+                    db.consume_early_delete(&creds.aci, &conversation_id, effective_sender, cts)
+                })
                 && (is_note_to_self
                     || del_ts == 0
                     || msg_ref_ts == 0
@@ -2756,13 +2933,14 @@ impl SignalNet {
                 saved = erased;
             }
 
-            // Unconditionally erase outgoing view-once transcripts on arrival (matching Desktop
-            // `handleDataMessage.preload.ts:735-736`), and erase incoming view-once if an early
-            // `ViewOnceOpen` sync already arrived!
+            // Unconditionally erase outgoing view-once transcripts, early-opened view-once rows,
+            // AND invalid tap-to-view payloads (e.g. body-bearing view-once; matching Desktop
+            // `isValidTapToView.std.ts:7` + `handleDataMessage.preload.ts:735-739`)!
             if is_view_once {
                 let early_open = !effective_sender.is_empty()
                     && db.consume_early_view_once_open(&creds.aci, effective_sender, sent_at);
-                if (is_outgoing_sync || early_open)
+                let invalid_vo = !is_valid_tap_to_view_json(&msg_obj);
+                if (is_outgoing_sync || early_open || invalid_vo)
                     && let Some(erased) =
                         db.erase_message_contents(&saved.id, true, &[("isViewOnce", json!(true))])?
                 {
@@ -2775,11 +2953,13 @@ impl SignalNet {
             let mut early_read = false;
             if !is_outgoing_sync
                 && !effective_sender.is_empty()
-                && let Some(early_read_at) =
-                    db.consume_early_read_sync(&creds.aci, effective_sender, sent_at)
+                && let Some((matched_ts, early_read_at)) = candidate_ts.iter().rev().find_map(|&cts| {
+                    db.consume_early_read_sync(&creds.aci, effective_sender, cts)
+                        .map(|rt| (cts, rt))
+                })
             {
                 if db
-                    .mark_read_by_sync_entry(effective_sender, sent_at, early_read_at)
+                    .mark_read_by_sync_entry(effective_sender, matched_ts, early_read_at)
                     .is_some()
                 {
                     early_read = true;
@@ -2803,10 +2983,14 @@ impl SignalNet {
             .map(|c| c.title.clone())
             .unwrap_or_else(|| saved.author_name.clone());
         let muted = convo_opt.as_ref().is_some_and(|c| c.is_muted);
-        let notif_body = if !saved.body.is_empty() {
+        let notif_body = if saved.is_view_once {
+            Some("View-once media".into())
+        } else if !saved.body.is_empty() {
             Some(saved.body.clone())
-        } else {
+        } else if !saved.attachments.is_empty() {
             Some("New attachment".into())
+        } else {
+            Some("New message".into())
         };
         (self.on_event)(CoreEvent::MessageAdded(saved));
         if let Some(c) = convo_opt {
@@ -2826,16 +3010,11 @@ impl SignalNet {
                 && !sid.eq_ignore_ascii_case(&creds.aci)
                 && !db.is_service_id_blocked(sid)
             {
-                // Gate Sealed Sender delivery receipts on acceptance of the conversation containing
-                // the message (for groups: the group conversation itself, NOT an unrelated 1:1 DM!
-                // Matches Desktop `handleDataMessage.preload.ts:394-399`).
+                // Gate Sealed Sender delivery receipts on Desktop's `isConversationAccepted`
+                // predicate for the conversation containing the message (checks `removalStage`,
+                // `messageRequestResponseType`, `sentMessageCount`, `profileSharing`, `addedBy`!).
                 let delivery_receipt_allowed = if is_group_dm {
-                    db.get_conversation_raw(&conversation_id).is_some_and(|raw| {
-                        !raw.get("left").and_then(Value::as_bool).unwrap_or(false)
-                            && !raw.get("terminated").and_then(Value::as_bool).unwrap_or(false)
-                            && !raw.get("isBlocked").and_then(Value::as_bool).unwrap_or(false)
-                            && raw.get("profileSharing").and_then(Value::as_bool).unwrap_or(false)
-                    })
+                    db.is_conversation_accepted_for_receipt(&conversation_id, &creds.aci)
                 } else {
                     db.incoming_call_policy(sid) == IncomingCallPolicy::Allow
                 };
@@ -2872,17 +3051,17 @@ impl SignalNet {
         server_ts: u64,
         is_outgoing_sync: bool,
         sync_dest_sid: Option<&str>,
-    ) {
-        let Ok(db) = self.db.lock() else { return };
+    ) -> bool {
+        let Ok(db) = self.db.lock() else { return false };
         if self.current_account_epoch() != account_epoch {
-            return;
+            return false;
         }
         if !is_outgoing_sync
             && let Some(sid) = source_sid
             && !sid.eq_ignore_ascii_case(&creds.aci)
             && db.is_service_id_blocked(sid)
         {
-            return;
+            return true;
         }
         let cid = if let Some(gv2) = &dm.group_v2 {
             let Some(gid) = gv2
@@ -2890,28 +3069,28 @@ impl SignalNet {
                 .as_deref()
                 .and_then(|mk| derive_group_v2_id_b64(mk).ok())
             else {
-                return;
+                return true;
             };
             let found_cid = db.find_conversation_id_by_group_id(&gid);
             // Enforce group block, left/terminated, membership, and announcementsOnly checks
             // on incoming group edits (matching Desktop `MessageReceiver` + `handleEditMessage`).
             if !is_outgoing_sync && db.is_group_blocked(&gid, found_cid.as_deref()) {
-                return;
+                return true;
             }
             if !is_outgoing_sync {
-                let Some(ref c) = found_cid else { return };
-                let Some(raw) = db.get_conversation_raw(c) else { return };
+                let Some(ref c) = found_cid else { return true };
+                let Some(raw) = db.get_conversation_raw(c) else { return true };
                 if raw.get("left").and_then(Value::as_bool).unwrap_or(false)
                     || raw.get("terminated").and_then(Value::as_bool).unwrap_or(false)
                     || raw.get("isBlocked").and_then(Value::as_bool).unwrap_or(false)
                 {
-                    return;
+                    return true;
                 }
                 let Some(arr) = raw.get("membersV2").and_then(Value::as_array) else {
-                    return;
+                    return true;
                 };
                 if arr.is_empty() {
-                    return;
+                    return true;
                 }
                 let our_norm = normalize_service_id(&creds.aci);
                 let sender_norm = source_sid.map(normalize_service_id);
@@ -2942,7 +3121,7 @@ impl SignalNet {
                     || (announcements_only && sender_role != Some(2))
                 {
                     log::warn!("rejecting incoming Group v2 edit from non-member or non-admin");
-                    return;
+                    return true;
                 }
             }
             found_cid
@@ -2952,7 +3131,7 @@ impl SignalNet {
         } else {
             source_sid.and_then(|s| db.find_conversation_id_by_service_id(s))
         };
-        let Some(cid) = cid else { return };
+        let Some(cid) = cid else { return true };
         // Resolve across original `sent_at`, `editMessageTimestamp`, `edited_messages.sentAt`,
         // and `editHistory[].timestamp` so 2nd, 3rd, and subsequent edits always resolve cleanly!
         let Some(mid) = db.find_message_id_for_edit_target(
@@ -2961,184 +3140,56 @@ impl SignalNet {
             source_sid,
             is_outgoing_sync,
         ) else {
-            return;
-        };
-        let Some(mut msg) = db.get_message_raw(&mid) else { return };
-        if !is_sender_authorized_for_message(&msg, creds, source_sid, is_outgoing_sync) {
-            log::warn!("rejecting unauthorized edit for message {mid}");
-            return;
-        }
-        // Reject edits targeting DOE, erased, view-once, contact shares, or voice notes
-        // (matches Desktop `handleEditMessage.preload.ts:75-95`).
-        let has_contact_share = msg
-            .get("contact")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let has_voice_note = msg
-            .get("attachments")
-            .and_then(Value::as_array)
-            .is_some_and(|a| {
-                a.iter()
-                    .any(|att| (att.get("flags").and_then(Value::as_u64).unwrap_or(0) & 1) != 0)
-            });
-        if msg.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
-            || msg.get("isErased").and_then(Value::as_bool).unwrap_or(false)
-            || crate::db::is_view_once_message_json(&msg)
-            || has_contact_share
-            || has_voice_note
-        {
-            return;
-        }
-        // Enforce Desktop's 48-hour edit acceptance window using `serverTimestamp`
-        // (skipped for Note-to-Self; matches `handleEditMessage.preload.ts:99-106`).
-        const EDIT_MAX_AGE_MS: u64 = 48 * 3600 * 1000;
-        let is_nts = dm.group_v2.is_none()
-            && db
-                .get_conversation_raw(&cid)
-                .is_some_and(|c| is_note_to_self_convo(&c, &creds.aci));
-        let orig_ref_ts = msg
-            .get("serverTimestamp")
-            .and_then(Value::as_u64)
-            .filter(|&t| t > 0)
-            .or_else(|| msg.get("sent_at").and_then(Value::as_u64))
-            .or_else(|| msg.get("timestamp").and_then(Value::as_u64))
-            .unwrap_or(0);
-        if server_ts > 0
-            && !is_nts
-            && orig_ref_ts > 0
-            && server_ts.abs_diff(orig_ref_ts) > EDIT_MAX_AGE_MS
-        {
-            log::warn!("rejecting expired edit (>48h) for message {mid}");
-            return;
-        }
-
-        let orig_ts = msg
-            .get("timestamp")
-            .or_else(|| msg.get("sent_at"))
-            .and_then(Value::as_u64)
-            .unwrap_or(target_ts);
-        let orig_recv = msg.get("received_at").and_then(Value::as_u64).unwrap_or(orig_ts);
-        let orig_recv_ms = msg
-            .get("received_at_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(orig_recv);
-        let now = now_ms();
-        let eff_edit_ts = if edit_ts > 0 { edit_ts } else { now };
-
-        // Desktop `editHistory` stores newest-first full revisions starting with the original
-        // message at its original timestamp (`handleEditMessage.preload.ts:114-232`).
-        let is_first_edit = msg
-            .get("editHistory")
-            .and_then(Value::as_array)
-            .is_none_or(|a| a.is_empty());
-        let mut history: Vec<Value> = if !is_first_edit {
-            msg.get("editHistory")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            let mut orig_entry = json!({
-                "attachments": msg.get("attachments").cloned().unwrap_or_else(|| json!([])),
-                "body": msg.get("body").cloned().unwrap_or_else(|| json!("")),
-                "bodyRanges": msg.get("bodyRanges").cloned().unwrap_or_else(|| json!([])),
-                "preview": msg.get("preview").cloned().unwrap_or_else(|| json!([])),
-                "timestamp": orig_ts,
-                "received_at": orig_recv,
-                "received_at_ms": orig_recv_ms,
-                "serverTimestamp": msg.get("serverTimestamp").cloned().unwrap_or(Value::Null),
-            });
-            if let Some(q) = msg.get("quote").cloned()
-                && !q.is_null()
-            {
-                orig_entry["quote"] = q;
-            }
-            vec![orig_entry]
-        };
-
-        // Idempotent edit deduplication by `edit_ts` across `editMessageTimestamp` and `editHistory`.
-        if edit_ts > 0
-            && (msg.get("editMessageTimestamp").and_then(Value::as_u64) == Some(edit_ts)
-                || history
-                    .iter()
-                    .any(|e| e.get("timestamp").and_then(Value::as_u64) == Some(edit_ts)))
-        {
-            return;
-        }
-
-        let new_body = dm.body.unwrap_or_default();
-        let new_body_ranges = proto_body_ranges_to_json(&dm.body_ranges);
-        let new_preview: Vec<Value> = dm
-            .preview
-            .into_iter()
-            .map(|p| {
-                json!({
-                    "url": p.url.unwrap_or_default(),
-                    "title": p.title,
-                    "description": p.description,
-                })
-            })
-            .collect();
-        // Per Desktop `handleEditMessage.preload.ts:189-203`: quote can be removed, never altered;
-        // attachments remain copied from the main message.
-        let keep_quote = if dm.quote.is_some() {
-            msg.get("quote").cloned().filter(|q| !q.is_null())
-        } else {
-            None
-        };
-        let orig_atts = msg.get("attachments").cloned().unwrap_or_else(|| json!([]));
-
-        let mut edited_rev = json!({
-            "attachments": orig_atts,
-            "body": new_body,
-            "bodyRanges": new_body_ranges,
-            "preview": new_preview,
-            "timestamp": eff_edit_ts,
-            "received_at": now,
-            "received_at_ms": now,
-        });
-        if server_ts > 0 {
-            edited_rev["serverTimestamp"] = json!(server_ts);
-        }
-        if let Some(ref q) = keep_quote {
-            edited_rev["quote"] = q.clone();
-        }
-        history.insert(0, edited_rev);
-
-        if let Some(obj) = msg.as_object_mut() {
-            obj.insert("body".into(), Value::String(new_body));
-            obj.insert("bodyRanges".into(), Value::Array(new_body_ranges));
-            obj.insert("preview".into(), Value::Array(new_preview));
-            if let Some(q) = keep_quote {
-                obj.insert("quote".into(), q);
+            // Out-of-order edit arrived BEFORE its target message (e.g. target group message is
+            // awaiting state refresh) — buffer durably in `aizu_early_edits`!
+            let effective_sender = if is_outgoing_sync {
+                creds.aci.as_str()
             } else {
-                obj.remove("quote");
+                source_sid.unwrap_or("")
+            };
+            if !effective_sender.is_empty()
+                && let Err(e) = db.record_early_edit(
+                    &creds.aci,
+                    &cid,
+                    effective_sender,
+                    target_ts,
+                    edit_ts,
+                    server_ts,
+                    is_outgoing_sync,
+                    &dm.encode_to_vec(),
+                )
+            {
+                log::error!("record_early_edit failed (queued for retry): {e}");
+                return false;
             }
-            obj.insert("editHistory".into(), Value::Array(history));
-            obj.insert("editMessageTimestamp".into(), json!(eff_edit_ts));
-            obj.insert("editMessageReceivedAt".into(), json!(now));
-            obj.insert("editMessageReceivedAtMs".into(), json!(now));
-        }
-
-        let from_sid = if is_outgoing_sync {
-            creds.aci.to_lowercase()
-        } else {
-            source_sid.unwrap_or("").to_lowercase()
+            return true;
         };
-        let from_id = db
-            .find_conversation_id_by_service_id(&from_sid)
-            .unwrap_or(from_sid);
-        let read_status = if is_outgoing_sync { 0 } else { 1 };
-        if let Ok(updated) = db.in_savepoint("aizu_apply_edit_atomic", || {
-            let u = db.update_message_json(&mid, &msg, false)?;
-            if is_first_edit && orig_ts > 0 {
-                db.record_edited_message_row(&mid, &from_id, orig_ts, read_status);
-            }
-            db.record_edited_message_row(&mid, &from_id, eff_edit_ts, read_status);
-            Ok(u)
+
+        match db.in_savepoint("aizu_apply_edit_atomic", || {
+            apply_edit_to_existing_message(
+                &db,
+                creds,
+                &cid,
+                &mid,
+                source_sid,
+                dm,
+                target_ts,
+                edit_ts,
+                server_ts,
+                is_outgoing_sync,
+            )
         }) {
-            (self.on_event)(CoreEvent::MessageUpdated(updated));
-            if let Ok(c) = db.get_conversation(&cid, false) {
-                (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+            Ok(Some(updated)) => {
+                (self.on_event)(CoreEvent::MessageUpdated(updated));
+                if let Ok(c) = db.get_conversation(&cid, false) {
+                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(e) => {
+                log::error!("apply edit failed (queued for retry): {e}");
+                false
             }
         }
     }
@@ -3496,6 +3547,7 @@ impl SignalNet {
         creds: &AccountCredentials,
         account_epoch: u64,
         sync: signalservice::SyncMessage,
+        env_ts: u64,
         server_ts: u64,
         server_guid: Option<&str>,
         updated_pni: Option<&str>,
@@ -3576,7 +3628,7 @@ impl SignalNet {
                         && let Some(target_ts) = edit.target_sent_timestamp
                     {
                         let edit_ts = dm.timestamp.unwrap_or(ts);
-                        self.handle_edit_message(
+                        if !self.handle_edit_message(
                             creds,
                             account_epoch,
                             Some(&creds.aci),
@@ -3586,7 +3638,9 @@ impl SignalNet {
                             server_ts,
                             true,
                             dest_sid.as_deref(),
-                        );
+                        ) {
+                            ack_ok = false;
+                        }
                     }
                 }
             }
@@ -3854,20 +3908,28 @@ impl SignalNet {
                     {
                         // Only erase messages that are actually view-once (matches Desktop `isValidTapToView`).
                         if crate::db::is_view_once_message_json(&msg) {
-                            self.purge_sent_content(&mid);
-                            if let Ok(Some(updated)) = db.erase_message_contents(
+                            self.purge_sent_content_with_db(&db, &mid);
+                            match db.erase_message_contents(
                                 &mid,
                                 true,
                                 &[("isViewOnce", json!(true))],
                             ) {
-                                (self.on_event)(CoreEvent::MessageUpdated(updated));
+                                Ok(Some(updated)) => {
+                                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    log::error!("ViewOnceOpen erase failed (queued for retry): {e}");
+                                    ack_ok = false;
+                                }
                             }
                         } else {
                             log::warn!("Ignoring ViewOnceOpen sync targeting non-view-once message {mid}");
                         }
-                    } else {
-                        // Early ViewOnceOpen arrived before the message — buffer scoped to `creds.aci`!
-                        db.record_early_view_once_open(&creds.aci, &sender, ts);
+                    } else if let Err(e) = db.record_early_view_once_open(&creds.aci, &sender, ts) {
+                        // Early ViewOnceOpen arrived before the message — buffer durably or defer ACK!
+                        log::error!("record_early_view_once_open failed (queued for retry): {e}");
+                        ack_ok = false;
                     }
                 }
             }
@@ -3960,6 +4022,7 @@ impl SignalNet {
                                         db.remove_our_old_pni(old_pni)?;
                                     } else {
                                         let _ = db.remove_item("groupCredentials");
+                                        db.clear_share_my_phone_number()?;
                                     }
                                     db.save_account_credentials(&new_creds)?;
                                     if let Some(self_cid) = db.find_conversation_id_by_service_id(&creds.aci)
@@ -4027,6 +4090,9 @@ impl SignalNet {
         // Sync read receipts from our phone/other devices: match exact `(sender, timestamp)` across
         // ALL conversations (groups & DMs), and buffer early read syncs in `aizu_early_read_syncs`
         // if the target message hasn't been inserted yet (e.g. pending group refresh)!
+        // Use the sync envelope's client timestamp (`env_ts`) for disappearing-message start time
+        // (falling back to `server_ts` only if `env_ts == 0`), matching Desktop `background.preload.ts:3944`!
+        let read_ts = if env_ts > 0 { env_ts } else { server_ts };
         if !sync.read.is_empty()
             && let Ok(db) = self.db.lock()
         {
@@ -4039,10 +4105,13 @@ impl SignalNet {
                     extract_service_id(r.sender_aci.as_deref(), r.sender_aci_binary.as_deref()),
                     r.timestamp,
                 ) {
-                    if let Some(cid) = db.mark_read_by_sync_entry(&sender, ts, server_ts) {
+                    if let Some(cid) = db.mark_read_by_sync_entry(&sender, ts, read_ts) {
                         touched_ids.insert(cid);
-                    } else {
-                        db.record_early_read_sync(&creds.aci, &sender, ts, server_ts);
+                    } else if let Err(e) =
+                        db.record_early_read_sync(&creds.aci, &sender, ts, read_ts)
+                    {
+                        log::error!("record_early_read_sync failed (queued for retry): {e}");
+                        ack_ok = false;
                     }
                 }
             }
@@ -4057,8 +4126,11 @@ impl SignalNet {
         ack_ok
     }
 
-    fn apply_receipt(&self, sender_sid: &str, timestamps: &[u64], is_read: bool) {
+    fn apply_receipt(&self, account_epoch: u64, sender_sid: &str, timestamps: &[u64], is_read: bool) {
         let Ok(db) = self.db.lock() else { return };
+        if self.current_account_epoch() != account_epoch {
+            return;
+        }
         let now = now_ms();
         for &ts in timestamps {
             for (mid, cid) in db.find_outgoing_messages_by_sent_at(ts) {
@@ -4096,6 +4168,7 @@ impl SignalNet {
         is_voice_note: bool,
         voice_duration_ms: Option<u64>,
     ) -> Result<Option<WireMessage>, CoreError> {
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
@@ -4104,6 +4177,9 @@ impl SignalNet {
             .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
         let convo_raw = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before sending message".into()));
+            }
             db.get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?
         };
@@ -4378,6 +4454,9 @@ impl SignalNet {
         if upload_err.is_none() && !proto_atts.is_empty() {
             // Persist CDN upload metadata to BOTH message JSON and normalized `message_attachments`!
             if let Ok(db) = self.db.lock() {
+                if self.current_account_epoch() != op_epoch {
+                    return Err(core_err("Account changed while uploading attachment".into()));
+                }
                 let _ = db.update_message_json(&msg_id, &msg_obj, false);
                 db.sync_message_attachments(&msg_id, conversation_id, &msg_obj);
             }
@@ -4470,13 +4549,16 @@ impl SignalNet {
         };
         let mut synced_ok = is_note_to_self && send_err.is_none();
         if !delivered_outcomes.is_empty() && !is_note_to_self {
-            if let Ok(db) = self.db.lock() {
+            if let Ok(db) = self.db.lock()
+                && self.current_account_epoch() == op_epoch
+            {
                 for (sid, _) in &delivered_outcomes {
                     db.clear_service_id_unregistered(sid);
                 }
             }
             self.record_sent_content(
                 &creds.aci,
+                op_epoch,
                 &msg_id,
                 timestamp,
                 conversation_id,
@@ -4535,6 +4617,9 @@ impl SignalNet {
         }
         let final_wire = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while sending message".into()));
+            }
             let w = db.finalize_outgoing_message_send(
                 &msg_id,
                 safe_err.is_none(),
@@ -4561,20 +4646,81 @@ impl SignalNet {
         message_id: &str,
         new_body: &str,
     ) -> Result<(), CoreError> {
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
             .await
             .clone()
             .ok_or_else(|| core_err("Not linked".into()))?;
-        let (convo_raw, target_ts, existing_quote) = {
+        let now = now_ms();
+        let (convo_raw, target_ts, existing_quote, is_note_to_self) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before editing message".into()));
+            }
             let c = db
                 .get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
             let m = db
                 .get_message_raw(message_id)
                 .ok_or_else(|| core_err("Message not found".into()))?;
+            // Enforce Signal-Desktop send-side edit eligibility (`canEditMessage.dom.ts:12-32`):
+            // outgoing only, not deleted/erased, not view-once/contact/voice-note, <=10 edits,
+            // and within the 24-hour send window (Note-to-Self exempt from 24h / 10-edit cap).
+            if m.get("type").and_then(Value::as_str) != Some("outgoing") {
+                return Err(core_err("Only outgoing messages can be edited".into()));
+            }
+            if m.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
+                || m.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+            {
+                return Err(core_err("Deleted messages cannot be edited".into()));
+            }
+            if crate::db::is_view_once_message_json(&m) {
+                return Err(core_err("View-once messages cannot be edited".into()));
+            }
+            if m.get("contact")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Err(core_err("Contact shares cannot be edited".into()));
+            }
+            let hydrated_atts = db.load_message_attachments_json(message_id, &m);
+            let is_voice_note = hydrated_atts.iter().any(|a| {
+                (a.get("flags").and_then(Value::as_u64).unwrap_or(0) & 1) != 0
+            });
+            if is_voice_note {
+                return Err(core_err("Voice messages cannot be edited".into()));
+            }
+            if new_body.trim().is_empty() && hydrated_atts.is_empty() {
+                return Err(core_err("Edited message text cannot be empty".into()));
+            }
+            let is_group_c = c.get("type").and_then(Value::as_str) == Some("group");
+            let is_nts = !is_group_c
+                && extract_recipients(&c, &creds.aci)
+                    .first()
+                    .is_some_and(|sid| sid.eq_ignore_ascii_case(&creds.aci));
+            let orig_ts = m
+                .get("sent_at")
+                .or_else(|| m.get("timestamp"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| core_err("Target message missing timestamp".into()))?;
+            if !is_nts {
+                const SEND_EDIT_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
+                if now.saturating_sub(orig_ts) > SEND_EDIT_MAX_AGE_MS {
+                    return Err(core_err(
+                        "Messages older than 24 hours cannot be edited".into(),
+                    ));
+                }
+                let prior_edits = m
+                    .get("editHistory")
+                    .and_then(Value::as_array)
+                    .map(|h| h.len().saturating_sub(1))
+                    .unwrap_or(0);
+                if prior_edits >= 10 {
+                    return Err(core_err("Maximum of 10 edits reached".into()));
+                }
+            }
             // Signal-Desktop targets the LATEST revision (`editMessageTimestamp` when present,
             // falling back to original `sent_at`/`timestamp`; `sendEditedMessage.preload.ts:98-103`).
             let ts = m
@@ -4582,7 +4728,7 @@ impl SignalNet {
                 .or_else(|| m.get("sent_at"))
                 .or_else(|| m.get("timestamp"))
                 .and_then(Value::as_u64)
-                .ok_or_else(|| core_err("Target message missing timestamp".into()))?;
+                .unwrap_or(orig_ts);
             let quote = m.get("quote").and_then(|q| {
                 let qid = q.get("id").and_then(Value::as_u64)?;
                 let qa = q
@@ -4598,10 +4744,9 @@ impl SignalNet {
                     ..Default::default()
                 })
             });
-            (c, ts, quote)
+            (c, ts, quote, is_nts)
         };
 
-        let now = now_ms();
         let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
         let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
             master_key: decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec()),
@@ -4624,116 +4769,155 @@ impl SignalNet {
             ..Default::default()
         };
         let recipients = extract_recipients(&convo_raw, &creds.aci);
-        let _ = self
-            .send_content_to_conversation(
-                &creds,
-                conversation_id,
-                &convo_raw,
-                &content,
-                now,
-                false,
-                true,
-                ContentHint::Resendable,
+        let group_id_bytes = decode_group_v2_master_key(&convo_raw).map(|mk| {
+            zkgroup::groups::GroupSecretParams::derive_from_master_key(
+                zkgroup::groups::GroupMasterKey::new(mk),
             )
-            .await?;
-        // Sync edit to our own linked devices (e.g. phone).
-        let sync_dest = if !is_group { recipients.first().cloned() } else { None };
-        let sync_content = Content {
-            content: Some(signalservice::content::Content::SyncMessage(
-                signalservice::SyncMessage {
-                    content: Some(signalservice::sync_message::Content::Sent(
-                        signalservice::sync_message::Sent {
-                            destination_service_id: sync_dest,
-                            timestamp: Some(now),
-                            edit_message: Some(edit_proto),
-                            ..Default::default()
-                        },
-                    )),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        };
-        let _ = self.send_sync_content(&creds, &sync_content, now).await;
+            .get_public_params()
+            .get_group_identifier()
+            .to_vec()
+        });
+        if is_note_to_self {
+            let sync_content = Content {
+                content: Some(signalservice::content::Content::SyncMessage(
+                    signalservice::SyncMessage {
+                        content: Some(signalservice::sync_message::Content::Sent(
+                            signalservice::sync_message::Sent {
+                                destination_service_id: Some(normalize_service_id(&creds.aci)),
+                                timestamp: Some(now),
+                                edit_message: Some(edit_proto),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            self.send_sync_content(&creds, &sync_content, now).await?;
+        } else {
+            let delivered_outcomes = self
+                .send_content_to_conversation(
+                    &creds,
+                    conversation_id,
+                    &convo_raw,
+                    &content,
+                    now,
+                    false,
+                    true,
+                    ContentHint::Resendable,
+                )
+                .await?;
+            // Record edit in canonical `sendLogPayloads` so peer DEM retries can recover it!
+            if !delivered_outcomes.is_empty() {
+                self.record_sent_content(
+                    &creds.aci,
+                    op_epoch,
+                    message_id,
+                    now,
+                    conversation_id,
+                    group_id_bytes,
+                    content,
+                    ContentHint::Resendable,
+                    delivered_outcomes.iter().map(|(s, _)| s.clone()),
+                );
+            }
+            // Sync edit to our own linked devices (e.g. phone).
+            let sync_dest = if !is_group { recipients.first().cloned() } else { None };
+            let sync_content = Content {
+                content: Some(signalservice::content::Content::SyncMessage(
+                    signalservice::SyncMessage {
+                        content: Some(signalservice::sync_message::Content::Sent(
+                            signalservice::sync_message::Sent {
+                                destination_service_id: sync_dest,
+                                timestamp: Some(now),
+                                edit_message: Some(edit_proto),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let _ = self.send_sync_content(&creds, &sync_content, now).await;
+        }
 
         // Apply locally immediately with Desktop-shaped newest-first `editHistory`,
-        // `editMessageTimestamp`, and `edited_messages` rows (in-place UPDATE preserves rowid).
-        if let Ok(db) = self.db.lock()
-            && let Some(mut msg) = db.get_message_raw(message_id)
-        {
-            let orig_ts = msg
-                .get("timestamp")
-                .or_else(|| msg.get("sent_at"))
-                .and_then(Value::as_u64)
-                .unwrap_or(target_ts);
-            let orig_recv = msg.get("received_at").and_then(Value::as_u64).unwrap_or(orig_ts);
-            let orig_recv_ms = msg
-                .get("received_at_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(orig_recv);
-            let is_first_edit = msg
-                .get("editHistory")
-                .and_then(Value::as_array)
-                .is_none_or(|a| a.is_empty());
-            let mut history: Vec<Value> = if !is_first_edit {
-                msg.get("editHistory")
+        // `editMessageTimestamp`, and `edited_messages` row (in-place UPDATE preserves rowid).
+        if let Ok(db) = self.db.lock() {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while editing message".into()));
+            }
+            if let Some(mut msg) = db.get_message_raw(message_id) {
+                let orig_ts = msg
+                    .get("timestamp")
+                    .or_else(|| msg.get("sent_at"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(target_ts);
+                let orig_recv = msg.get("received_at").and_then(Value::as_u64).unwrap_or(orig_ts);
+                let orig_recv_ms = msg
+                    .get("received_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(orig_recv);
+                let orig_atts = Value::Array(db.load_message_attachments_json(message_id, &msg));
+                let is_first_edit = msg
+                    .get("editHistory")
                     .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                let mut orig_entry = json!({
-                    "attachments": msg.get("attachments").cloned().unwrap_or_else(|| json!([])),
-                    "body": msg.get("body").cloned().unwrap_or_else(|| json!("")),
-                    "bodyRanges": msg.get("bodyRanges").cloned().unwrap_or_else(|| json!([])),
-                    "preview": msg.get("preview").cloned().unwrap_or_else(|| json!([])),
-                    "timestamp": orig_ts,
-                    "received_at": orig_recv,
-                    "received_at_ms": orig_recv_ms,
-                    "serverTimestamp": msg.get("serverTimestamp").cloned().unwrap_or(Value::Null),
+                    .is_none_or(|a| a.is_empty());
+                let mut history: Vec<Value> = if !is_first_edit {
+                    msg.get("editHistory")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    let mut orig_entry = json!({
+                        "attachments": orig_atts.clone(),
+                        "body": msg.get("body").cloned().unwrap_or_else(|| json!("")),
+                        "bodyRanges": msg.get("bodyRanges").cloned().unwrap_or_else(|| json!([])),
+                        "preview": msg.get("preview").cloned().unwrap_or_else(|| json!([])),
+                        "timestamp": orig_ts,
+                        "received_at": orig_recv,
+                        "received_at_ms": orig_recv_ms,
+                        "serverTimestamp": msg.get("serverTimestamp").cloned().unwrap_or(Value::Null),
+                    });
+                    if let Some(q) = msg.get("quote").cloned()
+                        && !q.is_null()
+                    {
+                        orig_entry["quote"] = q;
+                    }
+                    vec![orig_entry]
+                };
+                let mut edited_rev = json!({
+                    "attachments": orig_atts,
+                    "body": new_body,
+                    "bodyRanges": [],
+                    "preview": [],
+                    "timestamp": now,
+                    "received_at": now,
+                    "received_at_ms": now,
                 });
                 if let Some(q) = msg.get("quote").cloned()
                     && !q.is_null()
                 {
-                    orig_entry["quote"] = q;
+                    edited_rev["quote"] = q;
                 }
-                vec![orig_entry]
-            };
-            let orig_atts = msg.get("attachments").cloned().unwrap_or_else(|| json!([]));
-            let mut edited_rev = json!({
-                "attachments": orig_atts,
-                "body": new_body,
-                "bodyRanges": [],
-                "preview": [],
-                "timestamp": now,
-                "received_at": now,
-                "received_at_ms": now,
-            });
-            if let Some(q) = msg.get("quote").cloned()
-                && !q.is_null()
-            {
-                edited_rev["quote"] = q;
-            }
-            history.insert(0, edited_rev);
-            if let Some(obj) = msg.as_object_mut() {
-                obj.insert("body".into(), Value::String(new_body.to_owned()));
-                obj.insert("bodyRanges".into(), json!([]));
-                obj.insert("preview".into(), json!([]));
-                obj.insert("editHistory".into(), Value::Array(history));
-                obj.insert("editMessageTimestamp".into(), json!(now));
-                obj.insert("editMessageReceivedAt".into(), json!(now));
-                obj.insert("editMessageReceivedAtMs".into(), json!(now));
-            }
-            let our_from_id = db
-                .find_conversation_id_by_service_id(&creds.aci)
-                .unwrap_or_else(|| creds.aci.to_lowercase());
-            if let Ok(updated) = db.in_savepoint("aizu_local_edit_atomic", || {
-                let u = db.update_message_json(message_id, &msg, false)?;
-                if is_first_edit && orig_ts > 0 {
-                    db.record_edited_message_row(message_id, &our_from_id, orig_ts, 0);
+                history.insert(0, edited_rev);
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert("body".into(), Value::String(new_body.to_owned()));
+                    obj.insert("bodyRanges".into(), json!([]));
+                    obj.insert("preview".into(), json!([]));
+                    obj.insert("editHistory".into(), Value::Array(history));
+                    obj.insert("editMessageTimestamp".into(), json!(now));
+                    obj.insert("editMessageReceivedAt".into(), json!(now));
+                    obj.insert("editMessageReceivedAtMs".into(), json!(now));
                 }
-                db.record_edited_message_row(message_id, &our_from_id, now, 0);
-                Ok(u)
-            }) {
+                let updated = db.in_savepoint("aizu_local_edit_atomic", || {
+                    let u = db.update_message_json(message_id, &msg, false)?;
+                    // Match Signal-Desktop: insert ONE row per edit using `conversationId`.
+                    db.record_edited_message_row(message_id, conversation_id, now, 0)?;
+                    Ok(u)
+                })?;
                 (self.on_event)(CoreEvent::MessageUpdated(updated));
                 if let Ok(c) = db.get_conversation(conversation_id, false) {
                     (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
@@ -4745,30 +4929,52 @@ impl SignalNet {
 
     pub async fn delete_message(&self, message_id: &str, for_everyone: bool) -> Result<(), CoreError> {
         if !for_everyone {
-            let cid = self
-                .db
-                .lock()
-                .map_err(|_| core_err("db poisoned".into()))?
-                .delete_message_local(message_id)?;
+            let (cid, updated_convo) = {
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| core_err("db poisoned".into()))?;
+                let cid = db.delete_message_local(message_id)?;
+                let convo = cid
+                    .as_deref()
+                    .and_then(|c| db.get_conversation(c, false).ok());
+                (cid, convo)
+            };
             if let Some(conversation_id) = cid {
                 (self.on_event)(CoreEvent::MessageRemoved {
                     id: message_id.to_owned(),
                     conversation_id,
                 });
             }
+            if let Some(c) = updated_convo {
+                (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+            }
             return Ok(());
         }
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
             .await
             .clone()
             .ok_or_else(|| core_err("Not linked".into()))?;
+        let now = now_ms();
         let (cid, convo_raw, target_ts) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before deleting message".into()));
+            }
             let m = db
                 .get_message_raw(message_id)
                 .ok_or_else(|| core_err("Message not found".into()))?;
+            if m.get("type").and_then(Value::as_str) != Some("outgoing") {
+                return Err(core_err(
+                    "Only your own outgoing messages can be deleted for everyone".into(),
+                ));
+            }
+            if m.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(core_err("Message was already deleted for everyone".into()));
+            }
             let cid = m
                 .get("conversationId")
                 .and_then(Value::as_str)
@@ -4777,14 +4983,36 @@ impl SignalNet {
             let c = db
                 .get_conversation_raw(&cid)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
-            let ts = m
+            let is_group_c = c.get("type").and_then(Value::as_str) == Some("group");
+            let is_nts = !is_group_c
+                && extract_recipients(&c, &creds.aci)
+                    .first()
+                    .is_some_and(|sid| sid.eq_ignore_ascii_case(&creds.aci));
+            if is_nts {
+                return Err(core_err(
+                    "Use Delete for Me in Note to Self conversations".into(),
+                ));
+            }
+            let orig_ts = m
                 .get("sent_at")
                 .or_else(|| m.get("timestamp"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
-            (cid, c, ts)
+                .ok_or_else(|| core_err("Message missing sent timestamp".into()))?;
+            const SEND_DELETE_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
+            if now.saturating_sub(orig_ts) > SEND_DELETE_MAX_AGE_MS {
+                return Err(core_err(
+                    "Messages older than 24 hours cannot be deleted for everyone".into(),
+                ));
+            }
+            // Match Signal-Desktop `sendDeleteForEveryone.preload.ts:74`: target latest revision timestamp.
+            let target_ts = m
+                .get("editMessageTimestamp")
+                .or_else(|| m.get("sent_at"))
+                .or_else(|| m.get("timestamp"))
+                .and_then(Value::as_u64)
+                .unwrap_or(orig_ts);
+            (cid, c, target_ts)
         };
-        let now = now_ms();
         let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
         let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
             master_key: decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec()),
@@ -4836,26 +5064,30 @@ impl SignalNet {
         };
         let _ = self.send_sync_content(&creds, &sync_content, now).await;
 
-        self.purge_sent_content(message_id);
-        if let Ok(db) = self.db.lock()
-            && let Ok(Some(updated)) = db.erase_message_contents(
+        if let Ok(db) = self.db.lock() {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while deleting message".into()));
+            }
+            self.purge_sent_content_with_db(&db, message_id);
+            if let Ok(Some(updated)) = db.erase_message_contents(
                 message_id,
                 false,
                 &[
                     ("deletedForEveryone", json!(true)),
                     ("deletedForEveryoneTimestamp", json!(now)),
                 ],
-            )
-        {
-            (self.on_event)(CoreEvent::MessageUpdated(updated));
-            if let Ok(c) = db.get_conversation(&cid, false) {
-                (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+            ) {
+                (self.on_event)(CoreEvent::MessageUpdated(updated));
+                if let Ok(c) = db.get_conversation(&cid, false) {
+                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                }
             }
         }
         Ok(())
     }
 
     pub async fn send_reaction(&self, message_id: &str, emoji: &str, remove: bool) -> Result<(), CoreError> {
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
@@ -4864,6 +5096,9 @@ impl SignalNet {
             .ok_or_else(|| core_err("Not linked".into()))?;
         let (cid, convo_raw, target_ts, target_author) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before sending reaction".into()));
+            }
             let m = db
                 .get_message_raw(message_id)
                 .ok_or_else(|| core_err("Message not found".into()))?;
@@ -4875,7 +5110,13 @@ impl SignalNet {
             let c = db
                 .get_conversation_raw(&cid)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
-            let ts = m.get("sent_at").or_else(|| m.get("timestamp")).and_then(Value::as_u64).unwrap_or(0);
+            // Match Signal-Desktop `enqueueReactionForSend.preload.ts:53`: target latest revision timestamp.
+            let ts = m
+                .get("editMessageTimestamp")
+                .or_else(|| m.get("sent_at"))
+                .or_else(|| m.get("timestamp"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let author = if m.get("type").and_then(Value::as_str) == Some("outgoing") {
                 creds.aci.clone()
             } else {
@@ -4942,36 +5183,39 @@ impl SignalNet {
 
         // Apply locally immediately (in-place UPDATE to preserve attachments, matching Desktop's
         // local conversation ID `fromId` while deduplicating both CID and ACI formats!).
-        if let Ok(db) = self.db.lock()
-            && let Some(mut msg) = db.get_message_raw(message_id)
-        {
-            let our_cid = db.find_conversation_id_by_service_id(&creds.aci);
-            let our_from_id = our_cid
-                .clone()
-                .unwrap_or_else(|| creds.aci.to_lowercase());
-            if let Some(obj) = msg.as_object_mut() {
-                let arr = obj.entry("reactions").or_insert_with(|| json!([]));
-                if let Some(list) = arr.as_array_mut() {
-                    list.retain(|r| {
-                        let existing = r.get("fromId").and_then(Value::as_str).unwrap_or("");
-                        !existing.eq_ignore_ascii_case(&creds.aci)
-                            && !our_cid
-                                .as_deref()
-                                .is_some_and(|c| existing.eq_ignore_ascii_case(c))
-                    });
-                    if !remove {
-                        list.push(json!({
-                            "emoji": emoji,
-                            "fromId": our_from_id,
-                            "timestamp": now,
-                        }));
+        if let Ok(db) = self.db.lock() {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while sending reaction".into()));
+            }
+            if let Some(mut msg) = db.get_message_raw(message_id) {
+                let our_cid = db.find_conversation_id_by_service_id(&creds.aci);
+                let our_from_id = our_cid
+                    .clone()
+                    .unwrap_or_else(|| creds.aci.to_lowercase());
+                if let Some(obj) = msg.as_object_mut() {
+                    let arr = obj.entry("reactions").or_insert_with(|| json!([]));
+                    if let Some(list) = arr.as_array_mut() {
+                        list.retain(|r| {
+                            let existing = r.get("fromId").and_then(Value::as_str).unwrap_or("");
+                            !existing.eq_ignore_ascii_case(&creds.aci)
+                                && !our_cid
+                                    .as_deref()
+                                    .is_some_and(|c| existing.eq_ignore_ascii_case(c))
+                        });
+                        if !remove {
+                            list.push(json!({
+                                "emoji": emoji,
+                                "fromId": our_from_id,
+                                "timestamp": now,
+                            }));
+                        }
                     }
                 }
-            }
-            if let Ok(updated) = db.update_message_json(message_id, &msg, false) {
-                (self.on_event)(CoreEvent::MessageUpdated(updated));
-                if let Ok(c) = db.get_conversation(&cid, false) {
-                    (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                if let Ok(updated) = db.update_message_json(message_id, &msg, false) {
+                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+                    if let Ok(c) = db.get_conversation(&cid, false) {
+                        (self.on_event)(CoreEvent::ConversationsUpdated(vec![c]));
+                    }
                 }
             }
         }
@@ -5324,6 +5568,7 @@ impl SignalNet {
         conversation_id: &str,
         expire_seconds: u32,
     ) -> Result<WireConversation, CoreError> {
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
@@ -5332,6 +5577,9 @@ impl SignalNet {
             .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
         let convo_raw = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before sending message".into()));
+            }
             db.get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?
         };
@@ -5364,6 +5612,9 @@ impl SignalNet {
 
             let updated = {
                 let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                if self.current_account_epoch() != op_epoch {
+                    return Err(core_err("Account changed while updating group timer".into()));
+                }
                 let mut raw = db
                     .get_conversation_raw(conversation_id)
                     .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
@@ -5394,24 +5645,14 @@ impl SignalNet {
             return Ok(updated);
         }
 
-        // 1:1 conversation: increment `expireTimerVersion`, update DB + send EXPIRATION_TIMER_UPDATE.
-        let next_timer_ver = {
-            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
-            let mut raw = db
-                .get_conversation_raw(conversation_id)
-                .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
-            let next_ver = raw
-                .get("expireTimerVersion")
-                .and_then(Value::as_u64)
-                .map(|v| (v as u32).saturating_add(1))
-                .unwrap_or(1);
-            if let Some(obj) = raw.as_object_mut() {
-                obj.insert("expireTimer".into(), json!(expire_seconds));
-                obj.insert("expireTimerVersion".into(), json!(next_ver));
-            }
-            db.upsert_conversation_raw(conversation_id, &raw)?;
-            next_ver
-        };
+        // 1:1 conversation: compute next `expireTimerVersion` (from SQL-hydrated column) and
+        // transmit EXPIRATION_TIMER_UPDATE to the peer FIRST so we only commit locally after
+        // transport delivery succeeds!
+        let next_timer_ver = convo_raw
+            .get("expireTimerVersion")
+            .and_then(Value::as_u64)
+            .map(|v| (v as u32).saturating_add(1))
+            .unwrap_or(1);
 
         let share_profile = convo_raw
             .get("profileSharing")
@@ -5430,18 +5671,9 @@ impl SignalNet {
             ..Default::default()
         };
         let recipients = extract_recipients(&convo_raw, &creds.aci);
-        let _ = self
-            .send_content_to_conversation(
-                &creds,
-                conversation_id,
-                &convo_raw,
-                &content,
-                timestamp,
-                false,
-                false,
-                ContentHint::Resendable,
-            )
-            .await;
+        let is_note_to_self = recipients
+            .first()
+            .is_some_and(|sid| sid.eq_ignore_ascii_case(&creds.aci));
         let sync_dest = recipients.first().cloned();
         let sync = Content {
             content: Some(signalservice::content::Content::SyncMessage(
@@ -5459,10 +5691,37 @@ impl SignalNet {
             )),
             ..Default::default()
         };
-        let _ = self.send_sync_content(&creds, &sync, timestamp).await;
+        if is_note_to_self {
+            self.send_sync_content(&creds, &sync, timestamp).await?;
+        } else {
+            let _ = self
+                .send_content_to_conversation(
+                    &creds,
+                    conversation_id,
+                    &convo_raw,
+                    &content,
+                    timestamp,
+                    false,
+                    false,
+                    ContentHint::Resendable,
+                )
+                .await?;
+            let _ = self.send_sync_content(&creds, &sync, timestamp).await;
+        }
 
         let updated = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while updating disappearing timer".into()));
+            }
+            let mut raw = db
+                .get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?;
+            if let Some(obj) = raw.as_object_mut() {
+                obj.insert("expireTimer".into(), json!(expire_seconds));
+                obj.insert("expireTimerVersion".into(), json!(next_timer_ver));
+            }
+            db.upsert_conversation_raw(conversation_id, &raw)?;
             let timer_msg = json!({
                 "id": uuid::Uuid::new_v4().to_string(),
                 "conversationId": conversation_id,
@@ -5894,6 +6153,7 @@ impl SignalNet {
         if title.is_empty() {
             return Err(core_err("Group name cannot be empty".into()));
         }
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
@@ -5902,6 +6162,9 @@ impl SignalNet {
             .ok_or_else(|| core_err("Not linked to a Signal account".into()))?;
         let convo_raw = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before sending message".into()));
+            }
             db.get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err(format!("Conversation not found: {conversation_id}")))?
         };
@@ -5926,6 +6189,9 @@ impl SignalNet {
 
         let updated = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while renaming group".into()));
+            }
             db.update_group_name(conversation_id, title, server_rev)?
         };
         (self.on_event)(CoreEvent::ConversationsUpdated(vec![updated.clone()]));
@@ -6169,6 +6435,7 @@ impl SignalNet {
             id: message_id.to_owned(),
         };
 
+        let op_epoch = self.current_account_epoch();
         let creds = self
             .creds
             .read()
@@ -6194,6 +6461,9 @@ impl SignalNet {
             already_sent_to,
         ) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before retrying message".into()));
+            }
             let msg = db
                 .get_message_raw(message_id)
                 .ok_or_else(|| core_err(format!("Message not found: {message_id}")))?;
@@ -6354,15 +6624,18 @@ impl SignalNet {
         };
 
         // Mark row as Sending in place BEFORE network operations so the UI immediately reflects retry.
-        if let Ok(db) = self.db.lock()
-            && let Some(mut raw) = db.get_message_raw(message_id)
-        {
-            if let Some(obj) = raw.as_object_mut() {
-                obj.remove("errors");
-                obj.insert("sent".into(), json!(false));
+        if let Ok(db) = self.db.lock() {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before retrying message".into()));
             }
-            if let Ok(w) = db.update_message_json(message_id, &raw, false) {
-                (self.on_event)(CoreEvent::MessageUpdated(w));
+            if let Some(mut raw) = db.get_message_raw(message_id) {
+                if let Some(obj) = raw.as_object_mut() {
+                    obj.remove("errors");
+                    obj.insert("sent".into(), json!(false));
+                }
+                if let Ok(w) = db.update_message_json(message_id, &raw, false) {
+                    (self.on_event)(CoreEvent::MessageUpdated(w));
+                }
             }
         }
 
@@ -6439,6 +6712,9 @@ impl SignalNet {
             && !uploaded_meta.is_empty()
             && let Ok(db) = self.db.lock()
         {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while retrying attachment upload".into()));
+            }
             for (idx, order_in_msg, cdn_num, cdn_key, key_b64, digest_b64, size, pt_hash_hex) in
                 uploaded_meta
             {
@@ -6558,7 +6834,9 @@ impl SignalNet {
         };
         let mut synced_ok = is_note_to_self && send_err.is_none();
         if !delivered_outcomes.is_empty() && !is_note_to_self {
-            if let Ok(db) = self.db.lock() {
+            if let Ok(db) = self.db.lock()
+                && self.current_account_epoch() == op_epoch
+            {
                 for (sid, _) in &delivered_outcomes {
                     db.clear_service_id_unregistered(sid);
                 }
@@ -6566,6 +6844,7 @@ impl SignalNet {
             if !is_view_once {
                 self.record_sent_content(
                     &creds.aci,
+                    op_epoch,
                     message_id,
                     orig_timestamp,
                     &cid,
@@ -6628,6 +6907,9 @@ impl SignalNet {
         }
         let final_wire = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while retrying message".into()));
+            }
             let mut w = db.finalize_outgoing_message_send(
                 message_id,
                 safe_err.is_none(),
@@ -7664,9 +7946,12 @@ impl SignalNet {
     }
 
     /// Archive a single peer device session under the per-peer session lock (preserving historical
-    /// receiving ratchets for queued/in-flight messages while preventing further sends on the stale chain).
+    /// receiving ratchets for queued/in-flight messages while preventing further sends on the stale chain),
+    /// fenced on `account_epoch` under `self.db.lock()` so a late operation from account A can NEVER
+    /// archive account B's sessions after relinking.
     fn archive_session_in_db(
         &self,
+        account_epoch: u64,
         our_aci: &str,
         peer_sid: &str,
         device_id: u32,
@@ -7675,6 +7960,9 @@ impl SignalNet {
         let rmw_lock = self.peer_session_lock(&peer_norm);
         let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+        if self.current_account_epoch() != account_epoch {
+            return Err(core_err("Account changed before archiving session".into()));
+        }
         if let Some(raw) = db.load_session(our_aci, &peer_norm, device_id) {
             match SessionRecord::deserialize(&raw) {
                 Ok(mut rec) => {
@@ -7725,6 +8013,7 @@ impl SignalNet {
         target_sid: ServiceId,
         device_spec: DeviceSpecifier,
     ) -> Result<PreKeyFetchOutcome, CoreError> {
+        let fetch_epoch = self.current_account_epoch();
         let sid_str = normalize_service_id(&target_sid.service_id_string());
         for attempt in 0..2 {
             let uconn = self.get_unauth_conn().await?;
@@ -7736,60 +8025,85 @@ impl SignalNet {
                 .await;
             match res {
                 Ok((_identity_key, bundles)) => {
-                    let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
                     let local_dev =
                         DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
                     let local_addr = ProtocolAddress::new(normalize_service_id(&creds.aci), local_dev);
                     let mut rng = rand::rng();
                     let rmw_lock = self.peer_session_lock(&sid_str);
                     let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    for bundle in bundles {
-                        let Ok(dev_id) = bundle.device_id() else {
-                            continue;
-                        };
-                        if sid_str.eq_ignore_ascii_case(&creds.aci) && u32::from(dev_id) == creds.device_id {
-                            continue;
+                    let untrusted: Option<(u32, Option<Vec<u8>>, String)> = {
+                        let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                        if self.current_account_epoch() != fetch_epoch {
+                            return Err(core_err("Account changed during prekey fetch".into()));
                         }
-                        let addr = ProtocolAddress::new(sid_str.clone(), dev_id);
-                        let mut sess_s = store.clone();
-                        let mut id_s = store.clone();
-                        match poll_ready_now(process_prekey_bundle(
-                            &addr,
-                            &local_addr,
-                            &mut sess_s,
-                            &mut id_s,
-                            &bundle,
-                            SystemTime::now(),
-                            &mut rng,
-                        )) {
-                            Ok(()) => {}
-                            Err(SignalProtocolError::UntrustedIdentity(id_addr)) => {
-                                if let Ok(bundle_id) = bundle.identity_key() {
-                                    self.adopt_changed_identity_on_send(
-                                        creds,
-                                        &sid_str,
-                                        u32::from(dev_id),
-                                        &bundle_id.serialize(),
+                        let store =
+                            SignalDbStoreRef::for_aci_borrowed(&db, creds).map_err(core_err)?;
+                        let mut found_untrusted = None;
+                        for bundle in bundles {
+                            let Ok(dev_id) = bundle.device_id() else {
+                                continue;
+                            };
+                            if sid_str.eq_ignore_ascii_case(&creds.aci)
+                                && u32::from(dev_id) == creds.device_id
+                            {
+                                continue;
+                            }
+                            let addr = ProtocolAddress::new(sid_str.clone(), dev_id);
+                            let mut sess_s = store.clone();
+                            let mut id_s = store.clone();
+                            match poll_ready_now(process_prekey_bundle(
+                                &addr,
+                                &local_addr,
+                                &mut sess_s,
+                                &mut id_s,
+                                &bundle,
+                                SystemTime::now(),
+                                &mut rng,
+                            )) {
+                                Ok(()) => {}
+                                Err(SignalProtocolError::UntrustedIdentity(id_addr)) => {
+                                    let bbytes = bundle
+                                        .identity_key()
+                                        .ok()
+                                        .map(|k| k.serialize().to_vec());
+                                    found_untrusted =
+                                        Some((u32::from(dev_id), bbytes, id_addr.name().to_owned()));
+                                    break;
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "unauth process_prekey_bundle failed for device {}: {e}",
+                                        u32::from(dev_id)
                                     );
                                 }
-                                return Err(core_err(format!(
-                                    "UntrustedIdentity: safety number changed for {} — review safety number or retry shortly",
-                                    id_addr.name()
-                                )));
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "unauth process_prekey_bundle failed for device {}: {e}",
-                                    u32::from(dev_id)
-                                );
                             }
                         }
+                        found_untrusted
+                    };
+                    if let Some((dev_u32, bbytes, id_name)) = untrusted {
+                        if let Some(ref b) = bbytes {
+                            self.adopt_changed_identity_on_send(
+                                creds,
+                                fetch_epoch,
+                                &sid_str,
+                                dev_u32,
+                                b,
+                            );
+                        }
+                        return Err(core_err(format!(
+                            "UntrustedIdentity: safety number changed for {id_name} — review safety number or retry shortly"
+                        )));
                     }
                     return Ok(PreKeyFetchOutcome::Ok);
                 }
                 Err(RequestError::Other(GetPreKeysFailure::NotFound)) => {
                     if let DeviceSpecifier::Specific(dev) = device_spec {
-                        let _ = self.archive_session_in_db(&creds.aci, &sid_str, u32::from(dev));
+                        let _ = self.archive_session_in_db(
+                            fetch_epoch,
+                            &creds.aci,
+                            &sid_str,
+                            u32::from(dev),
+                        );
                     }
                     return Ok(PreKeyFetchOutcome::NotFound);
                 }
@@ -7814,9 +8128,10 @@ impl SignalNet {
         target_sid: ServiceId,
         mm: &MismatchedDeviceError,
     ) -> Result<(), CoreError> {
+        let reconcile_epoch = self.current_account_epoch();
         let sid_str = normalize_service_id(&target_sid.service_id_string());
         for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
-            self.archive_session_in_db(&creds.aci, &sid_str, u32::from(*dev))?;
+            self.archive_session_in_db(reconcile_epoch, &creds.aci, &sid_str, u32::from(*dev))?;
         }
         if mm.missing_devices.is_empty()
             && mm.stale_devices.is_empty()
@@ -9341,9 +9656,10 @@ impl SignalNet {
         target_sid: ServiceId,
         mm: MismatchedDeviceError,
     ) -> Result<(), CoreError> {
+        let reconcile_epoch = self.current_account_epoch();
         let sid_str = normalize_service_id(&target_sid.service_id_string());
         for dev in mm.extra_devices.iter().chain(mm.stale_devices.iter()) {
-            self.archive_session_in_db(&creds.aci, &sid_str, u32::from(*dev))?;
+            self.archive_session_in_db(reconcile_epoch, &creds.aci, &sid_str, u32::from(*dev))?;
         }
         if mm.missing_devices.is_empty()
             && mm.stale_devices.is_empty()
@@ -9369,6 +9685,7 @@ impl SignalNet {
         target_sid: ServiceId,
         device_spec: &str,
     ) -> Result<(), CoreError> {
+        let fetch_epoch = self.current_account_epoch();
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PreKeyResp {
@@ -9423,7 +9740,7 @@ impl SignalNet {
             // Device was unlinked on the peer's account — archive its local session while preserving
             // historical receiving ratchets so future sends don't repeatedly hit 404.
             if let Ok(dev_id) = device_spec.parse::<u32>() {
-                let _ = self.archive_session_in_db(&creds.aci, &sid_str, dev_id);
+                let _ = self.archive_session_in_db(fetch_epoch, &creds.aci, &sid_str, dev_id);
             }
             return Err(core_err("Prekey bundle not found (HTTP 404)".into()));
         }
@@ -9443,84 +9760,96 @@ impl SignalNet {
         let identity_key = IdentityKey::try_from(id_bytes.as_slice())
             .map_err(|e| core_err(format!("invalid identity_key: {e}")))?;
 
-        let store = SignalDbStore::for_aci(Arc::clone(&self.db), creds).map_err(core_err)?;
         let local_dev = DeviceId::try_from(creds.device_id as u8).unwrap_or(DeviceId::new(1).unwrap());
         let local_addr = ProtocolAddress::new(normalize_service_id(&creds.aci), local_dev);
         let mut rng = rand::rng();
 
         let rmw_lock = self.peer_session_lock(&sid_str);
         let _rmw_guard = rmw_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for dev in parsed.devices {
-            if sid_str.eq_ignore_ascii_case(&creds.aci) && dev.device_id == creds.device_id {
-                continue;
+        let untrusted: Option<(u32, String)> = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != fetch_epoch {
+                return Err(core_err("Account changed during prekey fetch".into()));
             }
-            let Ok(device_id) = DeviceId::try_from(dev.device_id as u8) else {
-                continue;
-            };
-            let spk_pub_b = B64.decode(dev.signed_pre_key.public_key.trim()).ok();
-            let spk_sig = B64.decode(dev.signed_pre_key.signature.trim()).ok();
-            let (Some(spk_pub_b), Some(spk_sig)) = (spk_pub_b, spk_sig) else {
-                continue;
-            };
-            let Ok(spk_pub) = PublicKey::deserialize(&spk_pub_b) else {
-                continue;
-            };
-            let pre_key = dev.pre_key.and_then(|pk| {
-                let b = B64.decode(pk.public_key.trim()).ok()?;
-                let pubk = PublicKey::deserialize(&b).ok()?;
-                Some((PreKeyId::from(pk.key_id), pubk))
-            });
-            let Some(pq) = dev.pq_pre_key else {
-                continue;
-            };
-            let Ok(pq_pub_b) = B64.decode(pq.public_key.trim()) else { continue };
-            let Ok(pq_sig) = B64.decode(pq.signature.trim()) else { continue };
-            let Ok(pq_pub) = kem::PublicKey::deserialize(&pq_pub_b) else { continue };
-
-            let Ok(bundle) = PreKeyBundle::new(
-                dev.registration_id,
-                device_id,
-                pre_key,
-                SignedPreKeyId::from(dev.signed_pre_key.key_id),
-                spk_pub,
-                spk_sig,
-                libsignal_protocol::KyberPreKeyId::from(pq.key_id),
-                pq_pub,
-                pq_sig,
-                identity_key,
-            ) else {
-                continue;
-            };
-
-            let addr = ProtocolAddress::new(sid_str.clone(), device_id);
-            let mut sess_s = store.clone();
-            let mut id_s = store.clone();
-            match poll_ready_now(process_prekey_bundle(
-                &addr,
-                &local_addr,
-                &mut sess_s,
-                &mut id_s,
-                &bundle,
-                SystemTime::now(),
-                &mut rng,
-            )) {
-                Ok(()) => {}
-                Err(SignalProtocolError::UntrustedIdentity(id_addr)) => {
-                    self.adopt_changed_identity_on_send(
-                        creds,
-                        &sid_str,
-                        dev.device_id,
-                        &identity_key.serialize(),
-                    );
-                    return Err(core_err(format!(
-                        "UntrustedIdentity: safety number changed for {} — review safety number or retry shortly",
-                        id_addr.name()
-                    )));
+            let store = SignalDbStoreRef::for_aci_borrowed(&db, creds).map_err(core_err)?;
+            let mut found_untrusted = None;
+            for dev in parsed.devices {
+                if sid_str.eq_ignore_ascii_case(&creds.aci) && dev.device_id == creds.device_id {
+                    continue;
                 }
-                Err(e) => {
-                    log::warn!("process_prekey_bundle failed for device {}: {e}", dev.device_id);
+                let Ok(device_id) = DeviceId::try_from(dev.device_id as u8) else {
+                    continue;
+                };
+                let spk_pub_b = B64.decode(dev.signed_pre_key.public_key.trim()).ok();
+                let spk_sig = B64.decode(dev.signed_pre_key.signature.trim()).ok();
+                let (Some(spk_pub_b), Some(spk_sig)) = (spk_pub_b, spk_sig) else {
+                    continue;
+                };
+                let Ok(spk_pub) = PublicKey::deserialize(&spk_pub_b) else {
+                    continue;
+                };
+                let pre_key = dev.pre_key.and_then(|pk| {
+                    let b = B64.decode(pk.public_key.trim()).ok()?;
+                    let pubk = PublicKey::deserialize(&b).ok()?;
+                    Some((PreKeyId::from(pk.key_id), pubk))
+                });
+                let Some(pq) = dev.pq_pre_key else {
+                    continue;
+                };
+                let Ok(pq_pub_b) = B64.decode(pq.public_key.trim()) else { continue };
+                let Ok(pq_sig) = B64.decode(pq.signature.trim()) else { continue };
+                let Ok(pq_pub) = kem::PublicKey::deserialize(&pq_pub_b) else { continue };
+
+                let Ok(bundle) = PreKeyBundle::new(
+                    dev.registration_id,
+                    device_id,
+                    pre_key,
+                    SignedPreKeyId::from(dev.signed_pre_key.key_id),
+                    spk_pub,
+                    spk_sig,
+                    libsignal_protocol::KyberPreKeyId::from(pq.key_id),
+                    pq_pub,
+                    pq_sig,
+                    identity_key,
+                ) else {
+                    continue;
+                };
+
+                let addr = ProtocolAddress::new(sid_str.clone(), device_id);
+                let mut sess_s = store.clone();
+                let mut id_s = store.clone();
+                match poll_ready_now(process_prekey_bundle(
+                    &addr,
+                    &local_addr,
+                    &mut sess_s,
+                    &mut id_s,
+                    &bundle,
+                    SystemTime::now(),
+                    &mut rng,
+                )) {
+                    Ok(()) => {}
+                    Err(SignalProtocolError::UntrustedIdentity(id_addr)) => {
+                        found_untrusted = Some((dev.device_id, id_addr.name().to_owned()));
+                        break;
+                    }
+                    Err(e) => {
+                        log::warn!("process_prekey_bundle failed for device {}: {e}", dev.device_id);
+                    }
                 }
             }
+            found_untrusted
+        };
+        if let Some((dev_id, id_name)) = untrusted {
+            self.adopt_changed_identity_on_send(
+                creds,
+                fetch_epoch,
+                &sid_str,
+                dev_id,
+                &identity_key.serialize(),
+            );
+            return Err(core_err(format!(
+                "UntrustedIdentity: safety number changed for {id_name} — review safety number or retry shortly"
+            )));
         }
         Ok(())
     }
@@ -9528,6 +9857,7 @@ impl SignalNet {
     /// Adopt a peer's newly learned identity key discovered from a server PreKeyBundle during an
     /// outbound send (matching Desktop `ts/services/profiles.preload.ts:711,965-990`):
     /// - Never overwrites our own identity key.
+    /// - Fenced on `account_epoch` under `self.db.lock()` so stale sends never poison a relinked profile.
     /// - Saves the new key (marking previously verified peers `UNVERIFIED (2)` so the user can
     ///   inspect & approve the new safety number; keeping never-verified peers `DEFAULT (0)` with
     ///   the 5-second non-blocking approval window so retries succeed automatically!).
@@ -9536,6 +9866,7 @@ impl SignalNet {
     fn adopt_changed_identity_on_send(
         &self,
         creds: &AccountCredentials,
+        account_epoch: u64,
         peer_sid: &str,
         device_id: u32,
         new_pub_bytes: &[u8],
@@ -9551,6 +9882,9 @@ impl SignalNet {
         }
         let (kc_msgs, updated_convos) = {
             let Ok(db) = self.db.lock() else { return };
+            if self.current_account_epoch() != account_epoch {
+                return;
+            }
             let existing = db.load_identity_key(&norm);
             if existing.as_ref().is_some_and(|r| r.public_key == new_pub_bytes) {
                 return;
@@ -9632,6 +9966,7 @@ impl SignalNet {
     }
 
     pub async fn download_attachment(&self, rec: &AttachmentRecord) -> Result<Vec<u8>, CoreError> {
+        let dl_epoch = self.current_account_epoch();
         let cdn_key = rec
             .cdn_key
             .as_deref()
@@ -9673,22 +10008,57 @@ impl SignalNet {
         let plain = decrypt_attachment_v2(&ct, &keys, digest.as_deref(), expected_size)
             .map_err(|e| core_err(format!("decrypt CDN attachment: {e}")))?;
 
-        // Persist encrypted copy locally in attachments.noindex/ so future opens are instant.
-        if let Ok(db) = self.db.lock() {
-            let att_root = db.profile_dir().join("attachments.noindex");
-            if let Ok((rel, local_key, pt_hash)) = write_local_attachment(&att_root, &plain) {
-                let _ = db.update_attachment_local(
-                    &rec.message_id,
-                    rec.index,
-                    rec.order_in_message,
-                    &rel,
-                    &local_key,
-                    &pt_hash,
-                    plain.len() as u64,
-                );
-                if let Ok(Some(updated)) = db.get_message_by_id(&rec.message_id) {
-                    (self.on_event)(CoreEvent::MessageUpdated(updated));
+        // Atomically verify the message is still alive (not deleted/erased/expired) and account
+        // epoch unchanged before persisting the encrypted copy in attachments.noindex/.
+        // If a concurrent deletion/expiry won the race during disk write, unlink the blob immediately!
+        let att_root = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != dl_epoch
+                || !db.is_message_alive_for_media(&rec.message_id, now_ms())
+            {
+                return Err(core_err(
+                    "Attachment message was deleted, erased, or expired".into(),
+                ));
+            }
+            if db.is_read_only() {
+                return Ok(plain);
+            }
+            db.profile_dir().join("attachments.noindex")
+        };
+
+        if let Ok((rel, local_key, pt_hash)) = write_local_attachment(&att_root, &plain) {
+            let committed = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                if self.current_account_epoch() != dl_epoch {
+                    Ok(false)
+                } else {
+                    let res = db.update_attachment_local(
+                        &rec.message_id,
+                        rec.index,
+                        rec.order_in_message,
+                        &rel,
+                        &local_key,
+                        &pt_hash,
+                        plain.len() as u64,
+                    );
+                    if matches!(res, Ok(true))
+                        && let Ok(Some(updated)) = db.get_message_by_id(&rec.message_id)
+                    {
+                        (self.on_event)(CoreEvent::MessageUpdated(updated));
+                    }
+                    res
                 }
+            };
+            if !matches!(committed, Ok(true)) {
+                if let Some(full) = crate::crypto::safe_join_inside(&att_root, &rel) {
+                    let _ = fs::remove_file(full);
+                }
+                if let Err(e) = committed {
+                    return Err(e);
+                }
+                return Err(core_err(
+                    "Attachment message was deleted, erased, or expired during download".into(),
+                ));
             }
         }
         Ok(plain)
@@ -9987,24 +10357,18 @@ impl SignalNet {
         emit_step("Confirming linked device with Signal…");
         let req_bytes = serde_json::to_vec(&req_json)
             .map_err(|e| core_err(format!("Serialize link request JSON: {e}")))?;
-        let put_fut = self
+        // Do NOT race `cancel_rx` once `PUT /v1/devices/link` has started: if Signal registers the
+        // linked device on the server, we MUST read the response and persist credentials/prekeys
+        // so the primary never ends up with an orphaned unusable linked device!
+        let resp = self
             .http
             .put("https://chat.signal.org/v1/devices/link")
             .basic_auth(&prov.aci, Some(&new_password))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(req_bytes)
-            .send();
-        let resp = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return Ok(false);
-                }
-                return Ok(false);
-            }
-            res = put_fut => res
-                .map_err(|e| core_err(format!("PUT /v1/devices/link failed: {}", format_reqwest_error_safe(e))))?,
-        };
+            .send()
+            .await
+            .map_err(|e| core_err(format!("PUT /v1/devices/link failed: {}", format_reqwest_error_safe(e))))?;
 
         let status = resp.status();
         let body_bytes = resp
@@ -10057,6 +10421,7 @@ impl SignalNet {
         // no-ops even with zero receivers!), clear active `creds`, tear down any pre-existing socket,
         // and clear per-account caches BEFORE wiping/persisting account B!
         let _prekey_guard = self.prekey_upload_lock.lock().await;
+        let prev_creds = self.creds.read().await.clone();
         {
             let prep_epoch = self.current_account_epoch() + 1;
             *self.creds.write().await = None;
@@ -10080,7 +10445,7 @@ impl SignalNet {
         }
 
         emit_step("Saving encrypted account keys to SQLCipher…");
-        {
+        let persist_res: Result<(), CoreError> = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             provisioning::persist_linked_account(
                 &db,
@@ -10092,6 +10457,15 @@ impl SignalNet {
             if let Ok(convos) = db.list_conversations() {
                 (self.on_event)(CoreEvent::ConversationsUpdated(convos));
             }
+            Ok(())
+        };
+        if let Err(e) = persist_res {
+            // Rollback failed persist cleanly so previous in-memory credentials are not left `None`!
+            *self.creds.write().await = prev_creds;
+            let restore_epoch = self.current_account_epoch() + 1;
+            let _ = self.epoch_tx.send_replace(restore_epoch);
+            self.creds_notify.notify_waiters();
+            return Err(e);
         }
 
         // Now publish the new credentials and advance to `target_epoch` so the receive loop
@@ -10238,6 +10612,284 @@ impl SignalNet {
             let _ = tx.send(true);
         }
     }
+}
+
+/// Validate a Signal view-once ("tap-to-view") message payload (matching Signal-Desktop
+/// `ts/util/isValidTapToView.std.ts:7-39`): empty body, exactly 1 image/video attachment,
+/// and no quote, sticker, contact share, or link preview.
+fn is_valid_tap_to_view_json(msg: &Value) -> bool {
+    if msg
+        .get("body")
+        .and_then(Value::as_str)
+        .is_some_and(|b| !b.is_empty())
+    {
+        return false;
+    }
+    let Some(atts) = msg.get("attachments").and_then(Value::as_array) else {
+        return false;
+    };
+    if atts.len() != 1 {
+        return false;
+    }
+    let ct = atts[0]
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !(ct.starts_with("image/") || ct.starts_with("video/")) {
+        return false;
+    }
+    if msg.get("quote").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    if msg.get("sticker").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    if msg
+        .get("contact")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return false;
+    }
+    if msg
+        .get("preview")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return false;
+    }
+    true
+}
+
+/// Apply a verified incoming or linked-device `EditMessage` onto an existing message row inside
+/// an active DB lock/savepoint (shared by live `handle_edit_message` and atomic early-edit replay).
+/// Hydrates attachments from Desktop's normalized `message_attachments` table so Desktop-created
+/// media captions preserve attachments and Desktop-created voice notes are properly rejected.
+#[allow(clippy::too_many_arguments)]
+fn apply_edit_to_existing_message(
+    db: &SignalDb,
+    creds: &AccountCredentials,
+    cid: &str,
+    mid: &str,
+    source_sid: Option<&str>,
+    dm: DataMessage,
+    target_ts: u64,
+    edit_ts: u64,
+    server_ts: u64,
+    is_outgoing_sync: bool,
+) -> Result<Option<WireMessage>, CoreError> {
+    let Some(mut msg) = db.get_message_raw(mid) else {
+        return Ok(None);
+    };
+    let is_outgoing_msg = msg.get("type").and_then(Value::as_str) == Some("outgoing");
+    if is_outgoing_sync {
+        if !is_outgoing_msg {
+            return Ok(None);
+        }
+    } else {
+        if is_outgoing_msg {
+            return Ok(None);
+        }
+        let orig_sender = msg
+            .get("sourceServiceId")
+            .and_then(Value::as_str)
+            .map(normalize_service_id);
+        let edit_sender = source_sid.map(normalize_service_id);
+        if orig_sender.is_none() || orig_sender != edit_sender {
+            return Ok(None);
+        }
+    }
+
+    // Never edit erased/deleted, view-once, contact-share, or voice-note messages.
+    if msg
+        .get("deletedForEveryone")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || msg.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+        || crate::db::is_view_once_message_json(&msg)
+    {
+        return Ok(None);
+    }
+    if msg
+        .get("contact")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Ok(None);
+    }
+    let hydrated_atts = db.load_message_attachments_json(mid, &msg);
+    let is_voice_note = hydrated_atts
+        .iter()
+        .any(|a| (a.get("flags").and_then(Value::as_u64).unwrap_or(0) & 1) != 0);
+    if is_voice_note {
+        return Ok(None);
+    }
+
+    let orig_ts = msg
+        .get("sent_at")
+        .or_else(|| msg.get("timestamp"))
+        .and_then(Value::as_u64)
+        .unwrap_or(target_ts);
+    let orig_server_ts = msg
+        .get("serverTimestamp")
+        .and_then(Value::as_u64)
+        .filter(|&t| t > 0)
+        .unwrap_or(orig_ts);
+    let eff_edit_ts = if edit_ts > 0 { edit_ts } else { now_ms() };
+    let eff_server_ts = if server_ts > 0 { server_ts } else { eff_edit_ts };
+    let is_nts = db.get_conversation_raw(cid).is_some_and(|c| {
+        c.get("type").and_then(Value::as_str) != Some("group")
+            && extract_recipients(&c, &creds.aci)
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&creds.aci))
+    });
+    const RECEIVE_EDIT_MAX_AGE_MS: u64 = 48 * 3600 * 1000;
+    if !is_nts
+        && orig_server_ts > 0
+        && eff_server_ts > orig_server_ts
+        && (eff_server_ts - orig_server_ts) > RECEIVE_EDIT_MAX_AGE_MS
+    {
+        log::warn!("Rejecting incoming EditMessage older than 48h window for message {mid}");
+        return Ok(None);
+    }
+
+    let existing_history: Vec<Value> = msg
+        .get("editHistory")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if existing_history
+        .iter()
+        .any(|h| h.get("timestamp").and_then(Value::as_u64) == Some(eff_edit_ts))
+    {
+        return Ok(None);
+    }
+    if !is_nts && existing_history.len().saturating_sub(1) >= 10 {
+        log::warn!("Rejecting incoming EditMessage exceeding 10-edit limit for message {mid}");
+        return Ok(None);
+    }
+
+    let orig_atts = Value::Array(hydrated_atts);
+    let orig_recv = msg.get("received_at").and_then(Value::as_u64).unwrap_or(orig_ts);
+    let orig_recv_ms = msg
+        .get("received_at_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(orig_recv);
+
+    let mut history: Vec<Value> = if !existing_history.is_empty() {
+        existing_history
+    } else {
+        let mut orig_entry = json!({
+            "attachments": orig_atts.clone(),
+            "body": msg.get("body").cloned().unwrap_or_else(|| json!("")),
+            "bodyRanges": msg.get("bodyRanges").cloned().unwrap_or_else(|| json!([])),
+            "preview": msg.get("preview").cloned().unwrap_or_else(|| json!([])),
+            "timestamp": orig_ts,
+            "received_at": orig_recv,
+            "received_at_ms": orig_recv_ms,
+            "serverTimestamp": msg.get("serverTimestamp").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(q) = msg.get("quote").cloned()
+            && !q.is_null()
+        {
+            orig_entry["quote"] = q;
+        }
+        vec![orig_entry]
+    };
+
+    let new_body = dm.body.unwrap_or_default();
+    let new_ranges = Value::Array(proto_body_ranges_to_json(&dm.body_ranges));
+    let new_preview = Value::Array(
+        dm.preview
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "url": p.url.unwrap_or_default(),
+                    "title": p.title,
+                    "description": p.description,
+                })
+            })
+            .collect(),
+    );
+    let new_quote = dm.quote.map(|q| {
+        let qa = extract_service_id(q.author_aci.as_deref(), q.author_aci_binary.as_deref());
+        json!({
+            "id": q.id.unwrap_or(0),
+            "authorAci": qa,
+            "text": q.text.unwrap_or_default(),
+            "attachments": [],
+        })
+    });
+    let recv_now = now_ms();
+    let mut edited_rev = json!({
+        "attachments": orig_atts,
+        "body": new_body,
+        "bodyRanges": new_ranges,
+        "preview": new_preview,
+        "timestamp": eff_edit_ts,
+        "received_at": recv_now,
+        "received_at_ms": recv_now,
+        "serverTimestamp": eff_server_ts,
+    });
+    if let Some(q) = new_quote {
+        edited_rev["quote"] = q;
+    }
+
+    history.push(edited_rev);
+    history.sort_by(|a, b| {
+        let ta = a.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        let tb = b.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+
+    if let Some(latest) = history.first().cloned()
+        && let Some(obj) = msg.as_object_mut()
+    {
+        let latest_ts = latest
+            .get("timestamp")
+            .and_then(Value::as_u64)
+            .unwrap_or(eff_edit_ts);
+        let latest_recv = latest
+            .get("received_at")
+            .and_then(Value::as_u64)
+            .unwrap_or(recv_now);
+        let latest_recv_ms = latest
+            .get("received_at_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(latest_recv);
+        obj.insert(
+            "body".into(),
+            latest.get("body").cloned().unwrap_or_else(|| json!("")),
+        );
+        obj.insert(
+            "bodyRanges".into(),
+            latest
+                .get("bodyRanges")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        );
+        obj.insert(
+            "preview".into(),
+            latest.get("preview").cloned().unwrap_or_else(|| json!([])),
+        );
+        if let Some(q) = latest.get("quote").cloned()
+            && !q.is_null()
+        {
+            obj.insert("quote".into(), q);
+        } else {
+            obj.remove("quote");
+        }
+        obj.insert("editHistory".into(), Value::Array(history));
+        obj.insert("editMessageTimestamp".into(), json!(latest_ts));
+        obj.insert("editMessageReceivedAt".into(), json!(latest_recv));
+        obj.insert("editMessageReceivedAtMs".into(), json!(latest_recv_ms));
+    }
+
+    let updated = db.update_message_json(mid, &msg, false)?;
+    // Match Signal-Desktop: insert ONE row per edit using `conversationId`, propagating errors!
+    let read_status = if is_outgoing_sync { 0 } else { 1 };
+    db.record_edited_message_row(mid, cid, eff_edit_ts, read_status)?;
+    Ok(Some(updated))
 }
 
 /// Poll a `libsignal-protocol` async future synchronously.
@@ -11779,8 +12431,16 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            net.handle_sync_message(&creds, epoch, pcn_sync, now + 4000, None, Some(new_pni))
-                .await
+            net.handle_sync_message(
+                &creds,
+                epoch,
+                pcn_sync,
+                now + 4000,
+                now + 4000,
+                None,
+                Some(new_pni)
+            )
+            .await
         );
         let updated_creds = net.creds.read().await.clone().unwrap();
         assert_eq!(updated_creds.pni.as_deref(), Some(new_pni));
@@ -11799,6 +12459,281 @@ mod tests {
             assert!(
                 db.load_kyber_pre_key(new_pni, 9).is_some_and(|(_, lr)| lr),
                 "new PNI last-resort Kyber key must be installed on PniChangeNumber"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn round6_regression_delete_viewonce_no_deadlock_early_edit_and_pni_privacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let hex_key = aizu_keyring::os_crypt::SecretHexKey::parse("66".repeat(32)).unwrap();
+        let our_aci = "66666666-6666-6666-6666-666666666666";
+        let old_pni = "PNI:66666666-aaaa-6666-6666-666666666666";
+        let new_pni = "PNI:66666666-bbbb-6666-6666-666666666666";
+        let alice = "77777777-7777-7777-7777-777777777777";
+        let kp_aci = IdentityKeyPair::generate(&mut rand::rng());
+        let kp_old_pni = IdentityKeyPair::generate(&mut rand::rng());
+        let creds = AccountCredentials {
+            aci: our_aci.to_owned(),
+            device_id: 2,
+            pni: Some(old_pni.to_owned()),
+            e164: Some("+15551110000".into()),
+            password: "pw".into(),
+            profile_key: None,
+            aci_identity_pub: kp_aci.public_key().serialize().to_vec(),
+            aci_identity_priv: kp_aci.private_key().serialize().to_vec(),
+            aci_registration_id: 1001,
+            pni_identity_pub: Some(kp_old_pni.public_key().serialize().to_vec()),
+            pni_identity_priv: Some(kp_old_pni.private_key().serialize().to_vec()),
+            pni_registration_id: Some(2002),
+            sender_certificate: None,
+        };
+        let db = SignalDb::open(dir.path(), &hex_key).unwrap();
+        db.save_account_credentials(&creds).unwrap();
+        let alice_cid = db.ensure_direct_conversation(alice, None).unwrap();
+        // Enable shareMyPhoneNumber + set expireTimerVersion = 5 in SQL column!
+        {
+            let mut raw = db.get_conversation_raw(&alice_cid).unwrap();
+            raw["shareMyPhoneNumber"] = json!(true);
+            raw["expireTimer"] = json!(3600);
+            raw["expireTimerVersion"] = json!(5);
+            db.upsert_conversation_raw(&alice_cid, &raw).unwrap();
+            let hydrated = db.get_conversation_raw(&alice_cid).unwrap();
+            assert_eq!(hydrated.get("expireTimerVersion").and_then(Value::as_u64), Some(5));
+        }
+        let db_arc = Arc::new(Mutex::new(db));
+        let net = SignalNet::new(Arc::clone(&db_arc), Some(creds.clone()), Arc::new(|_| {}));
+        let epoch = net.current_account_epoch();
+        let now = now_ms();
+
+        // 1. Out-of-order Edit arrives BEFORE original message -> buffered & applied atomically!
+        let orig_ts = now;
+        let edit_ts = now + 1000;
+        assert!(net.handle_edit_message(
+            &creds,
+            epoch,
+            Some(alice),
+            DataMessage {
+                body: Some("edited before original".into()),
+                timestamp: Some(edit_ts),
+                ..Default::default()
+            },
+            orig_ts,
+            edit_ts,
+            edit_ts,
+            false,
+            None,
+        ));
+        assert!(
+            net.handle_data_message(
+                &creds,
+                epoch,
+                DataMessage {
+                    body: Some("original text".into()),
+                    timestamp: Some(orig_ts),
+                    // Stale lower expireTimerVersion (2 < 5) must NOT downgrade timer!
+                    expire_timer: Some(0),
+                    expire_timer_version: Some(2),
+                    ..Default::default()
+                },
+                Some(alice),
+                1,
+                orig_ts,
+                orig_ts,
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .await
+        );
+        let edited_mid = {
+            let db = db_arc.lock().unwrap();
+            let c = db.get_conversation_raw(&alice_cid).unwrap();
+            assert_eq!(c.get("expireTimer").and_then(Value::as_u64), Some(3600), "stale timer v2 must not overwrite v5");
+            assert_eq!(c.get("expireTimerVersion").and_then(Value::as_u64), Some(5));
+            let mid = db
+                .find_message_id_for_edit_target(&alice_cid, edit_ts, Some(alice), false)
+                .expect("early edit must have been applied on arrival");
+            let m = db.get_message_raw(&mid).unwrap();
+            assert_eq!(m.get("body").and_then(Value::as_str), Some("edited before original"));
+            mid
+        };
+
+        // 2. Incoming delete-for-everyone targeting the EDIT revision timestamp (`edit_ts`)
+        //    MUST NOT deadlock on `purge_sent_content_with_db` AND must erase the edited message!
+        assert!(
+            net.handle_data_message(
+                &creds,
+                epoch,
+                DataMessage {
+                    delete: Some(signalservice::data_message::Delete {
+                        target_sent_timestamp: Some(edit_ts),
+                    }),
+                    ..Default::default()
+                },
+                Some(alice),
+                1,
+                edit_ts + 500,
+                edit_ts + 500,
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .await
+        );
+        {
+            let db = db_arc.lock().unwrap();
+            let m = db.get_message_raw(&edited_mid).unwrap();
+            assert_eq!(
+                m.get("deletedForEveryone").and_then(Value::as_bool),
+                Some(true),
+                "delete targeting edit_ts must resolve and erase without deadlocking"
+            );
+            assert!(
+                m.get("body").and_then(Value::as_str).unwrap_or("").is_empty(),
+                "deleted message body must be cleared"
+            );
+        }
+
+        // 3. Body-bearing view-once message is invalid tap-to-view and erased immediately on receive!
+        let bad_vo_ts = now + 2000;
+        assert!(
+            net.handle_data_message(
+                &creds,
+                epoch,
+                DataMessage {
+                    body: Some("leaked view-once text".into()),
+                    is_view_once: Some(true),
+                    timestamp: Some(bad_vo_ts),
+                    ..Default::default()
+                },
+                Some(alice),
+                1,
+                bad_vo_ts,
+                bad_vo_ts,
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .await
+        );
+        {
+            let db = db_arc.lock().unwrap();
+            let (mid, _) = db.find_message_by_sender_and_sent_at(alice, bad_vo_ts).unwrap();
+            let m = db.get_message_raw(&mid).unwrap();
+            assert_eq!(m.get("isErased").and_then(Value::as_bool), Some(true));
+            assert!(
+                m.get("body").and_then(Value::as_str).unwrap_or("").is_empty(),
+                "erased view-once body must be cleared"
+            );
+        }
+
+        // 4. Valid view-once message followed by SyncMessage::ViewOnceOpen MUST NOT deadlock!
+        let good_vo_ts = now + 3000;
+        assert!(
+            net.handle_data_message(
+                &creds,
+                epoch,
+                DataMessage {
+                    is_view_once: Some(true),
+                    attachments: vec![AttachmentPointer {
+                        content_type: Some("image/jpeg".into()),
+                        size: Some(42),
+                        cdn_number: Some(2),
+                        attachment_identifier: Some(
+                            signalservice::attachment_pointer::AttachmentIdentifier::CdnKey("vo-key".into()),
+                        ),
+                        ..Default::default()
+                    }],
+                    timestamp: Some(good_vo_ts),
+                    ..Default::default()
+                },
+                Some(alice),
+                1,
+                good_vo_ts,
+                good_vo_ts,
+                None,
+                false,
+                None,
+                false,
+                None,
+            )
+            .await
+        );
+        let vo_open_sync = signalservice::SyncMessage {
+            content: Some(signalservice::sync_message::Content::ViewOnceOpen(
+                signalservice::sync_message::ViewOnceOpen {
+                    sender_aci: Some(alice.to_owned()),
+                    timestamp: Some(good_vo_ts),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(
+            net.handle_sync_message(&creds, epoch, vo_open_sync, good_vo_ts + 50, good_vo_ts + 100, None, None)
+                .await
+        );
+        {
+            let db = db_arc.lock().unwrap();
+            let (mid, _) = db.find_message_by_sender_and_sent_at(alice, good_vo_ts).unwrap();
+            let m = db.get_message_raw(&mid).unwrap();
+            assert_eq!(m.get("isErased").and_then(Value::as_bool), Some(true));
+        }
+
+        // 5. PniChangeNumber clears shareMyPhoneNumber on peer conversations!
+        let kp_new_pni = IdentityKeyPair::generate(&mut rand::rng());
+        let spk_pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+        let spk_sig = kp_new_pni
+            .private_key()
+            .calculate_signature(&spk_pair.public_key.serialize(), &mut rand::rng())
+            .unwrap();
+        let spk_rec = SignedPreKeyRecord::new(
+            SignedPreKeyId::from(11),
+            Timestamp::from_epoch_millis(now),
+            &spk_pair,
+            &spk_sig,
+        );
+        let pcn_sync = signalservice::SyncMessage {
+            content: Some(signalservice::sync_message::Content::PniChangeNumber(
+                signalservice::sync_message::PniChangeNumber {
+                    identity_key_pair: Some(kp_new_pni.serialize().to_vec()),
+                    signed_pre_key: Some(spk_rec.serialize().unwrap()),
+                    last_resort_kyber_pre_key: None,
+                    registration_id: Some(4004),
+                    new_e164: Some("+15552223333".into()),
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(
+            net.handle_sync_message(&creds, epoch, pcn_sync, now + 4000, now + 4000, None, Some(new_pni))
+                .await
+        );
+        {
+            let db = db_arc.lock().unwrap();
+            let c = db.get_conversation_raw(&alice_cid).unwrap();
+            assert_ne!(
+                c.get("shareMyPhoneNumber").and_then(Value::as_bool),
+                Some(true),
+                "PniChangeNumber must clear shareMyPhoneNumber across all peer conversations"
+            );
+        }
+
+        // 6. close_clean() sets SQLite query_only=ON BEFORE releasing writer lock!
+        {
+            let mut db = db_arc.lock().unwrap();
+            db.close_clean();
+            assert!(db.is_read_only(), "close_clean must mark DB read-only");
+            assert!(
+                db.set_setting_bool("after_close_test", true).is_err(),
+                "writes after close_clean must fail"
             );
         }
     }

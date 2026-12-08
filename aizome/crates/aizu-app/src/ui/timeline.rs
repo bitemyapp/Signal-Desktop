@@ -652,7 +652,10 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
         row![aligned, spacer()].padding([top_pad, 48.0, 1.0, 0.0]).width(Fill).into()
     };
 
-    context_menu(row_el, build_message_context_menu(msg))
+    let is_note_to_self = state
+        .active_conversation()
+        .is_some_and(|c| c.is_note_to_self);
+    context_menu(row_el, build_message_context_menu(msg, is_note_to_self))
         .key(format!("msg-{}", msg.id))
         .id(format!("msg-{}", msg.id))
         .into()
@@ -959,7 +962,14 @@ fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> 
     }
 }
 
-fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
+fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<Msg> {
+    const SEND_EDIT_DELETE_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let within_24h = msg.timestamp > 0 && now_ms.saturating_sub(msg.timestamp) <= SEND_EDIT_DELETE_MAX_AGE_MS;
+
     let mut items = Vec::new();
     let quick: Vec<MenuItem<Msg>> = QUICK_REACTIONS
         .iter()
@@ -981,7 +991,12 @@ fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
     if !msg.body.is_empty() {
         items.push(MenuItem::new("Copy Text", Msg::CopyMessageText(msg.body.clone())));
     }
-    if msg.is_outgoing() && !msg.is_deleted {
+    if msg.is_outgoing()
+        && !msg.is_deleted
+        && !msg.is_view_once
+        && !msg.body.is_empty()
+        && (is_note_to_self || within_24h)
+    {
         items.push(MenuItem::new("Edit Message", Msg::StartEdit(msg.id.clone())));
     }
     if msg.status == Some(MessageStatus::Error) {
@@ -1002,7 +1017,7 @@ fn build_message_context_menu(msg: &WireMessage) -> Menu<Msg> {
         "Delete Message…",
         Msg::RequestDeleteMessage {
             message_id: msg.id.clone(),
-            can_delete_for_everyone: msg.is_outgoing() && !msg.is_deleted,
+            can_delete_for_everyone: msg.is_outgoing() && !msg.is_deleted && !is_note_to_self && within_24h,
         },
     ));
     Menu::new("Message").items(items)

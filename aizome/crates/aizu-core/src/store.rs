@@ -31,6 +31,10 @@ enum DbHandle<'a> {
 pub struct SignalDbStoreRef<'a> {
     db: DbHandle<'a>,
     our_service_id: String,
+    our_aci: String,
+    our_aci_pub: Vec<u8>,
+    our_pni: Option<String>,
+    our_pni_pub: Option<Vec<u8>>,
     identity_pair: IdentityKeyPair,
     registration_id: u32,
     /// Set to `true` whenever a SQLite / DB storage failure occurred during a store trait call so
@@ -46,7 +50,14 @@ pub type SignalDbStore = SignalDbStoreRef<'static>;
 
 impl SignalDbStoreRef<'static> {
     pub fn for_aci(db: Arc<Mutex<SignalDb>>, creds: &AccountCredentials) -> Result<Self, String> {
-        Self::build(DbHandle::Locked(db), &creds.aci, &creds.aci_identity_pub, &creds.aci_identity_priv, creds.aci_registration_id)
+        Self::build(
+            DbHandle::Locked(db),
+            &creds.aci,
+            &creds.aci_identity_pub,
+            &creds.aci_identity_priv,
+            creds.aci_registration_id,
+            creds,
+        )
     }
 
     pub fn for_pni(db: Arc<Mutex<SignalDb>>, creds: &AccountCredentials) -> Option<Result<Self, String>> {
@@ -54,13 +65,27 @@ impl SignalDbStoreRef<'static> {
         let pub_bytes = creds.pni_identity_pub.as_ref()?;
         let priv_bytes = creds.pni_identity_priv.as_ref()?;
         let reg_id = creds.pni_registration_id?;
-        Some(Self::build(DbHandle::Locked(db), pni, pub_bytes, priv_bytes, reg_id))
+        Some(Self::build(
+            DbHandle::Locked(db),
+            pni,
+            pub_bytes,
+            priv_bytes,
+            reg_id,
+            creds,
+        ))
     }
 }
 
 impl<'a> SignalDbStoreRef<'a> {
     pub fn for_aci_borrowed(db: &'a SignalDb, creds: &AccountCredentials) -> Result<Self, String> {
-        Self::build(DbHandle::Borrowed(db), &creds.aci, &creds.aci_identity_pub, &creds.aci_identity_priv, creds.aci_registration_id)
+        Self::build(
+            DbHandle::Borrowed(db),
+            &creds.aci,
+            &creds.aci_identity_pub,
+            &creds.aci_identity_priv,
+            creds.aci_registration_id,
+            creds,
+        )
     }
 
     pub fn for_pni_borrowed(db: &'a SignalDb, creds: &AccountCredentials) -> Option<Result<Self, String>> {
@@ -68,7 +93,14 @@ impl<'a> SignalDbStoreRef<'a> {
         let pub_bytes = creds.pni_identity_pub.as_ref()?;
         let priv_bytes = creds.pni_identity_priv.as_ref()?;
         let reg_id = creds.pni_registration_id?;
-        Some(Self::build(DbHandle::Borrowed(db), pni, pub_bytes, priv_bytes, reg_id))
+        Some(Self::build(
+            DbHandle::Borrowed(db),
+            pni,
+            pub_bytes,
+            priv_bytes,
+            reg_id,
+            creds,
+        ))
     }
 
     fn build(
@@ -77,19 +109,51 @@ impl<'a> SignalDbStoreRef<'a> {
         pub_bytes: &[u8],
         priv_bytes: &[u8],
         registration_id: u32,
+        creds: &AccountCredentials,
     ) -> Result<Self, String> {
         let pub_key = PublicKey::deserialize(pub_bytes)
             .map_err(|e| format!("deserialize identity public key: {e}"))?;
         let priv_key = PrivateKey::deserialize(priv_bytes)
             .map_err(|e| format!("deserialize identity private key: {e}"))?;
+        let aci_pub_ser = PublicKey::deserialize(&creds.aci_identity_pub)
+            .map(|k| IdentityKey::new(k).serialize().to_vec())
+            .unwrap_or_else(|_| creds.aci_identity_pub.clone());
+        let pni_pub_ser = creds.pni_identity_pub.as_deref().map(|b| {
+            PublicKey::deserialize(b)
+                .map(|k| IdentityKey::new(k).serialize().to_vec())
+                .unwrap_or_else(|_| b.to_vec())
+        });
         Ok(Self {
             db,
             our_service_id: normalize_service_id(service_id),
+            our_aci: normalize_service_id(&creds.aci),
+            our_aci_pub: aci_pub_ser,
+            our_pni: creds.pni.as_deref().map(normalize_service_id),
+            our_pni_pub: pni_pub_ser,
             identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
             registration_id,
             storage_error: Arc::new(AtomicBool::new(false)),
             keychange_events: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Verify whether `remote_name` refers to EITHER our own ACI or our own PNI (matching Desktop
+    /// `isOurServiceId` in `SignalProtocolStore.preload.ts:1941-1957`), returning `Some(true)` if
+    /// `candidate_serialized` matches our true local keypair or `Some(false)` on a spoofed key!
+    fn check_our_identity_key(&self, remote_name: &str, candidate_serialized: &[u8]) -> Option<bool> {
+        let norm = normalize_service_id(remote_name);
+        if norm.eq_ignore_ascii_case(&self.our_aci) {
+            return Some(self.our_aci_pub.as_slice() == candidate_serialized);
+        }
+        if let Some(ref pni) = self.our_pni
+            && norm.eq_ignore_ascii_case(pni)
+        {
+            return Some(self.our_pni_pub.as_deref() == Some(candidate_serialized));
+        }
+        if norm.eq_ignore_ascii_case(&self.our_service_id) {
+            return Some(self.identity_pair.identity_key().serialize().as_ref() == candidate_serialized);
+        }
+        None
     }
 
     pub fn had_storage_error(&self) -> bool {
@@ -113,14 +177,30 @@ impl<'a> SignalDbStoreRef<'a> {
         &self,
         f: impl FnOnce(&SignalDb) -> Result<T, SignalProtocolError>,
     ) -> Result<T, SignalProtocolError> {
+        let check_owner = |db: &SignalDb| -> Result<(), SignalProtocolError> {
+            if db
+                .our_aci()
+                .is_some_and(|active| !active.eq_ignore_ascii_case(&self.our_aci))
+            {
+                return Err(SignalProtocolError::InvalidState(
+                    "SignalDbStore",
+                    "active account switched".into(),
+                ));
+            }
+            Ok(())
+        };
         match &self.db {
             DbHandle::Locked(arc) => {
                 let guard = arc
                     .lock()
                     .map_err(|_| self.note_storage_error("db", "mutex poisoned"))?;
+                check_owner(&guard)?;
                 f(&guard)
             }
-            DbHandle::Borrowed(db) => f(db),
+            DbHandle::Borrowed(db) => {
+                check_owner(db)?;
+                f(db)
+            }
         }
     }
 
@@ -165,11 +245,11 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
         identity: &IdentityKey,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let serialized = identity.serialize();
-        if address.name().eq_ignore_ascii_case(&self.our_service_id)
-            && self.identity_pair.identity_key().serialize().as_ref() != serialized.as_ref()
-        {
-            log::warn!("save_identity: ignoring conflicting identity key for local account");
-            return Ok(IdentityChange::NewOrUnchanged);
+        if let Some(matches_ours) = self.check_our_identity_key(address.name(), serialized.as_ref()) {
+            if !matches_ours {
+                log::warn!("save_identity: ignoring conflicting identity key for local ACI/PNI");
+                return Ok(IdentityChange::NewOrUnchanged);
+            }
         }
         self.with_db(|db| {
             let replaced = db
@@ -199,11 +279,12 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
     ) -> Result<bool, SignalProtocolError> {
         const NONBLOCKING_APPROVAL_WINDOW_MS: u64 = 5_000;
 
-        // Match Signal-Desktop `SignalProtocolStore.isTrustedIdentity` (:1949-1957):
-        // ALWAYS verify our own identity key in BOTH Receiving and Sending directions so a spoofed
-        // self-originated session can never gain SyncMessage privileges!
-        if address.name().eq_ignore_ascii_case(&self.our_service_id) {
-            return Ok(self.identity_pair.identity_key().serialize().as_ref() == identity.serialize().as_ref());
+        // Match Signal-Desktop `SignalProtocolStore.isTrustedIdentity` (:1941-1957):
+        // ALWAYS verify BOTH our own ACI AND our own PNI identity keys in BOTH Receiving and
+        // Sending directions (even inside a PNI store!), so a spoofed self-originated session
+        // delivered to our PNI can NEVER forge SyncMessages or poison our ACI identity row!
+        if let Some(matches_ours) = self.check_our_identity_key(address.name(), identity.serialize().as_ref()) {
+            return Ok(matches_ours);
         }
 
         if direction == Direction::Receiving {
@@ -211,19 +292,21 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
             return Ok(true);
         }
 
-        self.with_db(|db| match db.load_identity_key(address.name()) {
-            None => {
+        self.with_db(|db| match db.try_load_identity_key(address.name()) {
+            Err(e) => Err(self.note_storage_error("is_trusted_identity(load_identity_key)", e)),
+            Ok(None) => {
                 // Match Signal-Desktop `SignalProtocolStore.isTrustedForSending` (:1979-1995):
                 // When a contact's PNI changes without an identity row, Desktop stores the prior
                 // key in `conversation.previousIdentityKey` and rejects mismatches!
-                if let Some(prev_key) = db.load_conversation_previous_identity_key(address.name())
-                    && prev_key.as_slice() != identity.serialize().as_ref()
-                {
-                    return Ok(false);
+                match db.try_load_conversation_previous_identity_key(address.name()) {
+                    Err(e) => Err(self.note_storage_error("is_trusted_identity(previousIdentityKey)", e)),
+                    Ok(Some(prev_key)) if prev_key.as_slice() != identity.serialize().as_ref() => {
+                        Ok(false)
+                    }
+                    Ok(_) => Ok(true),
                 }
-                Ok(true)
             }
-            Some(existing) => {
+            Ok(Some(existing)) => {
                 // Match Signal-Desktop `SignalProtocolStore.isTrustedForSending` (:2009-2022):
                 // 1. Always reject candidate key mismatches regardless of `verified` state.
                 if existing.public_key.as_slice() != identity.serialize().as_ref() {
@@ -255,7 +338,10 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
         address: &ProtocolAddress,
     ) -> Result<Option<IdentityKey>, SignalProtocolError> {
         self.with_db(|db| {
-            let Some(row) = db.load_identity_key(address.name()) else {
+            let Some(row) = db
+                .try_load_identity_key(address.name())
+                .map_err(|e| self.note_storage_error("get_identity", e))?
+            else {
                 return Ok(None);
             };
             let pub_key = PublicKey::deserialize(&row.public_key)?;
@@ -271,7 +357,10 @@ impl<'a> SessionStore for SignalDbStoreRef<'a> {
         address: &ProtocolAddress,
     ) -> Result<Option<SessionRecord>, SignalProtocolError> {
         self.with_db(|db| {
-            let Some(blob) = db.load_session(&self.our_service_id, address.name(), u32::from(address.device_id())) else {
+            let Some(blob) = db
+                .try_load_session(&self.our_service_id, address.name(), u32::from(address.device_id()))
+                .map_err(|e| self.note_storage_error("load_session", e))?
+            else {
                 return Ok(None);
             };
             Ok(Some(SessionRecord::deserialize(&blob)?))
@@ -297,7 +386,8 @@ impl<'a> PreKeyStore for SignalDbStoreRef<'a> {
     async fn get_pre_key(&self, prekey_id: PreKeyId) -> Result<PreKeyRecord, SignalProtocolError> {
         self.with_db(|db| {
             let (pub_b, priv_b) = db
-                .load_pre_key(&self.our_service_id, u32::from(prekey_id))
+                .try_load_pre_key(&self.our_service_id, u32::from(prekey_id))
+                .map_err(|e| self.note_storage_error("get_pre_key", e))?
                 .ok_or(SignalProtocolError::InvalidPreKeyId)?;
             let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
             Ok(PreKeyRecord::new(prekey_id, &kp))
@@ -335,7 +425,8 @@ impl<'a> SignedPreKeyStore for SignalDbStoreRef<'a> {
     ) -> Result<SignedPreKeyRecord, SignalProtocolError> {
         self.with_db(|db| {
             let (created_at, pub_b, priv_b, sig) = db
-                .load_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id))
+                .try_load_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id))
+                .map_err(|e| self.note_storage_error("get_signed_pre_key", e))?
                 .ok_or(SignalProtocolError::InvalidSignedPreKeyId)?;
             let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
             Ok(SignedPreKeyRecord::new(
@@ -372,7 +463,8 @@ impl<'a> KyberPreKeyStore for SignalDbStoreRef<'a> {
     ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
         self.with_db(|db| {
             let (serialized, _) = db
-                .load_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id))
+                .try_load_kyber_pre_key(&self.our_service_id, u32::from(kyber_prekey_id))
+                .map_err(|e| self.note_storage_error("get_kyber_pre_key", e))?
                 .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
             KyberPreKeyRecord::deserialize(&serialized)
         })
@@ -446,12 +538,15 @@ impl<'a> SenderKeyStore for SignalDbStoreRef<'a> {
         distribution_id: Uuid,
     ) -> Result<Option<SenderKeyRecord>, SignalProtocolError> {
         self.with_db(|db| {
-            let Some(data) = db.load_sender_key(
-                &self.our_service_id,
-                sender.name(),
-                u32::from(sender.device_id()),
-                &distribution_id.to_string(),
-            ) else {
+            let Some(data) = db
+                .try_load_sender_key(
+                    &self.our_service_id,
+                    sender.name(),
+                    u32::from(sender.device_id()),
+                    &distribution_id.to_string(),
+                )
+                .map_err(|e| self.note_storage_error("load_sender_key", e))?
+            else {
                 return Ok(None);
             };
             Ok(Some(SenderKeyRecord::deserialize(&data)?))
@@ -481,17 +576,44 @@ mod tests {
         let addr = ProtocolAddress::new(peer_sid.to_owned(), DeviceId::new(1).unwrap());
         let our_addr = ProtocolAddress::new(our_sid.to_owned(), DeviceId::new(1).unwrap());
 
+        let our_pni = "PNI:cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let our_pni_pair = IdentityKeyPair::generate(&mut rand::rng());
         let mut store = SignalDbStore {
             db: DbHandle::Locked(Arc::clone(&db)),
             our_service_id: our_sid.into(),
+            our_aci: our_sid.into(),
+            our_aci_pub: local_pair.identity_key().serialize().to_vec(),
+            our_pni: Some(our_pni.into()),
+            our_pni_pub: Some(our_pni_pair.identity_key().serialize().to_vec()),
             identity_pair: local_pair,
             registration_id: 1,
             storage_error: Arc::new(AtomicBool::new(false)),
             keychange_events: Arc::new(Mutex::new(Vec::new())),
         };
+        let pni_store = SignalDbStore {
+            db: DbHandle::Locked(Arc::clone(&db)),
+            our_service_id: our_pni.into(),
+            our_aci: our_sid.into(),
+            our_aci_pub: local_pair.identity_key().serialize().to_vec(),
+            our_pni: Some(our_pni.into()),
+            our_pni_pub: Some(our_pni_pair.identity_key().serialize().to_vec()),
+            identity_pair: our_pni_pair,
+            registration_id: 2,
+            storage_error: Arc::new(AtomicBool::new(false)),
+            keychange_events: Arc::new(Mutex::new(Vec::new())),
+        };
 
-        // Self identity check in BOTH directions rejects a spoofed self key!
+        // Self identity check in BOTH directions rejects spoofed self ACI AND self PNI keys,
+        // even when invoked through the PNI store (Claude R6 H1)!
         assert!(store.is_trusted_identity(&our_addr, local_pair.identity_key(), Direction::Receiving).await.unwrap());
+        assert!(
+            !pni_store.is_trusted_identity(&our_addr, peer_k1.identity_key(), Direction::Receiving).await.unwrap(),
+            "PNI store MUST reject a spoofed self-ACI identity key on Receiving"
+        );
+        assert!(
+            pni_store.is_trusted_identity(&our_addr, local_pair.identity_key(), Direction::Receiving).await.unwrap(),
+            "PNI store must trust our genuine self-ACI identity key"
+        );
         assert!(
             !store.is_trusted_identity(&our_addr, peer_k1.identity_key(), Direction::Receiving).await.unwrap(),
             "spoofed self identity key MUST be rejected even on Receiving"

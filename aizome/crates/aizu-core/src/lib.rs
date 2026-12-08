@@ -109,6 +109,12 @@ impl NativeCore {
             SignalDb::open_read_only(profile_dir, key)?
         } else {
             let db = SignalDb::open(profile_dir, key)?;
+            // Immediately sweep expired disappearing messages and aged (>30d) unopened view-once
+            // messages on EVERY writable open — including `--offline` mode — so expired secrets
+            // are never shown in writable offline sessions!
+            let now = crate::db::now_ms();
+            let _ = db.purge_expired_messages(now);
+            let _ = db.purge_aged_view_once_messages(now);
             if !offline_only
                 && let Ok(n) = db.mark_interrupted_sending_messages_as_failed(0)
                 && n > 0
@@ -128,10 +134,13 @@ impl NativeCore {
         let db_arc = Arc::new(Mutex::new(db));
         let net = SignalNet::new(Arc::clone(&db_arc), creds.clone(), Arc::clone(&self.on_event));
 
-        // Always start the receive loop on writable online init (even before first link):
-        // when unlinked it sleeps zero-cost on `creds_notify` and connects immediately on QR link!
-        if !offline_only && !read_only {
-            net.start_receive_loop(self.rt.handle());
+        // Always start local disappearing-message & 30-day view-once sweepers on writable opens
+        // (even in `--offline` mode!), and start the network receive loop when online.
+        if !read_only {
+            net.start_expiry_sweeper(self.rt.handle());
+            if !offline_only {
+                net.start_receive_loop(self.rt.handle());
+            }
         }
 
         let temp_media = {
@@ -465,7 +474,7 @@ impl NativeCore {
         attachment_index: usize,
         thumbnail: bool,
     ) -> Result<ResolvedMedia, CoreError> {
-        let (rec, profile_dir, temp_dir, read_only) = {
+        let (rec, profile_dir, temp_dir, read_only, db_arc) = {
             let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
             let db = sess.db.lock().map_err(|_| core_err("db poisoned".into()))?;
@@ -475,9 +484,14 @@ impl NativeCore {
                         "View-once media can only be viewed on your phone".into(),
                     ));
                 }
-                if raw.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false) {
-                    return Err(core_err("Attachment was deleted".into()));
+                if raw.get("deletedForEveryone").and_then(Value::as_bool).unwrap_or(false)
+                    || raw.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                    || crate::db::is_message_expired_json(&raw, crate::db::now_ms())
+                {
+                    return Err(core_err("Attachment was deleted or expired".into()));
                 }
+            } else {
+                return Err(core_err("Message not found".into()));
             }
             let rec = db
                 .get_attachment_record(message_id, attachment_index)
@@ -487,7 +501,30 @@ impl NativeCore {
                 db.profile_dir().to_path_buf(),
                 sess.temp_media.path().to_path_buf(),
                 db.is_read_only(),
+                Arc::clone(&sess.db),
             )
+        };
+
+        // Atomically stage plaintext temp media outside `db.lock()` and commit via `rename` ONLY
+        // while holding `db.lock()` after re-verifying the message is still alive/un-erased/un-expired
+        // (prevents an in-flight download or read from resurrecting plaintext after expiry/deletion!).
+        let publish_temp = |is_thumb: bool, content_type: &str, plain: &[u8]| -> Result<PathBuf, CoreError> {
+            let (stage, final_path) =
+                stage_temp_media(&temp_dir, message_id, attachment_index, is_thumb, content_type, plain)?;
+            let commit_res = {
+                let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+                if !db.is_message_alive_for_media(message_id, crate::db::now_ms()) {
+                    let _ = fs::remove_file(&stage);
+                    return Err(core_err("Attachment was deleted or expired".into()));
+                }
+                fs::rename(&stage, &final_path)
+                    .map_err(|e| core_err(format!("publish temp media: {e}")))
+            };
+            if commit_res.is_err() {
+                let _ = fs::remove_file(&stage);
+            }
+            commit_res?;
+            Ok(final_path)
         };
 
         let att_root = profile_dir.join("attachments.noindex");
@@ -505,8 +542,7 @@ impl NativeCore {
                 rec.thumbnail_size.map(|s| s as usize),
             ) {
                 Ok(plain) => {
-                    let out_path =
-                        write_temp_media(&temp_dir, message_id, attachment_index, true, &rec.content_type, &plain)?;
+                    let out_path = publish_temp(true, &rec.content_type, &plain)?;
                     return Ok(ResolvedMedia {
                         path: Some(out_path.to_string_lossy().into_owned()),
                         pending: false,
@@ -533,8 +569,7 @@ impl NativeCore {
                 (rec.size > 0).then_some(rec.size as usize),
             ) {
                 Ok(plain) => {
-                    let out_path =
-                        write_temp_media(&temp_dir, message_id, attachment_index, false, &rec.content_type, &plain)?;
+                    let out_path = publish_temp(false, &rec.content_type, &plain)?;
                     return Ok(ResolvedMedia {
                         path: Some(out_path.to_string_lossy().into_owned()),
                         pending: false,
@@ -557,7 +592,7 @@ impl NativeCore {
             let net = self.net()?;
             let rec_clone = rec.clone();
             let plain = self.rt.block_on(async move { net.download_attachment(&rec_clone).await })?;
-            let out_path = write_temp_media(&temp_dir, message_id, attachment_index, false, &rec.content_type, &plain)?;
+            let out_path = publish_temp(false, &rec.content_type, &plain)?;
             return Ok(ResolvedMedia {
                 path: Some(out_path.to_string_lossy().into_owned()),
                 pending: false,
@@ -819,14 +854,14 @@ impl NativeCore {
     }
 }
 
-fn write_temp_media(
+fn stage_temp_media(
     temp_dir: &Path,
     message_id: &str,
     index: usize,
     is_thumb: bool,
     content_type: &str,
     bytes: &[u8],
-) -> Result<PathBuf, CoreError> {
+) -> Result<(PathBuf, PathBuf), CoreError> {
     let ext = match content_type {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
@@ -837,9 +872,14 @@ fn write_temp_media(
         _ => "bin",
     };
     let kind = if is_thumb { "thumb" } else { "full" };
-    let path = temp_dir.join(format!("att-{}-{index}-{kind}.{ext}", sanitize_filename(message_id)));
-    fs::write(&path, bytes).map_err(|e| core_err(format!("write temp media: {e}")))?;
-    Ok(path)
+    let final_path = temp_dir.join(format!("att-{}-{index}-{kind}.{ext}", sanitize_filename(message_id)));
+    let stage_path = temp_dir.join(format!(
+        ".stage-{}-{index}-{kind}-{}.{ext}",
+        sanitize_filename(message_id),
+        uuid::Uuid::new_v4()
+    ));
+    fs::write(&stage_path, bytes).map_err(|e| core_err(format!("write temp media: {e}")))?;
+    Ok((stage_path, final_path))
 }
 
 fn sanitize_filename(s: &str) -> String {
