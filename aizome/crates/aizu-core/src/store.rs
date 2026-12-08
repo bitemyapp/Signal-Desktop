@@ -35,6 +35,8 @@ pub struct SignalDbStoreRef<'a> {
     our_aci_pub: Vec<u8>,
     our_pni: Option<String>,
     our_pni_pub: Option<Vec<u8>>,
+    our_device_id: u32,
+    our_aci_reg_id: u32,
     identity_pair: IdentityKeyPair,
     registration_id: u32,
     /// Set to `true` whenever a SQLite / DB storage failure occurred during a store trait call so
@@ -130,6 +132,8 @@ impl<'a> SignalDbStoreRef<'a> {
             our_aci_pub: aci_pub_ser,
             our_pni: creds.pni.as_deref().map(normalize_service_id),
             our_pni_pub: pni_pub_ser,
+            our_device_id: creds.device_id,
+            our_aci_reg_id: creds.aci_registration_id,
             identity_pair: IdentityKeyPair::new(IdentityKey::new(pub_key), priv_key),
             registration_id,
             storage_error: Arc::new(AtomicBool::new(false)),
@@ -185,6 +189,17 @@ impl<'a> SignalDbStoreRef<'a> {
                 return Err(SignalProtocolError::InvalidState(
                     "SignalDbStore",
                     "active account switched".into(),
+                ));
+            }
+            // Also detect same-account relinks (new `deviceId` or `registrationId`) so a late
+            // send/prekey fetch carrying stale device credentials NEVER writes sessions!
+            let (cur_dev, cur_reg) = db.our_device_and_reg_id();
+            if cur_dev.is_some_and(|d| d != self.our_device_id)
+                || cur_reg.is_some_and(|r| r != self.our_aci_reg_id)
+            {
+                return Err(SignalProtocolError::InvalidState(
+                    "SignalDbStore",
+                    "active device registration changed".into(),
                 ));
             }
             Ok(())
@@ -344,7 +359,8 @@ impl<'a> IdentityKeyStore for SignalDbStoreRef<'a> {
             else {
                 return Ok(None);
             };
-            let pub_key = PublicKey::deserialize(&row.public_key)?;
+            let pub_key = PublicKey::deserialize(&row.public_key)
+                .map_err(|e| self.note_storage_error("get_identity(deserialize)", e))?;
             Ok(Some(IdentityKey::new(pub_key)))
         })
     }
@@ -363,7 +379,9 @@ impl<'a> SessionStore for SignalDbStoreRef<'a> {
             else {
                 return Ok(None);
             };
-            Ok(Some(SessionRecord::deserialize(&blob)?))
+            let rec = SessionRecord::deserialize(&blob)
+                .map_err(|e| self.note_storage_error("load_session(deserialize)", e))?;
+            Ok(Some(rec))
         })
     }
 
@@ -389,7 +407,11 @@ impl<'a> PreKeyStore for SignalDbStoreRef<'a> {
                 .try_load_pre_key(&self.our_service_id, u32::from(prekey_id))
                 .map_err(|e| self.note_storage_error("get_pre_key", e))?
                 .ok_or(SignalProtocolError::InvalidPreKeyId)?;
-            let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
+            let pub_k = PublicKey::deserialize(&pub_b)
+                .map_err(|e| self.note_storage_error("get_pre_key(pub)", e))?;
+            let priv_k = PrivateKey::deserialize(&priv_b)
+                .map_err(|e| self.note_storage_error("get_pre_key(priv)", e))?;
+            let kp = KeyPair::new(pub_k, priv_k);
             Ok(PreKeyRecord::new(prekey_id, &kp))
         })
     }
@@ -428,7 +450,11 @@ impl<'a> SignedPreKeyStore for SignalDbStoreRef<'a> {
                 .try_load_signed_pre_key(&self.our_service_id, u32::from(signed_prekey_id))
                 .map_err(|e| self.note_storage_error("get_signed_pre_key", e))?
                 .ok_or(SignalProtocolError::InvalidSignedPreKeyId)?;
-            let kp = KeyPair::new(PublicKey::deserialize(&pub_b)?, PrivateKey::deserialize(&priv_b)?);
+            let pub_k = PublicKey::deserialize(&pub_b)
+                .map_err(|e| self.note_storage_error("get_signed_pre_key(pub)", e))?;
+            let priv_k = PrivateKey::deserialize(&priv_b)
+                .map_err(|e| self.note_storage_error("get_signed_pre_key(priv)", e))?;
+            let kp = KeyPair::new(pub_k, priv_k);
             Ok(SignedPreKeyRecord::new(
                 signed_prekey_id,
                 Timestamp::from_epoch_millis(created_at),
@@ -467,6 +493,7 @@ impl<'a> KyberPreKeyStore for SignalDbStoreRef<'a> {
                 .map_err(|e| self.note_storage_error("get_kyber_pre_key", e))?
                 .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
             KyberPreKeyRecord::deserialize(&serialized)
+                .map_err(|e| self.note_storage_error("get_kyber_pre_key(deserialize)", e))
         })
     }
 
@@ -549,7 +576,9 @@ impl<'a> SenderKeyStore for SignalDbStoreRef<'a> {
             else {
                 return Ok(None);
             };
-            Ok(Some(SenderKeyRecord::deserialize(&data)?))
+            let rec = SenderKeyRecord::deserialize(&data)
+                .map_err(|e| self.note_storage_error("load_sender_key(deserialize)", e))?;
+            Ok(Some(rec))
         })
     }
 }
@@ -585,6 +614,8 @@ mod tests {
             our_aci_pub: local_pair.identity_key().serialize().to_vec(),
             our_pni: Some(our_pni.into()),
             our_pni_pub: Some(our_pni_pair.identity_key().serialize().to_vec()),
+            our_device_id: 1,
+            our_aci_reg_id: 1,
             identity_pair: local_pair,
             registration_id: 1,
             storage_error: Arc::new(AtomicBool::new(false)),
@@ -597,6 +628,8 @@ mod tests {
             our_aci_pub: local_pair.identity_key().serialize().to_vec(),
             our_pni: Some(our_pni.into()),
             our_pni_pub: Some(our_pni_pair.identity_key().serialize().to_vec()),
+            our_device_id: 1,
+            our_aci_reg_id: 1,
             identity_pair: our_pni_pair,
             registration_id: 2,
             storage_error: Arc::new(AtomicBool::new(false)),

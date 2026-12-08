@@ -325,6 +325,22 @@ impl AizuApp {
         }
     }
 
+    fn evict_message_media_and_lightbox(&mut self, message_id: &str) {
+        self.state.media_cache.remove_prefix(&format!("att:{message_id}:"));
+        self.state.media_cache.remove_prefix(&format!("full:{message_id}:"));
+        let close_lightbox = matches!(
+            &self.state.overlay,
+            Overlay::Lightbox { message_id: open_id, .. } if open_id == message_id
+        );
+        if close_lightbox {
+            if let Overlay::Lightbox { image_key, .. } = &self.state.overlay {
+                let k = image_key.clone();
+                self.state.media_cache.remove(&k);
+            }
+            self.state.overlay = Overlay::None;
+        }
+    }
+
     fn upsert_message(&mut self, msg: WireMessage, cx: &mut Cx<Msg>) {
         let cid = msg.conversation_id.clone();
         let is_active = self.state.active_conversation_id.as_deref() == Some(cid.as_str());
@@ -719,9 +735,13 @@ impl Program for AizuApp {
                     self.update_window_title(cx);
                 }
                 CoreEvent::MessageUpdated(m) => {
+                    if m.is_deleted || (m.is_view_once && m.attachments.is_empty()) {
+                        self.evict_message_media_and_lightbox(&m.id);
+                    }
                     self.upsert_message(m, cx);
                 }
                 CoreEvent::MessageRemoved { id, conversation_id } => {
+                    self.evict_message_media_and_lightbox(&id);
                     if let Some(list) = self.state.messages.get_mut(&conversation_id) {
                         list.retain(|m| m.id != id);
                     }
@@ -1535,13 +1555,20 @@ impl Program for AizuApp {
                 };
                 let key = format!("att:{message_id}:{attachment_index}");
                 if self.state.options.demo && is_image {
-                    self.state.overlay = Overlay::Lightbox { title, subtitle, image_key: key, file_path: None };
+                    self.state.overlay = Overlay::Lightbox {
+                        message_id,
+                        title,
+                        subtitle,
+                        image_key: key,
+                        file_path: None,
+                    };
                     return;
                 }
                 if let Some(core) = self.state.core.clone() {
                     self.state.media_cache.clear_failed(&key);
                     if is_image {
                         self.state.overlay = Overlay::Lightbox {
+                            message_id: message_id.clone(),
                             title: title.clone(),
                             subtitle: subtitle.clone(),
                             image_key: key.clone(),
@@ -1557,17 +1584,28 @@ impl Program for AizuApp {
                                 r.path.map(PathBuf::from).ok_or_else(|| "Attachment unavailable on Signal CDN".into())
                             });
                         let _ = inline_key;
-                        Msg::AttachmentResolvedForOpen { title, subtitle, is_image, result: res }
+                        Msg::AttachmentResolvedForOpen {
+                            message_id,
+                            title,
+                            subtitle,
+                            is_image,
+                            result: res,
+                        }
                     });
                 }
             }
-            Msg::AttachmentResolvedForOpen { title, subtitle, is_image, result } => match result {
+            Msg::AttachmentResolvedForOpen { message_id, title, subtitle, is_image, result } => match result {
                 Ok(path) => {
                     if is_image {
-                        // Only update the lightbox if the user hasn't already dismissed it.
-                        if matches!(self.state.overlay, Overlay::Lightbox { .. }) {
-                            let full_key = format!("full:{}", path.display());
+                        // Only update the lightbox if it is still open for THIS exact message!
+                        let still_same_msg = matches!(
+                            &self.state.overlay,
+                            Overlay::Lightbox { message_id: open_id, .. } if open_id == &message_id
+                        );
+                        if still_same_msg {
+                            let full_key = format!("full:{message_id}:{}", path.display());
                             self.state.overlay = Overlay::Lightbox {
+                                message_id,
                                 title,
                                 subtitle,
                                 image_key: full_key.clone(),

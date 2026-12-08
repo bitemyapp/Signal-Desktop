@@ -115,7 +115,13 @@ pub enum Overlay {
     QuickSwitcher { query: String, selected: usize },
     GlobalSearch { query: String, results: Vec<WireSearchResult>, searching: bool },
     Settings { tab: SettingsTab },
-    Lightbox { title: String, subtitle: String, image_key: String, file_path: Option<PathBuf> },
+    Lightbox {
+        message_id: String,
+        title: String,
+        subtitle: String,
+        image_key: String,
+        file_path: Option<PathBuf>,
+    },
     ReactionPicker { message_id: String },
     ConfirmDelete { message_id: String, can_delete_for_everyone: bool },
     NewChat {
@@ -290,6 +296,7 @@ pub enum Msg {
         dest: Option<PathBuf>,
     },
     AttachmentResolvedForOpen {
+        message_id: String,
         title: String,
         subtitle: String,
         is_image: bool,

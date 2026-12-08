@@ -8,7 +8,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use libsignal_core::ServiceIdKind;
-use libsignal_net_chat::grpc::keys::{PublicEcPreKey, PublicKemPreKey};
+use libsignal_net_chat::grpc::keys::{PublicEcPreKey, PublicKemPreKey, PublicSignedEcPreKey};
 use libsignal_protocol::{
     GenericSignedPreKey, KeyPair, KyberPreKeyId, KyberPreKeyRecord, PreKeyId, PreKeyRecord,
     PrivateKey, PublicKey, SignedPreKeyId, SignedPreKeyRecord, Timestamp, kem,
@@ -490,12 +490,43 @@ pub fn generate_one_time_kyber_batch(
 }
 
 /// Query server prekey counts over gRPC and automatically replenish any EC or Kyber-1024
-/// bucket that has fallen below `PREKEY_LOW_WATERMARK` (persisting locally before upload).
+/// bucket that has fallen below `PREKEY_LOW_WATERMARK`, AND rotate signed EC + last-resort
+/// Kyber-1024 prekeys every 48 hours (persisting locally before upload, and re-verifying
+/// active ACI/device/PNI under `db.lock()` so a concurrent account switch or `PniChangeNumber`
+/// can NEVER upload keys whose private halves were deleted!).
 pub async fn replenish_prekeys_if_low(
     conn: &libsignal_bridge_types::net::chat::AuthenticatedChatConnection,
     db: &std::sync::Arc<std::sync::Mutex<SignalDb>>,
     creds: &AccountCredentials,
 ) -> Result<bool, CoreError> {
+    const SIGNED_AND_LAST_RESORT_ROTATION_MS: u64 = 48 * 3600 * 1000;
+
+    let verify_active_account = |d: &SignalDb, check_pni: Option<&str>| -> Result<(), CoreError> {
+        if d.our_aci()
+            .is_none_or(|a| !a.eq_ignore_ascii_case(&creds.aci))
+        {
+            return Err(core_err("Account switched during prekey replenishment".into()));
+        }
+        let (dev, reg) = d.our_device_and_reg_id();
+        if dev.is_some_and(|id| id != creds.device_id)
+            || reg.is_some_and(|r| r != creds.aci_registration_id)
+        {
+            return Err(core_err(
+                "Device registration changed during prekey replenishment".into(),
+            ));
+        }
+        if let Some(expected_pni) = check_pni {
+            let cur_pni = d.account_credentials().and_then(|c| c.pni.clone());
+            if cur_pni
+                .as_deref()
+                .is_none_or(|p| !p.eq_ignore_ascii_case(expected_pni))
+            {
+                return Err(core_err("PNI changed during prekey replenishment".into()));
+            }
+        }
+        Ok(())
+    };
+
     let counts = conn
         .require_grpc()
         .await
@@ -504,16 +535,129 @@ pub async fn replenish_prekeys_if_low(
         .map_err(|e| core_err(format!("get_pre_key_count failed: {e:?}")))?;
 
     let mut replenished = false;
+    let now = now_ms();
+
+    // Rotate ACI Signed EC PreKey + Last-Resort Kyber-1024 PreKey every 48h (keeping prior keys
+    // in SQLite so in-flight PreKey messages continue decrypting across rotation).
+    if !creds.aci_identity_priv.is_empty() {
+        let need_aci_spk = {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, None)?;
+            d.latest_signed_pre_key_created_at(&creds.aci)
+                .is_none_or(|ts| now.saturating_sub(ts) >= SIGNED_AND_LAST_RESORT_ROTATION_MS)
+        };
+        if need_aci_spk {
+            let id_priv = PrivateKey::deserialize(&creds.aci_identity_priv)
+                .map_err(|e| core_err(format!("deserialize ACI private key for rotation: {e}")))?;
+            let spk_id = {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, None)?;
+                d.next_signed_pre_key_id(false, &creds.aci)
+            };
+            let (spk_kp, spk_sig) = {
+                let mut rng = rand::rng();
+                let kp = KeyPair::generate(&mut rng);
+                let sig = id_priv
+                    .calculate_signature(&kp.public_key.serialize(), &mut rng)
+                    .map_err(|e| core_err(format!("sign rotated ACI signed prekey: {e}")))?;
+                (kp, sig)
+            };
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, None)?;
+                d.in_savepoint("aizu_rotate_aci_spk", || {
+                    d.save_signed_pre_key(
+                        &creds.aci,
+                        spk_id,
+                        now,
+                        &spk_kp.public_key.serialize(),
+                        &spk_kp.private_key.serialize(),
+                        &spk_sig,
+                    )?;
+                    d.advance_signed_pre_key_id(false, spk_id.saturating_add(1))?;
+                    Ok(())
+                })?;
+            }
+            conn.require_grpc()
+                .await
+                .set_signed_ec_pre_key(
+                    ServiceIdKind::Aci,
+                    PublicSignedEcPreKey {
+                        key_id: SignedPreKeyId::from(spk_id),
+                        public_key: &spk_kp.public_key,
+                        signature: std::borrow::Cow::Borrowed(&spk_sig),
+                    },
+                )
+                .await
+                .map_err(|e| core_err(format!("rotate ACI signed prekey: {e:?}")))?;
+            log::info!("Rotated ACI signed EC prekey (id={spk_id})");
+            replenished = true;
+        }
+
+        let need_aci_lr_kpk = {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, None)?;
+            d.latest_last_resort_kyber_created_at(&creds.aci)
+                .is_none_or(|ts| now.saturating_sub(ts) >= SIGNED_AND_LAST_RESORT_ROTATION_MS)
+        };
+        if need_aci_lr_kpk {
+            let id_priv = PrivateKey::deserialize(&creds.aci_identity_priv)
+                .map_err(|e| core_err(format!("deserialize ACI private key for Kyber rotation: {e}")))?;
+            let kpk_id = {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, None)?;
+                d.next_kyber_pre_key_id(false, &creds.aci)
+            };
+            let kpk = KyberPreKeyRecord::generate(
+                kem::KeyType::Kyber1024,
+                KyberPreKeyId::from(kpk_id),
+                &id_priv,
+            )
+            .map_err(|e| core_err(format!("generate rotated ACI last-resort Kyber prekey: {e}")))?;
+            let kpk_ser = kpk
+                .serialize()
+                .map_err(|e| core_err(format!("serialize rotated ACI last-resort Kyber: {e}")))?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, None)?;
+                d.in_savepoint("aizu_rotate_aci_lr_kpk", || {
+                    d.save_kyber_pre_key(&creds.aci, kpk_id, &kpk_ser, true)?;
+                    d.advance_kyber_pre_key_id(false, kpk_id.saturating_add(1))?;
+                    Ok(())
+                })?;
+            }
+            let pk = kpk
+                .public_key()
+                .map_err(|e| core_err(e.to_string()))?;
+            let sig = kpk.signature().map_err(|e| core_err(e.to_string()))?;
+            conn.require_grpc()
+                .await
+                .set_last_resort_kem_pre_key(
+                    ServiceIdKind::Aci,
+                    PublicKemPreKey {
+                        key_id: KyberPreKeyId::from(kpk_id),
+                        public_key: &pk,
+                        signature: std::borrow::Cow::Borrowed(sig.as_slice()),
+                    },
+                )
+                .await
+                .map_err(|e| core_err(format!("rotate ACI last-resort Kyber prekey: {e:?}")))?;
+            log::info!("Rotated ACI last-resort Kyber-1024 prekey (id={kpk_id})");
+            replenished = true;
+        }
+    }
 
     // ACI EC one-time prekeys
     if counts.aci_ec_pre_key_count < PREKEY_LOW_WATERMARK {
-        let start = db
-            .lock()
-            .map(|d| d.next_pre_key_id(false, &creds.aci))
-            .unwrap_or(1);
+        let start = {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, None)?;
+            d.next_pre_key_id(false, &creds.aci)
+        };
         let batch = generate_one_time_ec_batch(start, ONE_TIME_PREKEY_COUNT);
         {
             let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, None)?;
             d.in_savepoint("aizu_replenish_aci_ec", || {
                 let mut last_id = start;
                 for pk in &batch {
@@ -551,13 +695,15 @@ pub async fn replenish_prekeys_if_low(
 
     // ACI Kyber-1024 one-time prekeys
     if counts.aci_kem_pre_key_count < PREKEY_LOW_WATERMARK && !creds.aci_identity_priv.is_empty() {
-        let start = db
-            .lock()
-            .map(|d| d.next_kyber_pre_key_id(false, &creds.aci))
-            .unwrap_or(2);
+        let start = {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, None)?;
+            d.next_kyber_pre_key_id(false, &creds.aci)
+        };
         let batch = generate_one_time_kyber_batch(&creds.aci_identity_priv, start, ONE_TIME_PREKEY_COUNT)?;
         {
             let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, None)?;
             d.in_savepoint("aizu_replenish_aci_kpk", || {
                 let mut last_id = start;
                 for kp in &batch {
@@ -596,18 +742,124 @@ pub async fn replenish_prekeys_if_low(
         replenished = true;
     }
 
-    // PNI EC & Kyber one-time prekeys (when PNI identity is present)
+    // PNI Signed EC, Last-Resort Kyber, and one-time EC & Kyber prekeys (when PNI identity is present)
     if let (Some(pni), Some(pni_priv)) = (creds.pni.as_deref(), creds.pni_identity_priv.as_deref())
         && !pni_priv.is_empty()
     {
+        let need_pni_spk = {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, Some(pni))?;
+            d.latest_signed_pre_key_created_at(pni)
+                .is_none_or(|ts| now.saturating_sub(ts) >= SIGNED_AND_LAST_RESORT_ROTATION_MS)
+        };
+        if need_pni_spk {
+            let id_priv = PrivateKey::deserialize(pni_priv)
+                .map_err(|e| core_err(format!("deserialize PNI private key for rotation: {e}")))?;
+            let spk_id = {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.next_signed_pre_key_id(true, pni)
+            };
+            let (spk_kp, spk_sig) = {
+                let mut rng = rand::rng();
+                let kp = KeyPair::generate(&mut rng);
+                let sig = id_priv
+                    .calculate_signature(&kp.public_key.serialize(), &mut rng)
+                    .map_err(|e| core_err(format!("sign rotated PNI signed prekey: {e}")))?;
+                (kp, sig)
+            };
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.in_savepoint("aizu_rotate_pni_spk", || {
+                    d.save_signed_pre_key(
+                        pni,
+                        spk_id,
+                        now,
+                        &spk_kp.public_key.serialize(),
+                        &spk_kp.private_key.serialize(),
+                        &spk_sig,
+                    )?;
+                    d.advance_signed_pre_key_id(true, spk_id.saturating_add(1))?;
+                    Ok(())
+                })?;
+            }
+            conn.require_grpc()
+                .await
+                .set_signed_ec_pre_key(
+                    ServiceIdKind::Pni,
+                    PublicSignedEcPreKey {
+                        key_id: SignedPreKeyId::from(spk_id),
+                        public_key: &spk_kp.public_key,
+                        signature: std::borrow::Cow::Borrowed(&spk_sig),
+                    },
+                )
+                .await
+                .map_err(|e| core_err(format!("rotate PNI signed prekey: {e:?}")))?;
+            log::info!("Rotated PNI signed EC prekey (id={spk_id})");
+            replenished = true;
+        }
+
+        let need_pni_lr_kpk = {
+            let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            verify_active_account(&d, Some(pni))?;
+            d.latest_last_resort_kyber_created_at(pni)
+                .is_none_or(|ts| now.saturating_sub(ts) >= SIGNED_AND_LAST_RESORT_ROTATION_MS)
+        };
+        if need_pni_lr_kpk {
+            let id_priv = PrivateKey::deserialize(pni_priv)
+                .map_err(|e| core_err(format!("deserialize PNI private key for Kyber rotation: {e}")))?;
+            let kpk_id = {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.next_kyber_pre_key_id(true, pni)
+            };
+            let kpk = KyberPreKeyRecord::generate(
+                kem::KeyType::Kyber1024,
+                KyberPreKeyId::from(kpk_id),
+                &id_priv,
+            )
+            .map_err(|e| core_err(format!("generate rotated PNI last-resort Kyber prekey: {e}")))?;
+            let kpk_ser = kpk
+                .serialize()
+                .map_err(|e| core_err(format!("serialize rotated PNI last-resort Kyber: {e}")))?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.in_savepoint("aizu_rotate_pni_lr_kpk", || {
+                    d.save_kyber_pre_key(pni, kpk_id, &kpk_ser, true)?;
+                    d.advance_kyber_pre_key_id(true, kpk_id.saturating_add(1))?;
+                    Ok(())
+                })?;
+            }
+            let pk = kpk.public_key().map_err(|e| core_err(e.to_string()))?;
+            let sig = kpk.signature().map_err(|e| core_err(e.to_string()))?;
+            conn.require_grpc()
+                .await
+                .set_last_resort_kem_pre_key(
+                    ServiceIdKind::Pni,
+                    PublicKemPreKey {
+                        key_id: KyberPreKeyId::from(kpk_id),
+                        public_key: &pk,
+                        signature: std::borrow::Cow::Borrowed(sig.as_slice()),
+                    },
+                )
+                .await
+                .map_err(|e| core_err(format!("rotate PNI last-resort Kyber prekey: {e:?}")))?;
+            log::info!("Rotated PNI last-resort Kyber-1024 prekey (id={kpk_id})");
+            replenished = true;
+        }
+
         if counts.pni_ec_pre_key_count < PREKEY_LOW_WATERMARK {
-            let start = db
-                .lock()
-                .map(|d| d.next_pre_key_id(true, pni))
-                .unwrap_or(1);
+            let start = {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.next_pre_key_id(true, pni)
+            };
             let batch = generate_one_time_ec_batch(start, ONE_TIME_PREKEY_COUNT);
             {
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
                 d.in_savepoint("aizu_replenish_pni_ec", || {
                     let mut last_id = start;
                     for pk in &batch {
@@ -638,13 +890,15 @@ pub async fn replenish_prekeys_if_low(
             replenished = true;
         }
         if counts.pni_kem_pre_key_count < PREKEY_LOW_WATERMARK {
-            let start = db
-                .lock()
-                .map(|d| d.next_kyber_pre_key_id(true, pni))
-                .unwrap_or(2);
+            let start = {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.next_kyber_pre_key_id(true, pni)
+            };
             let batch = generate_one_time_kyber_batch(pni_priv, start, ONE_TIME_PREKEY_COUNT)?;
             {
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
                 d.in_savepoint("aizu_replenish_pni_kpk", || {
                     let mut last_id = start;
                     for kp in &batch {

@@ -1248,6 +1248,13 @@ impl SignalDb {
         self.put_item("identityKeyMap", &Value::Object(id_map))?;
         self.put_item("registrationIdMap", &Value::Object(reg_map))?;
 
+        if table_exists(&self.conn, "aizu_meta") {
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO aizu_meta (key, value) VALUES ('owner_aci', ?1)",
+                [normalize_service_id(&creds.aci)],
+            );
+        }
+
         // Ensure self ("Note to Self") conversation exists.
         if self.find_conversation_id_by_service_id(&creds.aci).is_none() {
             let cid = uuid::Uuid::new_v4().to_string();
@@ -1568,6 +1575,7 @@ impl SignalDb {
                 "aizu_early_edits",
                 "aizu_send_log_resends",
                 "aizu_send_log",
+                "aizu_meta",
             ] {
                 if table_exists(&self.conn, table) {
                     let sql = format!("DELETE FROM {table}");
@@ -1681,10 +1689,101 @@ impl SignalDb {
                     count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (payload_id, recipient_sid)
                 );
+                CREATE TABLE IF NOT EXISTS aizu_meta (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                );
+                -- Ensure Signal-Desktop's canonical send-log tables exist even on pre-Round-6
+                -- upgraded standalone profiles (which skip `bootstrap_fresh_schema`).
+                CREATE TABLE IF NOT EXISTS sendLogPayloads (
+                    id INTEGER PRIMARY KEY ASC,
+                    timestamp INTEGER NOT NULL,
+                    contentHint INTEGER NOT NULL,
+                    proto BLOB NOT NULL,
+                    urgent INTEGER,
+                    hasPniSignatureMessage INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS sendLogPayloadsByTimestamp ON sendLogPayloads (timestamp);
+                CREATE TABLE IF NOT EXISTS sendLogRecipients (
+                    payloadId INTEGER NOT NULL,
+                    recipientServiceId STRING NOT NULL,
+                    deviceId INTEGER NOT NULL,
+                    PRIMARY KEY (payloadId, recipientServiceId, deviceId),
+                    CONSTRAINT sendLogRecipientsForeignKey
+                        FOREIGN KEY (payloadId)
+                        REFERENCES sendLogPayloads(id)
+                        ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS sendLogRecipientsByRecipient ON sendLogRecipients (recipientServiceId, deviceId);
+                CREATE TABLE IF NOT EXISTS sendLogMessageIds (
+                    payloadId INTEGER NOT NULL,
+                    messageId STRING NOT NULL,
+                    PRIMARY KEY (payloadId, messageId),
+                    CONSTRAINT sendLogMessageIdsForeignKey
+                        FOREIGN KEY (payloadId)
+                        REFERENCES sendLogPayloads(id)
+                        ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS sendLogMessageIdsByMessage ON sendLogMessageIds (messageId);
                 DROP TABLE IF EXISTS aizu_send_log;",
             )
             .map_err(|e| core_err(format!("ensure aizu aux tables: {e}")))?;
+
+        // Install `messages_on_delete` trigger ONLY if the profile doesn't already have one
+        // (preserving Signal-Desktop's own trigger on shared Desktop profiles!).
+        let has_delete_trigger: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_on_delete' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if !has_delete_trigger && table_exists(&self.conn, "messages") {
+            let _ = self.conn.execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS messages_on_delete AFTER DELETE ON messages BEGIN
+                    DELETE FROM sendLogPayloads WHERE id IN (
+                        SELECT payloadId FROM sendLogMessageIds WHERE messageId = old.id
+                    );
+                END;",
+            );
+        }
+
         let active_owner = self.our_aci().map(|s| normalize_service_id(&s));
+        let prev_meta_owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM aizu_meta WHERE key = 'owner_aci'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|s| normalize_service_id(&s));
+
+        // If Desktop switched this shared profile from Account A to Account B, wipe ALL Aizu
+        // auxiliary tables immediately so Account A's queued plaintexts/controls can NEVER leak!
+        if let (Some(prev), Some(cur)) = (&prev_meta_owner, &active_owner)
+            && !prev.eq_ignore_ascii_case(cur)
+        {
+            for tbl in [
+                "aizu_pending_envelopes",
+                "aizu_early_view_once_opens",
+                "aizu_early_deletes",
+                "aizu_early_read_syncs",
+                "aizu_early_edits",
+                "aizu_send_log_resends",
+            ] {
+                if table_exists(&self.conn, tbl) {
+                    let _ = self.conn.execute(&format!("DELETE FROM {tbl}"), []);
+                }
+            }
+        }
+
         let cols = table_columns(&self.conn, "aizu_pending_envelopes");
         if !cols.contains("attempts") {
             let _ = self
@@ -1700,12 +1799,6 @@ impl SignalDb {
             let _ = self
                 .conn
                 .execute("ALTER TABLE aizu_pending_envelopes ADD COLUMN owner_aci TEXT NOT NULL DEFAULT ''", []);
-            if let Some(ref aci) = active_owner {
-                let _ = self.conn.execute(
-                    "UPDATE aizu_pending_envelopes SET owner_aci = ?1 WHERE owner_aci = ''",
-                    [aci],
-                );
-            }
         }
         if !cols.contains("updated_pni") {
             let _ = self
@@ -1717,26 +1810,108 @@ impl SignalDb {
                 "ALTER TABLE aizu_early_view_once_opens ADD COLUMN owner_aci TEXT NOT NULL DEFAULT ''",
                 [],
             );
-            if let Some(ref aci) = active_owner {
-                let _ = self.conn.execute(
-                    "UPDATE aizu_early_view_once_opens SET owner_aci = ?1 WHERE owner_aci = ''",
-                    [aci],
-                );
-            }
         }
         if !table_columns(&self.conn, "aizu_early_deletes").contains("owner_aci") {
             let _ = self.conn.execute(
                 "ALTER TABLE aizu_early_deletes ADD COLUMN owner_aci TEXT NOT NULL DEFAULT ''",
                 [],
             );
-            if let Some(ref aci) = active_owner {
-                let _ = self.conn.execute(
-                    "UPDATE aizu_early_deletes SET owner_aci = ?1 WHERE owner_aci = ''",
-                    [aci],
-                );
+        }
+
+        // Safely resolve ANY legacy rows with `owner_aci = ''` (both direct pre-R5 upgrades AND
+        // intermediate R5 `7c69390` upgrades that added `DEFAULT ''`):
+        // - Only backfill `owner_aci = active_owner` if we can PROVE the profile already belonged
+        //   to `active_owner` at/before the oldest legacy row's `created_at` (matching `aizu_meta`,
+        //   or an existing `signedPreKeys`/`messages`/`conversations` row for `active_owner` at or
+        //   before `min_created_at`).
+        // - Otherwise (e.g. Desktop wiped A and linked B AFTER those rows were written), purge them
+        //   so Account A's plaintext is NEVER replayed under Account B!
+        if let Some(ref aci) = active_owner {
+            let mut min_empty_created: Option<i64> = None;
+            for tbl in [
+                "aizu_pending_envelopes",
+                "aizu_early_view_once_opens",
+                "aizu_early_deletes",
+            ] {
+                if let Ok(Some(ts)) = self.conn.query_row(
+                    &format!("SELECT MIN(created_at) FROM {tbl} WHERE owner_aci = ''"),
+                    [],
+                    |r| r.get::<_, Option<i64>>(0),
+                ) {
+                    min_empty_created = Some(match min_empty_created {
+                        Some(cur) => cur.min(ts),
+                        None => ts,
+                    });
+                }
             }
+            if let Some(min_ts) = min_empty_created {
+                let proven_same_account = prev_meta_owner
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(aci))
+                    || self.profile_predates_timestamp(aci, min_ts);
+                for tbl in [
+                    "aizu_pending_envelopes",
+                    "aizu_early_view_once_opens",
+                    "aizu_early_deletes",
+                ] {
+                    if proven_same_account {
+                        let _ = self.conn.execute(
+                            &format!("UPDATE {tbl} SET owner_aci = ?1 WHERE owner_aci = ''"),
+                            [aci],
+                        );
+                    } else {
+                        let _ = self.conn.execute(
+                            &format!("DELETE FROM {tbl} WHERE owner_aci = ''"),
+                            [],
+                        );
+                    }
+                }
+            }
+            let _ = self.conn.execute(
+                "INSERT OR REPLACE INTO aizu_meta (key, value) VALUES ('owner_aci', ?1)",
+                [aci],
+            );
         }
         Ok(())
+    }
+
+    /// Check whether `active_aci` already had state in this profile at or before `ts_ms`
+    /// (used to distinguish a same-account upgrade from a Desktop A->B profile wipe).
+    fn profile_predates_timestamp(&self, active_aci: &str, ts_ms: i64) -> bool {
+        if table_exists(&self.conn, "signedPreKeys") {
+            let prefix = format!("{}:%", active_aci.to_lowercase());
+            if let Ok(mut stmt) = self
+                .conn
+                .prepare("SELECT json FROM signedPreKeys WHERE lower(id) LIKE ?1")
+                && let Ok(rows) = stmt.query_map([&prefix], |r| r.get::<_, String>(0))
+            {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                        && let Some(cat) = to_u64(v.get("created_at").or_else(|| v.get("createdAt")))
+                        && cat > 0
+                        && (cat as i64) <= ts_ms
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if table_exists(&self.conn, "messages")
+            && self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM messages WHERE COALESCE(received_at, sent_at, 0) > 0 AND COALESCE(received_at, sent_at, 0) <= ?1 LIMIT 1",
+                    [ts_ms],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return true;
+        }
+        false
     }
 
     /// Durably persist a decrypted Signal `Content` protobuf tagged with `owner_aci` inside the
@@ -1848,6 +2023,14 @@ impl SignalDb {
             return Vec::new();
         }
         let owner_norm = normalize_service_id(owner_aci);
+        // CRITICAL (account-switch isolation): NEVER touch or prune another account's pending rows
+        // if a stale drainer for account A runs after account B took ownership of the profile!
+        if self
+            .our_aci()
+            .is_some_and(|active| !active.eq_ignore_ascii_case(&owner_norm))
+        {
+            return Vec::new();
+        }
         let cutoff = now.saturating_sub(7 * 24 * 3600 * 1000) as i64;
         if !self.read_only {
             let _ = self.conn.execute(
@@ -2168,6 +2351,10 @@ impl SignalDb {
     /// - DEM recovery survives restarts AND Desktop <-> Aizu client handoffs bidirectionally!
     /// - Desktop's own message deletion & disappearing-message expiration automatically cascades
     ///   and deletes Aizu-written payloads (zero orphaned plaintext copies!).
+    pub fn has_send_log_tables(&self) -> bool {
+        table_exists(&self.conn, "sendLogPayloads") && table_exists(&self.conn, "sendLogRecipients")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn store_send_log_entry(
         &self,
@@ -2176,12 +2363,9 @@ impl SignalDb {
         timestamp: u64,
         content_bytes: &[u8],
         content_hint: i32,
-        recipients: &[String],
+        recipients: &[(String, Vec<u32>)],
     ) {
-        if self.read_only
-            || !table_exists(&self.conn, "sendLogPayloads")
-            || !table_exists(&self.conn, "sendLogRecipients")
-        {
+        if self.read_only || !self.has_send_log_tables() {
             return;
         }
         let owner_norm = normalize_service_id(owner_aci);
@@ -2241,9 +2425,23 @@ impl SignalDb {
             let ins_recip = format!(
                 "INSERT OR IGNORE INTO sendLogRecipients (payloadId, {recip_col}, deviceId) VALUES (?1, ?2, ?3)"
             );
-            for sid in recipients {
+            for (sid, dev_ids) in recipients {
                 let norm = normalize_service_id(sid);
-                let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, 1i64]);
+                if dev_ids.is_empty() {
+                    // Fallback to all known active session device IDs for this peer (or [1] if none).
+                    let known = self.device_ids_for_service_id(&owner_norm, &norm);
+                    if known.is_empty() {
+                        let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, 1i64]);
+                    } else {
+                        for d in known {
+                            let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, d as i64]);
+                        }
+                    }
+                } else {
+                    for &d in dev_ids {
+                        let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, d as i64]);
+                    }
+                }
             }
             if !message_id.is_empty() && table_exists(&self.conn, "sendLogMessageIds") {
                 let _ = self.conn.execute(
@@ -3309,10 +3507,14 @@ impl SignalDb {
             ins_vals.push(opt_str_val(members_col.as_deref()));
         }
         if has_etv {
-            upd_vals.push(opt_i64_val(expire_timer_ver));
-            set_cols.push(format!("expireTimerVersion = COALESCE(?{}, expireTimerVersion)", upd_vals.len()));
-            ins_cols.push("expireTimerVersion");
-            ins_vals.push(opt_i64_val(expire_timer_ver));
+            if let Some(etv) = expire_timer_ver {
+                upd_vals.push(etv.into());
+                set_cols.push(format!("expireTimerVersion = ?{}", upd_vals.len()));
+                ins_cols.push("expireTimerVersion");
+                ins_vals.push(etv.into());
+            }
+            // When `expire_timer_ver` is `None`, OMIT `expireTimerVersion` from INSERT so
+            // Signal-Desktop's `INTEGER NOT NULL DEFAULT 1` constraint takes its default value!
         }
         let upd_sql = format!("UPDATE conversations SET {} WHERE id = ?1", set_cols.join(", "));
         let updated = self
@@ -3444,6 +3646,45 @@ impl SignalDb {
             );
         }
 
+        // Also collect and mark unread `edited_messages` rows as read (`readStatus = 0`),
+        // matching Desktop `Server.node.ts:9752-9788` so edit revisions get read receipts and
+        // don't stay unread when switching back to Desktop!
+        if table_exists(&self.conn, "edited_messages") {
+            let em_cols = table_columns(&self.conn, "edited_messages");
+            if em_cols.contains("conversationId") && em_cols.contains("readStatus") {
+                let mut seen: HashSet<(String, u64)> = newly_read
+                    .iter()
+                    .map(|(s, t)| (normalize_service_id(s), *t))
+                    .collect();
+                if let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT m.sourceServiceId, em.sentAt
+                     FROM edited_messages em
+                     JOIN messages m ON m.id = em.messageId
+                     WHERE em.conversationId = ?1 AND em.readStatus = 1
+                       AND COALESCE(m.type, json_extract(m.json, '$.type')) != 'outgoing'",
+                ) && let Ok(rows) = stmt.query_map([conversation_id], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        if let (Some(sid), Some(sent)) = row
+                            && sent > 0
+                        {
+                            let norm = normalize_service_id(&sid);
+                            if seen.insert((norm, sent as u64)) {
+                                newly_read.push((sid, sent as u64));
+                            }
+                        }
+                    }
+                }
+                self.conn
+                    .execute(
+                        "UPDATE edited_messages SET readStatus = 0 WHERE conversationId = ?1 AND readStatus = 1",
+                        [conversation_id],
+                    )
+                    .map_err(|e| core_err(format!("mark edited_messages read: {e}")))?;
+            }
+        }
+
         if let Some(mut convo) = self.get_conversation_raw(conversation_id)
             && let Some(obj) = convo.as_object_mut()
         {
@@ -3501,12 +3742,14 @@ impl SignalDb {
         sender_sid: &str,
         sent_at: u64,
         read_at: u64,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, CoreError> {
         if self.read_only || sent_at == 0 {
-            return None;
+            return Ok(None);
         }
         let norm_sender = normalize_service_id(sender_sid);
-        let (target_id, cid) = self.find_message_by_sender_and_sent_at(&norm_sender, sent_at)?;
+        let Some((target_id, cid)) = self.find_message_by_sender_and_sent_at(&norm_sender, sent_at) else {
+            return Ok(None);
+        };
         let has_read_status = self.message_cols.contains("readStatus");
         let has_seen_status = self.message_cols.contains("seenStatus");
         let has_unread = self.message_cols.contains("unread");
@@ -3536,103 +3779,133 @@ impl SignalDb {
                AND (id = ?2 OR (COALESCE(received_at, sent_at, 0) <= ?3 AND {unread_pred}))"
         );
         let mut target_ids: Vec<String> = Vec::new();
-        if let Ok(mut stmt) = self.conn.prepare(&select_sql)
-            && let Ok(rows) = stmt.query_map(params![&cid, &target_id, target_received_at], |r| {
-                r.get::<_, String>(0)
-            })
         {
+            let mut stmt = self
+                .conn
+                .prepare(&select_sql)
+                .map_err(|e| core_err(format!("mark_read_by_sync_entry prepare: {e}")))?;
+            let rows = stmt
+                .query_map(params![&cid, &target_id, target_received_at], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(|e| core_err(format!("mark_read_by_sync_entry query: {e}")))?;
             for id in rows.flatten() {
                 target_ids.push(id);
             }
         }
         if target_ids.is_empty() {
-            target_ids.push(target_id);
+            target_ids.push(target_id.clone());
         }
 
-        for id in &target_ids {
-            if has_read_status {
-                if has_seen_status {
-                    let _ = self.conn.execute(
-                        "UPDATE messages
-                         SET readStatus = CASE WHEN readStatus = 1 THEN 0 ELSE readStatus END,
-                             seenStatus = CASE WHEN seenStatus = 1 THEN 2 ELSE seenStatus END
-                         WHERE id = ?1 AND (readStatus = 1 OR seenStatus = 1)",
-                        [id],
-                    );
-                } else {
-                    let _ = self.conn.execute(
-                        "UPDATE messages SET readStatus = 0 WHERE id = ?1 AND readStatus = 1",
-                        [id],
-                    );
+        self.in_savepoint("aizu_read_sync_sp", || {
+            for id in &target_ids {
+                if has_read_status {
+                    if has_seen_status {
+                        self.conn
+                            .execute(
+                                "UPDATE messages
+                                 SET readStatus = CASE WHEN readStatus = 1 THEN 0 ELSE readStatus END,
+                                     seenStatus = CASE WHEN seenStatus = 1 THEN 2 ELSE seenStatus END
+                                 WHERE id = ?1 AND (readStatus = 1 OR seenStatus = 1)",
+                                [id],
+                            )
+                            .map_err(|e| core_err(format!("mark_read_by_sync_entry update status: {e}")))?;
+                    } else {
+                        self.conn
+                            .execute(
+                                "UPDATE messages SET readStatus = 0 WHERE id = ?1 AND readStatus = 1",
+                                [id],
+                            )
+                            .map_err(|e| core_err(format!("mark_read_by_sync_entry update readStatus: {e}")))?;
+                    }
+                }
+                if has_unread {
+                    self.conn
+                        .execute("UPDATE messages SET unread = NULL WHERE id = ?1", [id])
+                        .map_err(|e| core_err(format!("mark_read_by_sync_entry clear unread: {e}")))?;
+                }
+                if has_exp
+                    && let Some(mut raw) = self.get_message_raw(id)
+                    && raw.get("expireTimer").and_then(Value::as_u64).unwrap_or(0) > 0
+                    && raw
+                        .get("expirationStartTimestamp")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                    && let Some(obj) = raw.as_object_mut()
+                {
+                    obj.insert("expirationStartTimestamp".into(), json!(read_at));
+                    self.update_message_json(id, &raw, false)?;
                 }
             }
-            if has_unread {
-                let _ = self
-                    .conn
-                    .execute("UPDATE messages SET unread = NULL WHERE id = ?1", [id]);
+
+            if table_exists(&self.conn, "edited_messages") {
+                let em_cols = table_columns(&self.conn, "edited_messages");
+                if em_cols.contains("conversationId") && em_cols.contains("readStatus") {
+                    self.conn
+                        .execute(
+                            "UPDATE edited_messages SET readStatus = 0
+                             WHERE conversationId = ?1 AND readStatus = 1
+                               AND (sentAt <= ?2 OR messageId IN (
+                                   SELECT id FROM messages
+                                   WHERE conversationId = ?1 AND COALESCE(received_at, sent_at, 0) <= ?3
+                               ))",
+                            params![&cid, sent_at as i64, target_received_at],
+                        )
+                        .map_err(|e| core_err(format!("mark_read_by_sync_entry edited_messages: {e}")))?;
+                }
             }
-            if has_exp
-                && let Some(mut raw) = self.get_message_raw(id)
-                && raw.get("expireTimer").and_then(Value::as_u64).unwrap_or(0) > 0
-                && raw
-                    .get("expirationStartTimestamp")
-                    .and_then(Value::as_u64)
+
+            // Recompute actual remaining unread count for ONLY this target conversation.
+            let remaining_unread: u64 = if has_read_status {
+                self.conn
+                    .query_row(
+                        "SELECT count(*) FROM messages
+                         WHERE conversationId = ?1
+                           AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
+                           AND readStatus = 1",
+                        [&cid],
+                        |r| r.get::<_, i64>(0),
+                    )
                     .unwrap_or(0)
-                    == 0
-                && let Some(obj) = raw.as_object_mut()
+                    .max(0) as u64
+            } else if has_unread {
+                self.conn
+                    .query_row(
+                        "SELECT count(*) FROM messages
+                         WHERE conversationId = ?1
+                           AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
+                           AND unread = 1",
+                        [&cid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    .max(0) as u64
+            } else {
+                0
+            };
+            if let Some(mut convo) = self.get_conversation_raw(&cid)
+                && let Some(obj) = convo.as_object_mut()
             {
-                obj.insert("expirationStartTimestamp".into(), json!(read_at));
-                let _ = self.update_message_json(id, &raw, false);
+                obj.insert("unreadCount".into(), json!(remaining_unread));
+                if remaining_unread == 0 {
+                    obj.insert("unreadMentionsCount".into(), json!(0));
+                    obj.insert("markedUnread".into(), json!(false));
+                }
+                self.upsert_conversation_raw(&cid, &convo)?;
             }
-        }
+            Ok(())
+        })?;
 
-        // Recompute actual remaining unread count for ONLY this target conversation.
-        let remaining_unread: u64 = if has_read_status {
-            self.conn
-                .query_row(
-                    "SELECT count(*) FROM messages
-                     WHERE conversationId = ?1
-                       AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
-                       AND readStatus = 1",
-                    [&cid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as u64
-        } else if has_unread {
-            self.conn
-                .query_row(
-                    "SELECT count(*) FROM messages
-                     WHERE conversationId = ?1
-                       AND COALESCE(type, json_extract(json, '$.type')) != 'outgoing'
-                       AND unread = 1",
-                    [&cid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as u64
-        } else {
-            0
-        };
-        if let Some(mut convo) = self.get_conversation_raw(&cid)
-            && let Some(obj) = convo.as_object_mut()
-        {
-            obj.insert("unreadCount".into(), json!(remaining_unread));
-            if remaining_unread == 0 {
-                obj.insert("unreadMentionsCount".into(), json!(0));
-                obj.insert("markedUnread".into(), json!(false));
-            }
-            let _ = self.upsert_conversation_raw(&cid, &convo);
-        }
-
-        Some(cid)
+        Ok(Some(cid))
     }
 
     /// Deletes all locally expired disappearing messages (`expireTimer > 0` and
     /// `expirationStartTimestamp + expireTimer * 1000 <= now`).
     /// Returns `(message_id, conversation_id)` for every purged message.
     pub fn purge_expired_messages(&self, now: u64) -> Result<Vec<(String, String)>, CoreError> {
-        if !self.message_cols.contains("expireTimer")
+        if self.read_only
+            || !self.message_cols.contains("expireTimer")
             || !self.message_cols.contains("expirationStartTimestamp")
         {
             return Ok(Vec::new());
@@ -3657,17 +3930,28 @@ impl SignalDb {
             return Ok(Vec::new());
         }
 
+        let mut purged = Vec::new();
         let mut touched_convos = HashSet::new();
-        for (mid, cid) in &expired {
+        for (mid, cid) in expired {
             let paths = self
-                .get_message_raw(mid)
+                .get_message_raw(&mid)
                 .map(|raw| self.collect_message_attachment_paths(&raw))
                 .unwrap_or_default();
-            self.delete_send_log_for_message(mid);
-            let _ = self.conn.execute("DELETE FROM messages WHERE id = ?1", [mid]);
-            self.unlink_safe_attachment_paths(&paths, mid);
-            self.unlink_temp_media_for_message(mid);
-            touched_convos.insert(cid.clone());
+            // Only unlink files AFTER SQLite confirms the message row was actually deleted
+            // (prevents unlinking files if DB became `query_only` during shutdown!).
+            match self.conn.execute("DELETE FROM messages WHERE id = ?1", [&mid]) {
+                Ok(changed) if changed > 0 => {
+                    self.delete_send_log_for_message(&mid);
+                    self.unlink_safe_attachment_paths(&paths, &mid);
+                    self.unlink_temp_media_for_message(&mid);
+                    touched_convos.insert(cid.clone());
+                    purged.push((mid, cid));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("purge_expired_messages DELETE failed for {mid}: {e}");
+                }
+            }
         }
 
         // Refresh lastMessage preview on touched conversations so deleted disappearing texts don't linger.
@@ -3675,7 +3959,7 @@ impl SignalDb {
             self.refresh_conversation_last_message(&cid);
         }
 
-        Ok(expired)
+        Ok(purged)
     }
 
     /// Recompute `conversations.json["lastMessage"]` from the latest surviving visible message
@@ -4140,6 +4424,37 @@ impl SignalDb {
                     .map_err(|e| core_err(format!("insert edited_messages(fromId): {e}")))?;
             }
         }
+        Ok(())
+    }
+
+    /// Shift `message_attachments.editHistoryIndex` up by +1 whenever a new revision is prepended
+    /// to `editHistory` (preserving Desktop's `ROOT_MESSAGE_ATTACHMENT_EDIT_HISTORY_INDEX = -1`
+    /// while keeping older revision attachment rows aligned with their new array indices!).
+    pub fn shift_edit_history_attachment_indices(&self, message_id: &str) -> Result<(), CoreError> {
+        if self.read_only || !table_exists(&self.conn, "message_attachments") {
+            return Ok(());
+        }
+        let cols = table_columns(&self.conn, "message_attachments");
+        if !cols.contains("editHistoryIndex") {
+            return Ok(());
+        }
+        // Two-phase negative flip avoids PRIMARY KEY (messageId, editHistoryIndex, ...) collisions.
+        self.conn
+            .execute(
+                "UPDATE message_attachments
+                 SET editHistoryIndex = -(editHistoryIndex + 2)
+                 WHERE messageId = ?1 AND editHistoryIndex >= 0",
+                [message_id],
+            )
+            .map_err(|e| core_err(format!("shift editHistoryIndex phase1: {e}")))?;
+        self.conn
+            .execute(
+                "UPDATE message_attachments
+                 SET editHistoryIndex = (-editHistoryIndex) - 1
+                 WHERE messageId = ?1 AND editHistoryIndex <= -2",
+                [message_id],
+            )
+            .map_err(|e| core_err(format!("shift editHistoryIndex phase2: {e}")))?;
         Ok(())
     }
 
@@ -5647,20 +5962,37 @@ impl SignalDb {
     ) -> Result<Option<Vec<u8>>, CoreError> {
         let our_norm = normalize_service_id(our_sid);
         let rem_norm = normalize_service_id(remote_sid);
+        let is_pni = our_norm.starts_with("PNI:");
         let canonical = format!("{our_norm}:{rem_norm}.{device_id}");
         let legacy_dot = format!("{our_norm}.{rem_norm}.{device_id}");
-        let legacy_short = format!("{rem_norm}.{device_id}");
-        self.conn
-            .query_row(
-                "SELECT record FROM sessions \
-                 WHERE lower(id) = lower(?1) OR lower(id) = lower(?2) OR lower(id) = lower(?3) \
-                    OR (lower(ourServiceId) = lower(?4) AND lower(serviceId) = lower(?5) AND deviceId = ?6) \
-                 ORDER BY rowid DESC LIMIT 1",
-                params![canonical, legacy_dot, legacy_short, our_norm, rem_norm, device_id as i64],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .map_err(|e| core_err(format!("load_session: {e}")))
+        if is_pni {
+            // Unqualified `peer.device` legacy rows belong strictly to the ACI store — NEVER
+            // match or collide across the ACI/PNI boundary!
+            self.conn
+                .query_row(
+                    "SELECT record FROM sessions \
+                     WHERE lower(id) = lower(?1) OR lower(id) = lower(?2) \
+                        OR (lower(ourServiceId) = lower(?3) AND lower(serviceId) = lower(?4) AND deviceId = ?5) \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![canonical, legacy_dot, our_norm, rem_norm, device_id as i64],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(|e| core_err(format!("load_session: {e}")))
+        } else {
+            let legacy_short = format!("{rem_norm}.{device_id}");
+            self.conn
+                .query_row(
+                    "SELECT record FROM sessions \
+                     WHERE lower(id) = lower(?1) OR lower(id) = lower(?2) OR lower(id) = lower(?3) \
+                        OR (lower(ourServiceId) = lower(?4) AND lower(serviceId) = lower(?5) AND deviceId = ?6) \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![canonical, legacy_dot, legacy_short, our_norm, rem_norm, device_id as i64],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(|e| core_err(format!("load_session: {e}")))
+        }
     }
 
     pub fn load_session(&self, our_sid: &str, remote_sid: &str, device_id: u32) -> Option<Vec<u8>> {
@@ -5676,6 +6008,7 @@ impl SignalDb {
     ) -> Result<(), CoreError> {
         let our_norm = normalize_service_id(our_sid);
         let rem_norm = normalize_service_id(remote_sid);
+        let is_pni = our_norm.starts_with("PNI:");
         // Match Signal-Desktop's canonical primary key (`${ourServiceId}:${theirServiceId}.${deviceId}`,
         // preserving uppercase `PNI:`) and atomically purge any legacy/wrong-case duplicates in a SAVEPOINT.
         let qid = format!("{our_norm}:{rem_norm}.{device_id}");
@@ -5689,13 +6022,23 @@ impl SignalDb {
             .execute_batch("SAVEPOINT store_session_sp")
             .map_err(|e| core_err(format!("store_session savepoint: {e}")))?;
         let res: Result<(), rusqlite::Error> = (|| {
-            self.conn.execute(
-                "DELETE FROM sessions \
-                 WHERE ((lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3) \
-                        OR lower(id) = lower(?4) OR lower(id) = lower(?5) OR lower(id) = lower(?6)) \
-                   AND id != ?4",
-                params![our_norm, rem_norm, device_id as i64, qid, legacy_dot, legacy_short],
-            )?;
+            if is_pni {
+                self.conn.execute(
+                    "DELETE FROM sessions \
+                     WHERE ((lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3) \
+                            OR lower(id) = lower(?4) OR lower(id) = lower(?5)) \
+                       AND id != ?4",
+                    params![our_norm, rem_norm, device_id as i64, qid, legacy_dot],
+                )?;
+            } else {
+                self.conn.execute(
+                    "DELETE FROM sessions \
+                     WHERE ((lower(ourServiceId) = lower(?1) AND lower(serviceId) = lower(?2) AND deviceId = ?3) \
+                            OR lower(id) = lower(?4) OR lower(id) = lower(?5) OR lower(id) = lower(?6)) \
+                       AND id != ?4",
+                    params![our_norm, rem_norm, device_id as i64, qid, legacy_dot, legacy_short],
+                )?;
+            }
             self.conn.execute(
                 "INSERT OR REPLACE INTO sessions (id, ourServiceId, serviceId, conversationId, deviceId, record)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -5789,10 +6132,16 @@ impl SignalDb {
     /// Query an identity key row while distinguishing absent rows (`Ok(None)`) from SQLite read
     /// failures (`Err(...)`) so unreadable `UNVERIFIED` rows can NEVER pass outbound trust checks!
     pub fn try_load_identity_key(&self, service_id: &str) -> Result<Option<StoredIdentityRow>, CoreError> {
-        let parse_row = |raw: &str, canonical_id: &str| -> Option<StoredIdentityRow> {
-            let val: Value = serde_json::from_str(raw).ok()?;
-            let pub_key = val.get("publicKey").and_then(decode_bytes_value)?;
-            Some(StoredIdentityRow {
+        let parse_row = |raw: &str, canonical_id: &str| -> Result<StoredIdentityRow, CoreError> {
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|e| core_err(format!("corrupt identityKeys JSON for {canonical_id}: {e}")))?;
+            let pub_key = val
+                .get("publicKey")
+                .and_then(decode_bytes_value)
+                .ok_or_else(|| {
+                    core_err(format!("corrupt identityKeys publicKey for {canonical_id}"))
+                })?;
+            Ok(StoredIdentityRow {
                 id: canonical_id.to_owned(),
                 public_key: pub_key,
                 verified: val.get("verified").and_then(Value::as_i64).unwrap_or(0),
@@ -5813,7 +6162,7 @@ impl SignalDb {
             .optional()
             .map_err(|e| core_err(format!("load_identity_key: {e}")))?
         {
-            return Ok(parse_row(&raw, &norm));
+            return Ok(Some(parse_row(&raw, &norm)?));
         }
 
         // Legacy Signal-Desktop compatibility (`ts/SignalProtocolStore.preload.ts:1901-1925`):
@@ -5831,8 +6180,8 @@ impl SignalDb {
                 )
                 .optional()
                 .map_err(|e| core_err(format!("load_identity_key(legacy): {e}")))?
-                && let Some(row) = parse_row(&raw, &norm)
             {
+                let row = parse_row(&raw, &norm)?;
                 if !self.read_only {
                     // Migrate legacy `conversation:<cid>` row to canonical serviceId preserving all trust state.
                     let migrated = json!({
@@ -6239,6 +6588,30 @@ impl SignalDb {
         self.put_item(item_key, &json!(wrapped))
     }
 
+    pub fn next_signed_pre_key_id(&self, is_pni: bool, our_sid: &str) -> u32 {
+        let item_key = if is_pni { "signedKeyIdPNI" } else { "signedKeyId" };
+        let stored = self
+            .get_item(item_key)
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(1);
+        let prefix = format!("{}:%", normalize_service_id(our_sid).to_lowercase());
+        let mut table_max: u32 = 0;
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id FROM signedPreKeys WHERE lower(id) LIKE ?1")
+            && let Ok(rows) = stmt.query_map([&prefix], |r| r.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                if let Some(n) = id.rsplit(':').next().and_then(|s| s.parse::<u32>().ok()) {
+                    table_max = table_max.max(n);
+                }
+            }
+        }
+        let table_next = table_max.saturating_add(1).max(1);
+        stored.max(table_next).min(0x00ff_ffff)
+    }
+
     pub fn advance_signed_pre_key_id(&self, is_pni: bool, next_id: u32) -> Result<(), CoreError> {
         let item_key = if is_pni { "signedKeyIdPNI" } else { "signedKeyId" };
         let wrapped = ((next_id.saturating_sub(1)) % 0x00ff_ffff) + 1;
@@ -6246,27 +6619,39 @@ impl SignalDb {
     }
 
     pub fn try_load_pre_key(&self, our_sid: &str, key_id: u32) -> Result<Option<(Vec<u8>, Vec<u8>)>, CoreError> {
-        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
-        let Some(raw): Option<String> = self
-            .conn
-            .query_row(
-                "SELECT json FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2 ORDER BY rowid DESC LIMIT 1",
-                params![id, key_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| core_err(format!("load_pre_key: {e}")))?
-        else {
+        let our_norm = normalize_service_id(our_sid);
+        let is_pni = our_norm.starts_with("PNI:");
+        let id = format!("{our_norm}:{key_id}");
+        let raw_opt: Option<String> = if is_pni {
+            // Bare numeric legacy preKey rows belong strictly to the ACI store (never cross ACI/PNI!).
+            self.conn
+                .query_row(
+                    "SELECT json FROM preKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| core_err(format!("load_pre_key: {e}")))?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT json FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2 ORDER BY rowid DESC LIMIT 1",
+                    params![id, key_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| core_err(format!("load_pre_key: {e}")))?
+        };
+        let Some(raw) = raw_opt else {
             return Ok(None);
         };
-        let Some(v) = serde_json::from_str::<Value>(&raw).ok() else {
-            return Ok(None);
-        };
+        let v = serde_json::from_str::<Value>(&raw)
+            .map_err(|e| core_err(format!("corrupt preKeys JSON for {id}: {e}")))?;
         let (Some(pubk), Some(privk)) = (
             v.get("publicKey").and_then(decode_bytes_value),
             v.get("privateKey").and_then(decode_bytes_value),
         ) else {
-            return Ok(None);
+            return Err(core_err(format!("corrupt preKeys key bytes for {id}")));
         };
         Ok(Some((pubk, privk)))
     }
@@ -6294,13 +6679,21 @@ impl SignalDb {
     }
 
     pub fn remove_pre_key(&self, our_sid: &str, key_id: u32) -> Result<(), CoreError> {
-        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
-        self.conn
-            .execute(
-                "DELETE FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2",
-                params![id, key_id.to_string()],
-            )
-            .map_err(|e| core_err(format!("remove_pre_key: {e}")))?;
+        let our_norm = normalize_service_id(our_sid);
+        let is_pni = our_norm.starts_with("PNI:");
+        let id = format!("{our_norm}:{key_id}");
+        if is_pni {
+            self.conn
+                .execute("DELETE FROM preKeys WHERE lower(id) = lower(?1)", [&id])
+                .map_err(|e| core_err(format!("remove_pre_key: {e}")))?;
+        } else {
+            self.conn
+                .execute(
+                    "DELETE FROM preKeys WHERE lower(id) = lower(?1) OR id = ?2",
+                    params![id, key_id.to_string()],
+                )
+                .map_err(|e| core_err(format!("remove_pre_key: {e}")))?;
+        }
         Ok(())
     }
 
@@ -6309,31 +6702,124 @@ impl SignalDb {
         our_sid: &str,
         key_id: u32,
     ) -> Result<Option<(u64, Vec<u8>, Vec<u8>, Vec<u8>)>, CoreError> {
-        let id = format!("{}:{key_id}", normalize_service_id(our_sid));
-        let Some(raw): Option<String> = self
-            .conn
-            .query_row(
-                "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) OR id = ?2 ORDER BY rowid DESC LIMIT 1",
-                params![id, key_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| core_err(format!("load_signed_pre_key: {e}")))?
-        else {
+        let our_norm = normalize_service_id(our_sid);
+        let is_pni = our_norm.starts_with("PNI:");
+        let id = format!("{our_norm}:{key_id}");
+        let raw_opt: Option<String> = if is_pni {
+            self.conn
+                .query_row(
+                    "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) ORDER BY rowid DESC LIMIT 1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| core_err(format!("load_signed_pre_key: {e}")))?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT json FROM signedPreKeys WHERE lower(id) = lower(?1) OR id = ?2 ORDER BY rowid DESC LIMIT 1",
+                    params![id, key_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| core_err(format!("load_signed_pre_key: {e}")))?
+        };
+        let Some(raw) = raw_opt else {
             return Ok(None);
         };
-        let Some(v) = serde_json::from_str::<Value>(&raw).ok() else {
-            return Ok(None);
-        };
+        let v = serde_json::from_str::<Value>(&raw)
+            .map_err(|e| core_err(format!("corrupt signedPreKeys JSON for {id}: {e}")))?;
         let created_at = to_u64(v.get("created_at").or_else(|| v.get("createdAt"))).unwrap_or(0);
         let (Some(pubk), Some(privk)) = (
             v.get("publicKey").and_then(decode_bytes_value),
             v.get("privateKey").and_then(decode_bytes_value),
         ) else {
-            return Ok(None);
+            return Err(core_err(format!("corrupt signedPreKeys key bytes for {id}")));
         };
         let sig = v.get("signature").and_then(decode_bytes_value).unwrap_or_default();
         Ok(Some((created_at, pubk, privk, sig)))
+    }
+
+    /// Return the newest `created_at` (epoch ms) among stored `signedPreKeys` for `our_sid`.
+    pub fn latest_signed_pre_key_created_at(&self, our_sid: &str) -> Option<u64> {
+        let prefix = format!("{}:%", normalize_service_id(our_sid).to_lowercase());
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM signedPreKeys WHERE lower(id) LIKE ?1")
+            .ok()?;
+        let rows = stmt.query_map([&prefix], |r| r.get::<_, String>(0)).ok()?;
+        let mut newest: Option<u64> = None;
+        for raw in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(ts) = to_u64(v.get("created_at").or_else(|| v.get("createdAt")))
+                && ts > 0
+            {
+                newest = Some(newest.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+        newest
+    }
+
+    /// Return the newest `createdAt` (epoch ms) among stored last-resort `kyberPreKeys` for `our_sid`.
+    pub fn latest_last_resort_kyber_created_at(&self, our_sid: &str) -> Option<u64> {
+        let prefix = format!("{}:%", normalize_service_id(our_sid).to_lowercase());
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM kyberPreKeys WHERE lower(id) LIKE ?1")
+            .ok()?;
+        let rows = stmt.query_map([&prefix], |r| r.get::<_, String>(0)).ok()?;
+        let mut newest: Option<u64> = None;
+        for raw in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && v.get("isLastResort").and_then(Value::as_bool).unwrap_or(false)
+                && let Some(ts) = to_u64(v.get("createdAt").or_else(|| v.get("created_at")))
+                && ts > 0
+            {
+                newest = Some(newest.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+        newest
+    }
+
+    /// Return active `(device_id, aci_registration_id)` from SQLite `items` (`uuid_id` +
+    /// `registrationIdMap` / legacy `registrationId`) so protocol stores and prekey maintenance
+    /// detect same-account relinks even when `our_aci` is unchanged!
+    pub fn our_device_and_reg_id(&self) -> (Option<u32>, Option<u32>) {
+        let uuid_id = self
+            .get_item("uuid_id")
+            .and_then(|v| v.as_str().map(ToOwned::to_owned));
+        let (aci_opt, dev) = match uuid_id.as_deref() {
+            Some(s) => match s.rsplit_once('.') {
+                Some((aci, d)) => (
+                    Some(normalize_service_id(aci)),
+                    d.parse::<u32>().ok(),
+                ),
+                None => (Some(normalize_service_id(s)), None),
+            },
+            None => (None, None),
+        };
+        let dev = dev.or_else(|| {
+            self.get_item("number_id")
+                .and_then(|v| v.as_str().and_then(|s| s.rsplit_once('.')).and_then(|(_, d)| d.parse::<u32>().ok()))
+        });
+        let reg = aci_opt
+            .as_deref()
+            .and_then(|aci| {
+                self.get_item("registrationIdMap").and_then(|m| {
+                    m.as_object().and_then(|obj| {
+                        obj.iter()
+                            .find(|(k, _)| normalize_service_id(k).eq_ignore_ascii_case(aci))
+                            .and_then(|(_, v)| to_u64(Some(v)))
+                            .map(|n| n as u32)
+                    })
+                })
+            })
+            .or_else(|| {
+                self.get_item("registrationId")
+                    .and_then(|v| to_u64(Some(&v)))
+                    .map(|n| n as u32)
+            });
+        (dev, reg)
     }
 
     pub fn load_signed_pre_key(&self, our_sid: &str, key_id: u32) -> Option<(u64, Vec<u8>, Vec<u8>, Vec<u8>)> {
@@ -6386,17 +6872,14 @@ impl SignalDb {
         else {
             return Ok(None);
         };
-        let Some(v) = serde_json::from_str::<Value>(&raw).ok() else {
-            return Ok(None);
-        };
-        let Some(serialized) = v
+        let v = serde_json::from_str::<Value>(&raw)
+            .map_err(|e| core_err(format!("corrupt kyberPreKeys JSON for {id}: {e}")))?;
+        let serialized = v
             .get("data")
             .or_else(|| v.get("serialized"))
             .or_else(|| v.get("record"))
             .and_then(decode_bytes_value)
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| core_err(format!("corrupt kyberPreKeys data bytes for {id}")))?;
         let is_last_resort = v.get("isLastResort").and_then(Value::as_bool).unwrap_or(false);
         Ok(Some((stored_id, serialized, is_last_resort)))
     }
@@ -7067,7 +7550,7 @@ fn bootstrap_fresh_schema(conn: &Connection) -> Result<(), CoreError> {
             members TEXT,
             name TEXT,
             profileName TEXT,
-            expireTimerVersion INTEGER
+            expireTimerVersion INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS conversations_active ON conversations (active_at) WHERE active_at IS NOT NULL;
         CREATE TABLE IF NOT EXISTS messages (
@@ -8692,7 +9175,7 @@ mod tests {
             true,
         )
         .expect("save grp unread");
-        let affected = db.mark_read_by_sync_entry(alice, grp_ts, now);
+        let affected = db.mark_read_by_sync_entry(alice, grp_ts, now).unwrap();
         assert_eq!(affected.as_deref(), Some(grp_cid.as_str()));
         let dm_after = db.get_message_raw("m-dm-unread").unwrap();
         let grp_after = db.get_message_raw("m-grp-unread").unwrap();
@@ -8855,7 +9338,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(db.mark_read_by_sync_entry(alice, older_ts, now + 300).as_deref(), Some(grp_cid.as_str()));
+        assert_eq!(db.mark_read_by_sync_entry(alice, older_ts, now + 300).unwrap().as_deref(), Some(grp_cid.as_str()));
         assert_eq!(
             db.get_conversation(&grp_cid, false).unwrap().unread_count,
             1,
@@ -8991,7 +9474,7 @@ mod tests {
         assert_eq!(db.consume_early_read_sync(our_aci, alice, 7777), Some(now));
         assert!(db.consume_early_read_sync(our_aci, alice, 7777).is_none());
 
-        db.store_send_log_entry(our_aci, "m-sl", now, b"proto-bytes", 1, &[alice.to_owned()]);
+        db.store_send_log_entry(our_aci, "m-sl", now, b"proto-bytes", 1, &[(alice.to_owned(), vec![1, 2])]);
         assert!(db.lookup_and_increment_send_log_entry(our_aci, now, alice).is_some());
         assert!(db.lookup_and_increment_send_log_entry(our_aci, now, alice).is_some());
         assert!(db.lookup_and_increment_send_log_entry(our_aci, now, alice).is_none(), "send log capped at 2 resends");
@@ -9072,7 +9555,7 @@ mod tests {
         assert_eq!(prev_aci.as_deref(), Some(our_aci));
 
         // 6. `erase_message_contents` refreshes conversation `lastMessage` and deletes `sendLogPayloads`.
-        db.store_send_log_entry(our_aci, "m-seen-test", now + 1, b"deadbeef", 1, &[alice.to_owned()]);
+        db.store_send_log_entry(our_aci, "m-seen-test", now + 1, b"deadbeef", 1, &[(alice.to_owned(), vec![1])]);
         db.erase_message_contents("m-seen-test", false, &[("deletedForEveryone", json!(true))])
             .unwrap();
         let sl_cnt: i64 = db

@@ -131,18 +131,8 @@ impl NativeCore {
         let self_id = self_convo.map(|c| c.id.clone());
         let self_title = self_convo.map(|c| c.title.clone());
 
-        let db_arc = Arc::new(Mutex::new(db));
-        let net = SignalNet::new(Arc::clone(&db_arc), creds.clone(), Arc::clone(&self.on_event));
-
-        // Always start local disappearing-message & 30-day view-once sweepers on writable opens
-        // (even in `--offline` mode!), and start the network receive loop when online.
-        if !read_only {
-            net.start_expiry_sweeper(self.rt.handle());
-            if !offline_only {
-                net.start_receive_loop(self.rt.handle());
-            }
-        }
-
+        // Create private temp media dir BEFORE spawning background tasks so an early temp-dir
+        // failure cannot leak orphaned sweeper / receive-loop tasks holding the profile lock!
         let temp_media = {
             let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
@@ -161,8 +151,19 @@ impl NativeCore {
             }
             dir
         };
-        if let Ok(mut db_g) = db_arc.lock() {
-            db_g.set_temp_attachment_dir(temp_media.path().to_path_buf());
+        let mut db = db;
+        db.set_temp_attachment_dir(temp_media.path().to_path_buf());
+
+        let db_arc = Arc::new(Mutex::new(db));
+        let net = SignalNet::new(Arc::clone(&db_arc), creds.clone(), Arc::clone(&self.on_event));
+
+        // Always start local disappearing-message & 30-day view-once sweepers on writable opens
+        // (even in `--offline` mode!), and start the network receive loop when online.
+        if !read_only {
+            net.start_expiry_sweeper(self.rt.handle());
+            if !offline_only {
+                net.start_receive_loop(self.rt.handle());
+            }
         }
 
         let socket_status = net.current_socket_status();
@@ -420,16 +421,24 @@ impl NativeCore {
     }
 
     pub fn mark_read(&self, conversation_id: &str) -> Result<(), CoreError> {
-        let newly_read = self.with_db(|db| db.mark_read(conversation_id))?;
-        if let Ok(convo) = self.with_db(|db| db.get_conversation(conversation_id, false)) {
+        let (newly_read, convo_opt, read_epoch, net_opt) = {
+            let guard = self.session.lock().map_err(|_| core_err("session lock poisoned".into()))?;
+            let sess = guard.as_ref().ok_or_else(|| core_err("Core not initialized".into()))?;
+            let db = sess.db.lock().map_err(|_| core_err("db lock poisoned".into()))?;
+            let read_epoch = sess.net.current_account_epoch();
+            let newly_read = db.mark_read(conversation_id)?;
+            let convo_opt = db.get_conversation(conversation_id, false).ok();
+            (newly_read, convo_opt, read_epoch, Some(Arc::clone(&sess.net)))
+        };
+        if let Some(convo) = convo_opt {
             (self.on_event)(CoreEvent::ConversationsUpdated(vec![convo]));
         }
         if !newly_read.is_empty()
-            && let Ok(net) = self.net()
+            && let Some(net) = net_opt
         {
             let cid = conversation_id.to_owned();
             self.rt.spawn(async move {
-                net.send_read_receipts(&cid, newly_read).await;
+                net.send_read_receipts(read_epoch, &cid, newly_read).await;
             });
         }
         Ok(())

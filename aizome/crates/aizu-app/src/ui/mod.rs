@@ -575,7 +575,7 @@ fn view_overlay(state: &AizuState, overlay: &Overlay) -> Element<Msg> {
         Overlay::QuickSwitcher { query, selected } => view_quick_switcher(state, query, *selected),
         Overlay::GlobalSearch { query, results, searching } => view_global_search(query, results, *searching),
         Overlay::Settings { tab } => view_settings(state, *tab),
-        Overlay::Lightbox { title, subtitle, image_key, file_path } => {
+        Overlay::Lightbox { title, subtitle, image_key, file_path, .. } => {
             view_lightbox(state, title, subtitle, image_key, file_path.as_deref())
         }
         Overlay::ReactionPicker { message_id } => view_reaction_picker(message_id),

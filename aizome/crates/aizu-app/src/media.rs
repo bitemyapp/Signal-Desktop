@@ -73,6 +73,20 @@ impl MediaCache {
         self.images.insert(key, img);
     }
 
+    pub fn remove(&mut self, key: &str) {
+        self.images.remove(key);
+        self.in_flight.remove(key);
+        self.failed.remove(key);
+        self.order.retain(|k| k != key);
+    }
+
+    pub fn remove_prefix(&mut self, prefix: &str) {
+        self.images.retain(|k, _| !k.starts_with(prefix));
+        self.in_flight.retain(|k, _| !k.starts_with(prefix));
+        self.failed.retain(|k, _| !k.starts_with(prefix));
+        self.order.retain(|k| !k.starts_with(prefix));
+    }
+
     pub fn clear(&mut self) {
         self.images.clear();
         self.order.clear();
