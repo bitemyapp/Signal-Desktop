@@ -40,6 +40,7 @@ pub struct ParsedProvisioning {
     pub auth_credential_salt: Option<Vec<u8>>,
     pub master_key: Option<Vec<u8>>,
     pub account_entropy_pool: Option<String>,
+    pub media_root_backup_key: Option<Vec<u8>>,
     pub read_receipts: Option<bool>,
     pub provisioning_code: String,
 }
@@ -178,6 +179,7 @@ pub fn decrypt_and_parse_provision_envelope(
         .account_entropy_pool
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let media_root_backup_key = msg.media_root_backup_key.filter(|b| !b.is_empty());
     let read_receipts = msg.read_receipts;
 
     Ok(ParsedProvisioning {
@@ -192,6 +194,7 @@ pub fn decrypt_and_parse_provision_envelope(
         auth_credential_salt,
         master_key,
         account_entropy_pool,
+        media_root_backup_key,
         read_receipts,
         provisioning_code,
     })
@@ -350,13 +353,14 @@ pub fn persist_linked_account(
     auth_credential_salt: Option<&[u8]>,
     master_key: Option<&[u8]>,
     account_entropy_pool: Option<&str>,
+    media_root_backup_key: Option<&[u8]>,
     read_receipts: Option<bool>,
 ) -> Result<bool, CoreError> {
     // Wrap the ENTIRE account-switch/relink persistence (wipe or protocol clear + credentials +
-    // salt + masterKey/accountEntropyPool + read-receipt preference + initial-sync marker +
-    // ACI/PNI signed, last-resort, and one-time prekeys + Desktop next-ID counters) in ONE
-    // crash-atomic SQLite SAVEPOINT so a crash can NEVER leave a registered device with
-    // credentials committed but advertised private prekeys missing!
+    // salt + masterKey/accountEntropyPool/backupMediaRootKey + read-receipt preference +
+    // initial-sync & storage-sync markers + ACI/PNI signed, last-resort, and one-time prekeys +
+    // Desktop next-ID counters) in ONE crash-atomic SQLite SAVEPOINT so a crash can NEVER leave
+    // a registered device with credentials committed but advertised private prekeys missing!
     let wiped_different_account = db.in_savepoint("aizu_persist_link_atomic", || {
         // Match Signal-Desktop `ts/util/isRelinkingToSameAccount.std.ts` (`AccountManager.createAccount`):
         // Read previous ACI / E164 independently of `account_credentials()` (which returns None on
@@ -381,9 +385,11 @@ pub fn persist_linked_account(
         } else {
             let _ = db.remove_item("authCredentialSalt");
         }
-        // Persist `accountEntropyPool` and `masterKey` (deriving `masterKey` from AEP when
-        // `ProvisionMessage.masterKey` is omitted, matching Desktop `background.preload.ts:3750`)
-        // so freshly QR-linked profiles have full Signal Storage Service encryption support!
+        // Persist `accountEntropyPool`, `masterKey` (deriving `masterKey` from AEP when
+        // `ProvisionMessage.masterKey` is omitted, matching Desktop `background.preload.ts:3750`),
+        // and `backupMediaRootKey` (matching Desktop `AccountManager.preload.ts:1353` &
+        // `Client.preload.ts:485`, base64-encoded bytes in `items.value`) so freshly QR-linked
+        // profiles have full Storage Service & Desktop backup-media key compatibility!
         let derived_mk: Option<Vec<u8>> = master_key
             .filter(|k| k.len() == 32)
             .map(|k| k.to_vec())
@@ -399,13 +405,22 @@ pub fn persist_linked_account(
             db.put_item("masterKey", &serde_json::json!(B64.encode(&mk)))?;
             let _ = db.remove_item("storageKey");
         }
+        if let Some(mrbk) = media_root_backup_key.filter(|k| !k.is_empty()) {
+            db.put_item("backupMediaRootKey", &serde_json::json!(B64.encode(mrbk)))?;
+        }
         // Match Signal-Desktop `ProvisioningCipher.node.ts:151` + `AccountManager.preload.ts:1361`:
         // an absent `ProvisionMessage.readReceipts` explicitly defaults to `false` (even on
         // same-account relink where an older local setting may have been `true`).
         db.set_setting_bool("read-receipt-setting", read_receipts.unwrap_or(false))?;
-        // Persist an explicit initial-sync marker so slow (>20s) connects or restarts after linking
-        // ALWAYS request Contacts, Blocked, and Configuration from the primary device!
+        // Persist explicit initial-sync, initial-contact-sync, and Storage Service pull markers so:
+        // - `aizuNeedsInitialSync`: requests Contacts, Blocked, and Configuration on first connect
+        // - `aizuAwaitingInitialContactSync`: stays true UNTIL the Contacts sync response actually
+        //   arrives and is applied (so same-account relinks apply updated disappearing-message timers!)
+        // - `aizuNeedsStorageSync`: pulls pre-existing Storage Service contact verifications on
+        //   first connection (matching Desktop `background.preload.ts:1970`)!
         db.put_item("aizuNeedsInitialSync", &serde_json::json!(true))?;
+        db.put_item("aizuAwaitingInitialContactSync", &serde_json::json!(true))?;
+        db.put_item("aizuNeedsStorageSync", &serde_json::json!(true))?;
         let _ = db.remove_item("senderCertificateNoE164");
         let _ = db.remove_item("senderCertificate");
         let _ = db.remove_item("groupCredentials");
@@ -1117,6 +1132,7 @@ mod tests {
             sender_certificate: None,
         };
         let sample_aep = "a".repeat(64);
+        let sample_mrbk = [0x5Au8; 32];
         persist_linked_account(
             &db,
             &creds,
@@ -1125,6 +1141,7 @@ mod tests {
             None,
             None,
             Some(&sample_aep),
+            Some(&sample_mrbk),
             Some(true),
         )
         .expect("persist");
@@ -1137,6 +1154,19 @@ mod tests {
             Some(derive_master_key_from_aep(&sample_aep).as_slice()),
             "persist_linked_account must derive and persist masterKey from accountEntropyPool"
         );
+        assert_eq!(
+            db.load_item_bytes("backupMediaRootKey").as_deref(),
+            Some(sample_mrbk.as_slice()),
+            "persist_linked_account must persist mediaRootBackupKey into Desktop's backupMediaRootKey item"
+        );
+        assert!(
+            db.get_setting_bool("aizuNeedsStorageSync", false),
+            "freshly linked account must schedule an initial Storage Service sync"
+        );
+        assert!(
+            db.get_setting_bool("aizuAwaitingInitialContactSync", false),
+            "linked account must keep aizuAwaitingInitialContactSync true until Contacts sync arrives"
+        );
 
         // Round 11 GPT H10: same-account relink with `read_receipts = None` MUST reset
         // `read-receipt-setting` back to `false` (matching Desktop ProvisioningCipher.node.ts:151)!
@@ -1145,6 +1175,7 @@ mod tests {
             &creds,
             &aci_keys,
             Some(&pni_keys),
+            None,
             None,
             None,
             None,

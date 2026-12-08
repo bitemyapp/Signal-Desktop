@@ -191,10 +191,17 @@ impl ChatListener for ReadOnlyVerifyListener {
     fn connection_interrupted(&mut self, _disconnect_cause: Option<BridgedError<SendError>>) {}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageVerifyUpload {
+    Uploaded,
+    MissingKey,
+    NoManifest,
+}
+
 /// Bounded in-memory send log entry used to answer legitimate `DecryptionErrorMessage` resend
 /// requests within 24h (recipient-bound so arbitrary peers cannot request unrelated messages).
 #[derive(Clone)]
-struct SentContentEntry {
+pub(crate) struct SentContentEntry {
     message_id: String,
     timestamp: u64,
     recorded_at: Instant,
@@ -774,7 +781,17 @@ impl SignalNet {
         })
         .await
         .map_err(|e| core_err(format!("Read-only verify listener init failed: {e}")))?;
-        *self.auth_conn.write().await = Some(arc);
+        let op_epoch = self.current_account_epoch();
+        {
+            let mut owner_g = self.auth_conn_owner.write().await;
+            let mut conn_g = self.auth_conn.write().await;
+            *conn_g = Some(arc);
+            *owner_g = Some((
+                normalize_service_id(&creds.aci),
+                creds.device_id,
+                op_epoch,
+            ));
+        }
         Ok(())
     }
 
@@ -1067,10 +1084,15 @@ impl SignalNet {
     }
 
     /// Update a contact's `identityState` (`VERIFIED` / `DEFAULT`) + `identityKey` inside Signal's
-    /// Storage Service (`storage.signal.org/v1/storage/`), update local `storageID`/`storageVersion`,
-    /// and notify linked Desktop/Android/iOS devices via `SyncMessage::FetchLatest(STORAGE_MANIFEST)`!
-    /// Returns `Ok(false)` if this account has no stored `masterKey`/`accountEntropyPool`/`storageKey`,
-    /// `Ok(true)` once uploaded & notified, or `Err` on transient network/conflict/notification failure!
+    /// Storage Service (`storage.signal.org/v1/storage/`), record Aizu's own lookup hint
+    /// (`aizuStorageIdHint`), and notify linked Desktop/Android/iOS devices via
+    /// `SyncMessage::FetchLatest(STORAGE_MANIFEST)`!
+    /// Returns:
+    /// - `Ok(StorageVerifyUpload::Uploaded)` once uploaded & notified
+    /// - `Ok(StorageVerifyUpload::MissingKey)` if no `masterKey`/`accountEntropyPool`/`storageKey`
+    ///   is stored yet (callers MUST keep the queued verification row until `SyncMessage::Keys` arrives!)
+    /// - `Ok(StorageVerifyUpload::NoManifest)` if `/v1/storage/manifest` returned 404
+    /// - `Err` on transient network/conflict/notification failure!
     async fn upload_contact_verification_to_storage_service(
         &self,
         creds: &AccountCredentials,
@@ -1078,7 +1100,7 @@ impl SignalNet {
         target_aci: &str,
         expected_pk: &[u8],
         verified: bool,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<StorageVerifyUpload, CoreError> {
         let aci_norm = normalize_service_id(target_aci);
         let aci_bin_opt = uuid::Uuid::parse_str(&aci_norm)
             .ok()
@@ -1089,14 +1111,18 @@ impl SignalNet {
                 return Err(core_err("Account changed before Storage Service upload".into()));
             }
             let Some(storage_key) = Self::load_storage_service_key(&db) else {
-                return Ok(false);
+                return Ok(StorageVerifyUpload::MissingKey);
             };
             let convo_raw = db
                 .find_conversation_id_by_service_id(&aci_norm)
                 .and_then(|cid| db.get_conversation_raw(&cid));
             let local_sid = convo_raw
                 .as_ref()
-                .and_then(|c| c.get("storageID").and_then(Value::as_str))
+                .and_then(|c| {
+                    c.get("aizuStorageIdHint")
+                        .or_else(|| c.get("storageID"))
+                        .and_then(Value::as_str)
+                })
                 .and_then(|s| B64.decode(s.trim()).ok());
             (storage_key, local_sid, convo_raw)
         };
@@ -1150,7 +1176,7 @@ impl SignalNet {
                 .await
                 .map_err(|e| core_err(format!("GET storage manifest: {e}")))?;
             if manifest_http.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(false);
+                return Ok(StorageVerifyUpload::NoManifest);
             }
             if !manifest_http.status().is_success() {
                 return Err(core_err(format!(
@@ -1375,7 +1401,7 @@ impl SignalNet {
             };
             let fetch_ts = self.next_outgoing_timestamp();
             self.send_sync_content(creds, &fetch_sync, fetch_ts).await?;
-            return Ok(true);
+            return Ok(StorageVerifyUpload::Uploaded);
         }
         Err(core_err("Storage Service manifest conflict persisted after 3 retries".into()))
     }
@@ -1533,25 +1559,42 @@ impl SignalNet {
         }
 
         let mut updated_convos = Vec::new();
+        let mut any_apply_err = false;
         if let Ok(db) = self.db.lock() {
             if self.current_account_epoch() != op_epoch {
                 return Ok(());
             }
             for (aci, pk, ver, sid_b64) in parsed_contacts {
-                if let Ok(Some(convo)) = db.apply_contact_verification_from_storage_service(
+                match db.apply_contact_verification_from_storage_service(
                     &aci,
                     &pk,
                     ver,
                     &sid_b64,
                     outer_manifest.version,
                 ) {
-                    updated_convos.push(convo);
+                    Ok(Some(convo)) => updated_convos.push(convo),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!(
+                            "Storage Service verification write failed for {aci} (keeping aizuNeedsStorageSync for reconnect retry): {e}"
+                        );
+                        any_apply_err = true;
+                    }
                 }
             }
-            let _ = db.put_item("aizuNeedsStorageSync", &json!(false));
+            // ONLY clear `aizuNeedsStorageSync` when EVERY contact verification write committed
+            // cleanly so a disk-full failure on one contact never loses its reconnect retry (R19 M3)!
+            if !any_apply_err {
+                let _ = db.put_item("aizuNeedsStorageSync", &json!(false));
+            }
         }
         if !updated_convos.is_empty() {
             self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(updated_convos));
+        }
+        if any_apply_err {
+            return Err(core_err(
+                "One or more Storage Service contact verification writes failed".into(),
+            ));
         }
         Ok(())
     }
@@ -1937,11 +1980,15 @@ impl SignalNet {
         creds: &AccountCredentials,
         conversation_id: &str,
     ) -> Result<(String, String, Vec<u8>), CoreError> {
+        let op_epoch = self.current_account_epoch();
         if let Ok(res) = self.resolve_call_peer(conversation_id) {
             return Ok(res);
         }
         let sid_opt = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed during call setup".into()));
+            }
             let convo = db
                 .get_conversation_raw(conversation_id)
                 .ok_or_else(|| core_err("Conversation not found".into()))?;
@@ -1954,16 +2001,26 @@ impl SignalNet {
                 .and_then(Value::as_str)
                 .map(normalize_service_id)
         };
-        // Clone `auth_conn` in a standalone statement so the RwLock read guard is dropped BEFORE
-        // acquiring `peer_send_lock` (preventing Tokio writer-priority deadlock on reconnect/stop).
-        let conn_opt = self.auth_conn.read().await.clone();
+        // Fence prekey lookup against account relinks using `require_auth_conn_for_creds` (R19 H7)
+        // so an Account A call worker still in `Reserving` can NEVER issue a prekey GET over
+        // Account B's authenticated socket!
+        let conn_opt = self.require_auth_conn_for_creds(creds).await.ok();
+        if self.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed during call setup".into()));
+        }
         if let Some(sid) = sid_opt
             && let Some(conn) = conn_opt
             && let Some(target_sid) = ServiceId::parse_from_service_id_string(&sid)
         {
             let send_lock = self.peer_send_lock(&sid);
             let _send_guard = send_lock.lock().await;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed during call setup".into()));
+            }
             let _ = self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await;
+        }
+        if self.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed during call setup".into()));
         }
         self.resolve_call_peer(conversation_id)
     }
@@ -1986,28 +2043,41 @@ impl SignalNet {
         creds: &AccountCredentials,
         sid: &str,
     ) -> Result<(String, String, Vec<u8>), CoreError> {
+        let op_epoch = self.current_account_epoch();
         if let Ok(res) = self.resolve_call_peer_by_sid(sid) {
             return Ok(res);
         }
-        // Clone `auth_conn` before acquiring `peer_send_lock` so the RwLock read guard is dropped first.
-        let conn_opt = self.auth_conn.read().await.clone();
+        // Fence prekey lookup against account relinks via `require_auth_conn_for_creds` (R19 H7).
+        let conn_opt = self.require_auth_conn_for_creds(creds).await.ok();
+        if self.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed during call setup".into()));
+        }
         if let Some(conn) = conn_opt
             && let Some(target_sid) = ServiceId::parse_from_service_id_string(sid)
         {
             let send_lock = self.peer_send_lock(sid);
             let _send_guard = send_lock.lock().await;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed during call setup".into()));
+            }
             let _ = self.fetch_and_process_prekeys(&conn, creds, target_sid, "*").await;
+        }
+        if self.current_account_epoch() != op_epoch {
+            return Err(core_err("Account changed during call setup".into()));
         }
         self.resolve_call_peer_by_sid(sid)
     }
 
-    pub async fn fetch_ice_relays(&self) -> Vec<IceRelay> {
+    pub async fn fetch_ice_relays(&self, creds: Option<&AccountCredentials>) -> Vec<IceRelay> {
         #[derive(Deserialize)]
         struct RelaysResp {
             #[serde(default)]
             relays: Vec<IceRelay>,
         }
-        let Some(conn) = self.auth_conn.read().await.clone() else {
+        let Some(conn) = (match creds {
+            Some(c) => self.require_auth_conn_for_creds(c).await.ok(),
+            None => self.auth_conn.read().await.clone(),
+        }) else {
             return Vec::new();
         };
         let Ok(path) = "/v2/calling/relays".parse() else {
@@ -2093,6 +2163,7 @@ impl SignalNet {
                 false,
                 urgent,
                 Some(group_conversation_id),
+                None,
             )
             .await
         }
@@ -2349,6 +2420,10 @@ impl SignalNet {
                         this_c
                             .maybe_request_initial_sync(&creds_c, connect_epoch)
                             .await;
+                        // Drain queued local verification uploads BEFORE pulling the Storage
+                        // Service manifest on reconnect so an offline local clear/verify is
+                        // uploaded first rather than racing a stale remote manifest (R19 H2)!
+                        this_c.drain_pending_sync_transcripts().await;
                         let needs_storage_sync = this_c
                             .db
                             .lock()
@@ -5352,11 +5427,22 @@ impl SignalNet {
                 ..Default::default()
             };
             let _ = self
-                .send_content_to_service_id(creds, &target_norm, &skdm_content, now_ms(), false, false)
+                .send_content_to_service_id_checked(
+                    creds,
+                    &target_norm,
+                    &skdm_content,
+                    now_ms(),
+                    false,
+                    false,
+                    None,
+                    Some((account_epoch, source_e164, entry)),
+                )
                 .await;
         }
-        // Re-verify membership, block status, expiry/erasure, and account epoch immediately before
-        // resending the original content (closing any race with concurrent leave/removal!).
+        // Re-verify membership, block status (including certified E.164!), expiry/erasure, and
+        // account epoch BOTH before AND inside `send_content_to_service_id_checked` AFTER
+        // acquiring `peer_send_lock` (and again before `c.send_message` after any prekey fetch)
+        // so a phone-number block taking effect while queued can NEVER be bypassed (R19 H6)!
         let (still_ok, _) = self.is_dem_resend_still_authorized(
             creds,
             account_epoch,
@@ -5368,13 +5454,15 @@ impl SignalNet {
             return;
         }
         if let Err(e) = self
-            .send_content_to_service_id(
+            .send_content_to_service_id_checked(
                 creds,
                 &target_norm,
                 &entry.content,
                 entry.timestamp,
                 false,
                 false,
+                None,
+                Some((account_epoch, source_e164, entry)),
             )
             .await
         {
@@ -5590,7 +5678,8 @@ impl SignalNet {
                                     ack_ok = false;
                                 } else {
                                     let is_initial_sync = db.load_item_u64("synced_at").is_none()
-                                        || db.get_setting_bool("aizuNeedsInitialSync", false);
+                                        || db.get_setting_bool("aizuNeedsInitialSync", false)
+                                        || db.get_setting_bool("aizuAwaitingInitialContactSync", false);
                                     let mut seen_cids: HashSet<String> = HashSet::new();
                                     for (details, av) in staged {
                                         let aci = extract_service_id(
@@ -5627,6 +5716,7 @@ impl SignalNet {
                                         updated.extend(cleared);
                                     }
                                     let _ = db.put_item("synced_at", &json!(now_ms()));
+                                    let _ = db.remove_item("aizuAwaitingInitialContactSync");
                                 }
                             } else {
                                 ack_ok = false;
@@ -6023,9 +6113,11 @@ impl SignalNet {
                 }
             }
             Some(signalservice::sync_message::Content::Keys(keys)) => {
-                // Match Desktop `background.preload.ts:3733-3780`: update `accountEntropyPool` and
-                // `masterKey` (deriving `masterKey` from AEP when omitted) so linked devices always
-                // stay in sync with the primary phone's Storage Service root key!
+                // Match Desktop `background.preload.ts:3733-3795`: update `accountEntropyPool`,
+                // `masterKey` (deriving `masterKey` from AEP when omitted), and `backupMediaRootKey`,
+                // then immediately drain any verification uploads that were waiting on a missing key
+                // AND pull Storage Service contact verifications (`syncAfterNewKey`, R19 M1/M2/M7)!
+                let mut trigger_storage_sync = false;
                 if creds.device_id != 1
                     && let Ok(db) = self.db.lock()
                     && self.current_account_epoch() == account_epoch
@@ -6049,6 +6141,23 @@ impl SignalNet {
                     if let Some(mk) = derived_mk {
                         let _ = db.put_item("masterKey", &json!(B64.encode(&mk)));
                         let _ = db.remove_item("storageKey");
+                        let _ = db.put_item("aizuNeedsStorageSync", &json!(true));
+                        trigger_storage_sync = true;
+                    }
+                    if let Some(mrbk) = keys.media_root_backup_key.as_deref().filter(|b| !b.is_empty()) {
+                        let _ = db.put_item("backupMediaRootKey", &json!(B64.encode(mrbk)));
+                    } else {
+                        let _ = db.remove_item("backupMediaRootKey");
+                    }
+                }
+                if trigger_storage_sync {
+                    self.drain_pending_sync_transcripts().await;
+                    self.pending_notify.notify_one();
+                    if let Err(e) = self
+                        .sync_contact_verifications_from_storage_service(creds, account_epoch)
+                        .await
+                    {
+                        log::warn!("Keys sync Storage Service pull deferred to reconnect: {e}");
                     }
                 }
             }
@@ -6430,7 +6539,7 @@ impl SignalNet {
             let Some((target_aci, expected_pk, is_verified)) = live_verified_target else {
                 return true;
             };
-            if let Err(e) = self
+            match self
                 .upload_contact_verification_to_storage_service(
                     creds,
                     op_epoch,
@@ -6440,10 +6549,22 @@ impl SignalNet {
                 )
                 .await
             {
-                log::warn!(
-                    "Storage Service contact verification upload failed (retained for reconnect): {e}"
-                );
-                return false;
+                Ok(StorageVerifyUpload::Uploaded) | Ok(StorageVerifyUpload::NoManifest) => {}
+                Ok(StorageVerifyUpload::MissingKey) => {
+                    // Storage Service key is not installed yet (waiting for `SyncMessage::Keys`).
+                    // Retain the queued verification row without deleting it so it uploads as soon
+                    // as `SyncMessage::Keys` arrives (R19 M2)!
+                    log::debug!(
+                        "Storage Service contact verification upload deferred until storage key arrives"
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Storage Service contact verification upload failed (retained for reconnect): {e}"
+                    );
+                    return false;
+                }
             }
             return match self.send_sync_content(creds, sync_content, timestamp).await {
                 Ok(()) => {
@@ -6573,16 +6694,24 @@ impl SignalNet {
         if self.current_account_epoch() != op_epoch {
             return;
         }
-        let rows = {
+        let (rows, has_storage_key) = {
             let Ok(db) = self.db.lock() else { return };
             if self.current_account_epoch() != op_epoch {
                 return;
             }
-            db.list_pending_sync_transcripts(&creds.aci, 16)
+            (
+                db.list_pending_sync_transcripts(&creds.aci, 16),
+                Self::load_storage_service_key(&db).is_some(),
+            )
         };
         for row in rows {
             if self.current_account_epoch() != op_epoch {
                 break;
+            }
+            // Skip queued `verified:*` rows without deleting them (and without head-of-line
+            // blocking regular Sent transcripts!) while waiting for `SyncMessage::Keys` (R19 M2).
+            if row.message_id.starts_with("verified:") && !has_storage_key {
+                continue;
             }
             let Ok(content) = Content::decode(row.content_bytes.as_slice()) else {
                 if let Ok(db) = self.db.lock()
@@ -6604,6 +6733,9 @@ impl SignalNet {
                 )
                 .await
             {
+                if row.message_id.starts_with("verified:") {
+                    continue;
+                }
                 break;
             }
         }
@@ -6750,6 +6882,29 @@ impl SignalNet {
                     db.delete_pending_body_attachment(&mid);
                     continue;
                 };
+                let is_body_att_undownloaded = |ba: &Value| -> bool {
+                    match ba.get("pending").and_then(Value::as_bool) {
+                        Some(true) => true,
+                        Some(false) => false,
+                        None => {
+                            let has_path = ba
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .is_some_and(|p| !p.is_empty());
+                            let has_cdn = ba
+                                .get("cdnKey")
+                                .or_else(|| ba.get("transitCdnKey"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|k| !k.is_empty())
+                                || ba
+                                    .get("cdnId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|k| !k.is_empty())
+                                || ba.get("id").and_then(Value::as_u64).is_some_and(|id| id > 0);
+                            !has_path && has_cdn
+                        }
+                    }
+                };
                 let norm_long_atts = db.load_all_long_message_attachments_json(&mid);
                 let mut out = Vec::new();
                 if let Some(hist) = raw.get("editHistory").and_then(Value::as_array) {
@@ -6759,7 +6914,7 @@ impl SignalNet {
                             .filter(|v| !v.is_null())
                             .or_else(|| norm_long_atts.get(&(idx as i64)));
                         if let Some(ba) = ba_opt
-                            && ba.get("pending").and_then(Value::as_bool) == Some(true)
+                            && is_body_att_undownloaded(ba)
                             && let Some(ts) = rev.get("timestamp").and_then(Value::as_u64)
                             && let Some(ptr) = json_to_attachment_pointer(ba)
                         {
@@ -6775,7 +6930,7 @@ impl SignalNet {
                     .filter(|v| !v.is_null())
                     .or_else(|| norm_long_atts.get(&-1));
                 if let Some(ba) = root_ba_opt
-                    && ba.get("pending").and_then(Value::as_bool) == Some(true)
+                    && is_body_att_undownloaded(ba)
                     && let Some(root_ts) = raw
                         .get("editMessageTimestamp")
                         .or_else(|| raw.get("sent_at"))
@@ -6890,26 +7045,42 @@ impl SignalNet {
                     for idx in &cleared_norm_indices {
                         db.clear_long_message_attachment_row(&mid, *idx);
                     }
+                    let is_ba_pending = |ba: &Value| -> bool {
+                        match ba.get("pending").and_then(Value::as_bool) {
+                            Some(true) => true,
+                            Some(false) => false,
+                            None => {
+                                let has_path = ba
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|p| !p.is_empty());
+                                let has_cdn = ba
+                                    .get("cdnKey")
+                                    .or_else(|| ba.get("transitCdnKey"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|k| !k.is_empty())
+                                    || ba
+                                        .get("cdnId")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|k| !k.is_empty())
+                                    || ba.get("id").and_then(Value::as_u64).is_some_and(|id| id > 0);
+                                !has_path && has_cdn
+                            }
+                        }
+                    };
                     let norm_still_pending = db
                         .load_all_long_message_attachments_json(&mid)
                         .values()
-                        .any(|ba| ba.get("pending").and_then(Value::as_bool) == Some(true));
+                        .any(is_ba_pending);
                     let still_pending = norm_still_pending
                         || raw
                             .get("bodyAttachment")
-                            .and_then(|v| v.get("pending"))
-                            .and_then(Value::as_bool)
-                            == Some(true)
+                            .is_some_and(is_ba_pending)
                         || raw
                             .get("editHistory")
                             .and_then(Value::as_array)
                             .is_some_and(|h| {
-                                h.iter().any(|r| {
-                                    r.get("bodyAttachment")
-                                        .and_then(|v| v.get("pending"))
-                                        .and_then(Value::as_bool)
-                                        == Some(true)
-                                })
+                                h.iter().any(|r| r.get("bodyAttachment").is_some_and(is_ba_pending))
                             });
                     if !still_pending {
                         db.delete_pending_body_attachment(&mid);
@@ -8645,7 +8816,7 @@ impl SignalNet {
             .clone()
             .ok_or_else(|| core_err("Not linked".into()))?;
         let now = self.next_outgoing_timestamp();
-        let (cid, convo_raw, target_ts) = {
+        let (cid, convo_raw, target_ts, was_ever_delivered) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed before deleting message".into()));
@@ -8697,8 +8868,69 @@ impl SignalNet {
                 .or_else(|| m.get("timestamp"))
                 .and_then(Value::as_u64)
                 .unwrap_or(orig_ts);
-            (cid, c, target_ts)
+            // Determine whether ANY recipient (or linked device) actually received this message:
+            // partially delivered group messages have aggregate status `Error` AND >= 1 delivered
+            // recipient so they MUST send a remote Delete proto, whereas completely undelivered
+            // local failures can be removed locally without sending a bogus Delete over the wire!
+            let any_send_state_delivered = m
+                .get("sendStateByConversationId")
+                .and_then(Value::as_object)
+                .is_some_and(|map| {
+                    map.values().any(|st| {
+                        matches!(
+                            st.get("status").and_then(Value::as_str),
+                            Some("Sent" | "Delivered" | "Read" | "Viewed")
+                        )
+                    })
+                });
+            let any_sent_to = m
+                .get("sent_to")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            let synced_flag = m.get("synced").and_then(Value::as_bool).unwrap_or(false);
+            let has_errors = m
+                .get("errors")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            let is_failed_status = matches!(
+                m.get("status").and_then(Value::as_str),
+                Some("error" | "sending")
+            );
+            let was_ever_delivered = any_send_state_delivered
+                || any_sent_to
+                || synced_flag
+                || (!has_errors && !is_failed_status);
+            (cid, c, target_ts, was_ever_delivered)
         };
+        if !was_ever_delivered {
+            // Message never reached any remote recipient: cleanly delete locally without sending
+            // a remote Delete proto (works offline too!).
+            let (removed_cid, updated_convo) = {
+                let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                if self.current_account_epoch() != op_epoch {
+                    return Err(core_err("Account changed while deleting message".into()));
+                }
+                self.purge_sent_content_with_db(&db, message_id);
+                let removed = db.delete_message_local(message_id)?;
+                let convo = removed
+                    .as_deref()
+                    .and_then(|c| db.get_conversation(c, false).ok());
+                (removed, convo)
+            };
+            if let Some(conversation_id) = removed_cid {
+                self.emit_for_epoch(
+                    op_epoch,
+                    CoreEvent::MessageRemoved {
+                        id: message_id.to_owned(),
+                        conversation_id,
+                    },
+                );
+            }
+            if let Some(c) = updated_convo {
+                self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![c]));
+            }
+            return Ok(());
+        }
         let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
         let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
             master_key: decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec()),
@@ -10567,7 +10799,29 @@ impl SignalNet {
         let mut proto_atts = Vec::with_capacity(att_records.len());
         let mut uploaded_meta: Vec<(usize, i64, u32, String, String, String, u64, String)> = Vec::new();
         let mut prep_err: Option<CoreError> = None;
+        let is_still_retryable = || -> Result<bool, CoreError> {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed while retrying message".into()));
+            }
+            let Some(cur) = db.get_message_raw(message_id) else {
+                return Ok(false);
+            };
+            let erased = cur
+                .get("deletedForEveryone")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || cur.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                || !db.is_message_alive_for_media(message_id, now_ms());
+            Ok(!erased)
+        };
         for (idx, rec) in att_records.iter().enumerate() {
+            if !is_still_retryable()? {
+                if let Ok(db) = self.db.lock() {
+                    self.purge_sent_content_with_db(&db, message_id);
+                }
+                return Ok(None);
+            }
             let plain_res = if let Some(ref rel) = rec.path {
                 match crate::crypto::safe_join_inside(&att_root, rel) {
                     Some(full) if full.is_file() => crate::crypto::read_local_attachment(
@@ -10591,6 +10845,12 @@ impl SignalNet {
                 }
             };
             let enc = encrypt_attachment_v2(&bytes);
+            if !is_still_retryable()? {
+                if let Ok(db) = self.db.lock() {
+                    self.purge_sent_content_with_db(&db, message_id);
+                }
+                return Ok(None);
+            }
             match self.upload_attachment_to_cdn(&creds, &enc.ciphertext).await {
                 Ok((cdn_num, cdn_key)) => {
                     uploaded_meta.push((
@@ -10631,13 +10891,25 @@ impl SignalNet {
             }
         }
         // Persist newly uploaded CDN pointers directly into Desktop's canonical `message_attachments`
-        // table (and legacy JSON `attachments` if present) so normalized Desktop rows are always updated!
+        // table (and legacy JSON `attachments` if present) ONLY if the message was NOT deleted,
+        // retracted via Delete-for-Everyone, or expired during the CDN upload (R19 H5)!
         if prep_err.is_none()
             && !uploaded_meta.is_empty()
             && let Ok(db) = self.db.lock()
         {
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed while retrying attachment upload".into()));
+            }
+            let alive = db.get_message_raw(message_id).is_some_and(|cur| {
+                !cur.get("deletedForEveryone")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && !cur.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                    && db.is_message_alive_for_media(message_id, now_ms())
+            });
+            if !alive {
+                self.purge_sent_content_with_db(&db, message_id);
+                return Ok(None);
             }
             for (idx, order_in_msg, cdn_num, cdn_key, key_b64, digest_b64, size, pt_hash_hex) in
                 uploaded_meta
@@ -10673,6 +10945,12 @@ impl SignalNet {
             None
         };
         let (dm_body, long_text_att) = if prep_err.is_none() {
+            if !is_still_retryable()? {
+                if let Ok(db) = self.db.lock() {
+                    self.purge_sent_content_with_db(&db, message_id);
+                }
+                return Ok(None);
+            }
             match self.prepare_wire_body_and_long_attachment(&creds, &body).await {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -10685,6 +10963,15 @@ impl SignalNet {
         };
         if let Some(long_ptr) = long_text_att {
             proto_atts.insert(0, long_ptr);
+        }
+
+        // Re-check Delete-for-Everyone / erasure / expiry immediately BEFORE transmitting any
+        // in-memory content or CDN attachment pointers to remaining recipients (R19 H5)!
+        if !is_still_retryable()? {
+            if let Ok(db) = self.db.lock() {
+                self.purge_sent_content_with_db(&db, message_id);
+            }
+            return Ok(None);
         }
 
         let share_profile = convo_raw
@@ -10876,7 +11163,14 @@ impl SignalNet {
             if self.current_account_epoch() != op_epoch {
                 return Ok(None);
             }
-            if db.get_message_raw(message_id).is_none() {
+            let still_alive = db.get_message_raw(message_id).is_some_and(|cur| {
+                !cur.get("deletedForEveryone")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && !cur.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                    && db.is_message_alive_for_media(message_id, now_after_send)
+            });
+            if !still_alive {
                 self.purge_sent_content_with_db(&db, message_id);
                 return Ok(None);
             }
@@ -11262,7 +11556,7 @@ impl SignalNet {
         let share_profile = convo_raw
             .get("profileSharing")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let dm = DataMessage {
             body: dm_body.or_else(|| Some(String::new())),
             attachments: wire_atts,
@@ -11854,6 +12148,7 @@ impl SignalNet {
             online_only,
             urgent,
             None,
+            None,
         )
         .await
         .map(|_| ())
@@ -11869,6 +12164,7 @@ impl SignalNet {
         online_only: bool,
         urgent: bool,
         group_key_guard: Option<&str>,
+        dem_guard: Option<(u64, Option<&str>, &SentContentEntry)>,
     ) -> Result<bool, CoreError> {
         let send_epoch = self.current_account_epoch();
         let target_norm = normalize_service_id(target_sid_str);
@@ -11883,6 +12179,18 @@ impl SignalNet {
             && !self.is_group_call_key_recipient_still_eligible(send_epoch, gcid, &creds.aci, &target_norm)?
         {
             return Ok(false);
+        }
+        if let Some((dem_epoch, dem_e164, dem_entry)) = dem_guard {
+            let (still_ok, _) = self.is_dem_resend_still_authorized(
+                creds,
+                dem_epoch,
+                &target_norm,
+                dem_e164,
+                dem_entry,
+            );
+            if !still_ok {
+                return Ok(false);
+            }
         }
 
         let conn = self.require_auth_conn_for_creds(creds).await?;
@@ -11959,6 +12267,18 @@ impl SignalNet {
                 )?
             {
                 return Ok(false);
+            }
+            if let Some((dem_epoch, dem_e164, dem_entry)) = dem_guard {
+                let (still_ok, _) = self.is_dem_resend_still_authorized(
+                    creds,
+                    dem_epoch,
+                    &target_norm,
+                    dem_e164,
+                    dem_entry,
+                );
+                if !still_ok {
+                    return Ok(false);
+                }
             }
             let ts = Timestamp::from_epoch_millis(timestamp);
             let res = conn
@@ -15308,6 +15628,7 @@ impl SignalNet {
                 prov.auth_credential_salt.as_deref(),
                 prov.master_key.as_deref(),
                 prov.account_entropy_pool.as_deref(),
+                prov.media_root_backup_key.as_deref(),
                 prov.read_receipts,
             )?;
             // Advance to `target_epoch` (`prep_epoch + 1`) and atomically publish
@@ -20578,6 +20899,7 @@ mod tests {
         vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
             id: 1,
             op_epoch: 1,
+            owner_aci: our_aci.to_owned(),
             conversation_id: alice_cid.clone(),
             duration_ms: 2500,
             ogg_bytes: b"OggS-relink-safe".to_vec(),
@@ -20593,6 +20915,226 @@ mod tests {
             flushed.len(),
             1,
             "retained voice recording must survive same-account relink epoch advance and flush cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn round19_regressions_relink_voice_flush_storage_interop_recycled_e164_and_long_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sql").join("db.sqlite");
+        let our_aci = "11111111-1111-4111-8111-111111111111";
+        let alice_aci = "22222222-2222-4222-8222-222222222222";
+        let bob_aci = "33333333-3333-4333-8333-333333333333";
+        let other_account_aci = "99999999-9999-4999-8999-999999999999";
+        let key_hex = "ab".repeat(32);
+        let hex_key = aizu_keyring::os_crypt::SecretHexKey::parse(key_hex.clone()).unwrap();
+
+        let db = SignalDb::open(dir.path(), &hex_key).unwrap();
+        db.ensure_aizu_aux_tables().unwrap();
+        db.put_item("uuid_id", &json!(our_aci)).unwrap();
+        let alice_cid = db.ensure_direct_conversation(alice_aci, None).unwrap();
+        let mut alice_raw = db.get_conversation_raw(&alice_cid).unwrap();
+        alice_raw["e164"] = json!("+15550001111");
+        alice_raw["name"] = json!("Alice Phone");
+        alice_raw["systemGivenName"] = json!("AliceSys");
+        alice_raw["systemFamilyName"] = json!("StorageOwned");
+        alice_raw["storageID"] = json!("ZGVza3RvcC1vcmlnLWlk");
+        alice_raw["storageVersion"] = json!(10);
+        alice_raw["needsStorageServiceSync"] = json!(true);
+        db.upsert_conversation_raw(&alice_cid, &alice_raw).unwrap();
+
+        // 1. Round 19 C1: Closing during a same-account relink (`prep_epoch` != `item.op_epoch`)
+        //    MUST flush retained voice notes matching `db.our_aci()` instead of discarding them,
+        //    while discarding notes owned by a different wiped account!
+        let vn = crate::voice_note::VoiceNoteManager::new(Arc::new(|_| {}));
+        vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
+            id: 10,
+            op_epoch: 1,
+            owner_aci: our_aci.to_owned(),
+            conversation_id: alice_cid.clone(),
+            duration_ms: 1800,
+            ogg_bytes: b"OggS-mid-relink".to_vec(),
+            last_error: "disk full".into(),
+        });
+        vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
+            id: 11,
+            op_epoch: 1,
+            owner_aci: other_account_aci.to_owned(),
+            conversation_id: alice_cid.clone(),
+            duration_ms: 1200,
+            ogg_bytes: b"OggS-other-account".to_vec(),
+            last_error: "disk full".into(),
+        });
+        let flushed = vn.flush_unsaved_recordings(&db, 999).unwrap();
+        assert_eq!(
+            flushed.len(),
+            1,
+            "mid-relink flush must persist same-account note regardless of prep_epoch and drop other-account note"
+        );
+        assert_eq!(flushed[0].duration_ms, 1800);
+
+        // 2. Round 19 H1: Recycled phone number in ContactSync MUST NOT hijack Alice's conversation!
+        let (bob_cid_opt, _) = db
+            .upsert_contact_from_sync(
+                Some(bob_aci),
+                Some("+15550001111"),
+                Some("Bob New Holder"),
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let bob_cid = bob_cid_opt.expect("bob conversation created");
+        assert_ne!(bob_cid, alice_cid, "recycled phone number must create a separate conversation for Bob");
+        let alice_after_recycle = db.get_conversation_raw(&alice_cid).unwrap();
+        assert_eq!(
+            alice_after_recycle["serviceId"].as_str(),
+            Some(alice_aci),
+            "Alice's conversation must retain Alice's ACI"
+        );
+        assert!(
+            alice_after_recycle.get("e164").is_none(),
+            "recycled e164 must be detached from Alice's old conversation"
+        );
+
+        // 3. Round 19 M6: Complete contact sync cleanup MUST clear `name` only, NEVER erasing
+        //    Storage-Service-owned `systemGivenName` / `systemFamilyName`!
+        let seen = std::collections::HashSet::from([bob_cid.clone()]);
+        let _ = db.clear_omitted_contact_sync_names(&seen, our_aci);
+        let alice_after_clear = db.get_conversation_raw(&alice_cid).unwrap();
+        assert!(alice_after_clear.get("name").is_none(), "omitted contact's contact-sync name cleared");
+        assert_eq!(
+            alice_after_clear.get("systemGivenName").and_then(Value::as_str),
+            Some("AliceSys"),
+            "Storage-Service-owned systemGivenName must survive complete contact sync"
+        );
+        assert_eq!(
+            alice_after_clear.get("systemFamilyName").and_then(Value::as_str),
+            Some("StorageOwned"),
+            "Storage-Service-owned systemFamilyName must survive complete contact sync"
+        );
+
+        // 4. Round 19 H2 + H3 + H4:
+        //    - Pending `verified:<aci>` blocks Storage Service pull from reverting offline clear
+        //    - Storage Service pull & upload NEVER mutate Desktop's `storageID`, `storageVersion`,
+        //      or clear `needsStorageServiceSync`!
+        let alice_pk = vec![0x05u8; 33];
+        db.save_identity_key(alice_aci, &alice_pk).unwrap();
+        db.set_verified_explicit_with_sync(
+            alice_aci,
+            &alice_pk,
+            false,
+            Some((our_aci, 5000, &[1u8, 2, 3][..])),
+        )
+        .unwrap();
+        assert!(
+            db.has_pending_sync_transcript_for_message(&format!("verified:{alice_aci}")),
+            "offline verification clear must be durably queued"
+        );
+        let pull_blocked = db
+            .apply_contact_verification_from_storage_service(
+                alice_aci,
+                &alice_pk,
+                1, // remote still says VERIFIED
+                "bmV3LXJlbW90ZS1pZA==",
+                11,
+            )
+            .unwrap();
+        assert!(
+            pull_blocked.is_none(),
+            "Storage Service pull must NOT overwrite contact with pending verified:<aci> upload"
+        );
+        assert_eq!(
+            db.load_identity_key(alice_aci).unwrap().verified,
+            0,
+            "local offline verification clear must stay DEFAULT until uploaded"
+        );
+        // After upload drains, update_conversation_storage_metadata must preserve Desktop's
+        // storageID, storageVersion, and needsStorageServiceSync!
+        db.update_conversation_storage_metadata(alice_aci, "bmV3LXVwbG9hZC1pZA==", 12)
+            .unwrap();
+        let alice_storage = db.get_conversation_raw(&alice_cid).unwrap();
+        assert_eq!(
+            alice_storage.get("storageID").and_then(Value::as_str),
+            Some("ZGVza3RvcC1vcmlnLWlk"),
+            "Aizu must NEVER overwrite Desktop's storageID"
+        );
+        assert_eq!(
+            alice_storage.get("storageVersion").and_then(Value::as_u64),
+            Some(10),
+            "Aizu must NEVER overwrite Desktop's storageVersion"
+        );
+        assert_eq!(
+            alice_storage.get("needsStorageServiceSync").and_then(Value::as_bool),
+            Some(true),
+            "Aizu must NEVER clear Desktop's needsStorageServiceSync flag"
+        );
+        assert_eq!(
+            alice_storage.get("aizuStorageIdHint").and_then(Value::as_str),
+            Some("bmV3LXVwbG9hZC1pZA=="),
+            "Aizu records its own lookup hint in aizuStorageIdHint"
+        );
+        // Clear pending queue row and apply remote verification: still must NOT overwrite storageID!
+        for row in db.list_pending_sync_transcripts(our_aci, 16) {
+            db.delete_pending_sync_transcript(&row.id);
+        }
+        let pull_applied = db
+            .apply_contact_verification_from_storage_service(
+                alice_aci,
+                &alice_pk,
+                1,
+                "cHVsbGVkLWlk",
+                13,
+            )
+            .unwrap();
+        assert!(pull_applied.is_some(), "once queue is empty, remote verification applies");
+        let alice_after_pull = db.get_conversation_raw(&alice_cid).unwrap();
+        assert_eq!(
+            alice_after_pull.get("storageID").and_then(Value::as_str),
+            Some("ZGVza3RvcC1vcmlnLWlk"),
+            "verification-only pull must NOT overwrite Desktop's storageID"
+        );
+
+        // 5. Round 19 M4: Desktop-queued normalized `long-message` row with `pending = 0`,
+        //    `path IS NULL`, and non-empty `transitCdnKey` MUST be backfilled & marked pending!
+        let m_long_id = "m-r19-desktop-queued-long";
+        db.save_message(
+            &json!({
+                "id": m_long_id,
+                "conversationId": alice_cid,
+                "type": "outgoing",
+                "sent_at": 6000,
+                "received_at": 6000,
+                "body": "Truncated prefix…",
+            }),
+            false,
+        )
+        .unwrap();
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{key_hex}'\";
+                     INSERT INTO message_attachments
+                       (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType, key, digest, pending, path, transitCdnKey, transitCdnNumber)
+                     VALUES
+                       ('{m_long_id}', -1, 'long-message', 0, '{alice_cid}', 6000, 4096, 'text/x-signal-plain', 'a2V5', 'ZGln', 0, NULL, 'cdn-queued-before-pending', 3);"
+                ))
+                .unwrap();
+        }
+        let ready_long = db.list_ready_pending_body_attachments(our_aci, 16);
+        assert!(
+            ready_long.iter().any(|(mid, _)| mid == m_long_id),
+            "Desktop long-message queued with pending=0 and path=NULL must be backfilled for download"
+        );
+        let norm_map = db.load_all_long_message_attachments_json(m_long_id);
+        assert_eq!(
+            norm_map.get(&-1).and_then(|v| v.get("pending")).and_then(Value::as_bool),
+            Some(true),
+            "load_all_long_message_attachments_json must mark path-empty CDN long-message rows as pending"
         );
     }
 }

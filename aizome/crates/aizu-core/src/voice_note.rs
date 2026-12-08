@@ -417,6 +417,11 @@ impl Drop for ActivePlayback {
 pub struct UnsavedVoiceRecording {
     pub id: u64,
     pub op_epoch: u64,
+    /// Normalized ACI of the account that recorded this voice note. Used by
+    /// `flush_unsaved_recordings` so closing during a same-account relink (after `prep_epoch`
+    /// advances but before rebind completes) still flushes/vetoes instead of discarding the note,
+    /// while a confirmed switch to a DIFFERENT account cleanly drops it!
+    pub owner_aci: String,
     pub conversation_id: String,
     pub duration_ms: u64,
     pub ogg_bytes: Vec<u8>,
@@ -484,13 +489,14 @@ impl VoiceNoteManager {
     }
 
     /// Attempt to flush all retained unsaved recordings into `aizu_draft_voice_notes` for the
-    /// current account epoch. Returns `Ok(())` when every recording is durably persisted (or
-    /// belonged to a superseded account epoch), or `Err(msg)` while retaining any still-unsaved
-    /// recordings in memory!
+    /// active account. Matches recordings by `owner_aci` against `db.our_aci()` (rather than raw
+    /// `op_epoch`) so closing during a same-account relink window (after `prep_epoch` advances
+    /// before rebind runs) NEVER silently drops a retained voice note, while a switch to a
+    /// different account cleanly discards recordings owned by the prior account.
     pub fn flush_unsaved_recordings(
         &self,
         db: &crate::db::SignalDb,
-        current_epoch: u64,
+        _current_epoch: u64,
     ) -> Result<Vec<aizu_protocol::WireDraftVoiceNote>, String> {
         let mut pending = match self.unsaved_recordings.lock() {
             Ok(mut g) => std::mem::take(&mut *g),
@@ -504,14 +510,18 @@ impl VoiceNoteManager {
         let mut still_failed = Vec::new();
         let mut first_err: Option<String> = None;
         for mut item in pending.drain(..) {
-            if item.op_epoch != current_epoch {
+            if let Some(ref cur_aci) = owner
+                && !item.owner_aci.is_empty()
+                && !cur_aci.eq_ignore_ascii_case(&item.owner_aci)
+            {
+                // Profile has switched to a different Signal account; discard prior account's note.
                 continue;
             }
             let res = match owner.as_deref() {
                 Some(aci) => db
                     .save_draft_voice_note(aci, &item.conversation_id, item.duration_ms, &item.ogg_bytes)
                     .map_err(|e| e.to_string()),
-                None => Err("Not linked (missing local ACI)".into()),
+                None => Err("Not linked or unable to verify local ACI".into()),
             };
             match res {
                 Ok(w) => saved.push(w),

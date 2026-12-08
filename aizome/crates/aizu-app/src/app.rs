@@ -91,16 +91,35 @@ impl AizuApp {
             return;
         };
 
-        // Persist any unsaved composer/stowed drafts into the outgoing profile BEFORE shutting down
-        // its core so switching profiles directly never drops the user's latest draft edits!
-        let _ = self.persist_active_draft_before_exit();
+        // Persist any unsaved composer/stowed drafts & verify any retained voice notes BEFORE
+        // shutting down the outgoing core so switching profiles never drops unsaved drafts or
+        // clipboard attachments when disk is full (Round 19 C2)!
+        if self.state.core.is_some() {
+            if !self.persist_active_draft_before_exit() {
+                self.state.status_banner = Some((
+                    "Cannot switch profiles yet: failed to save unsent drafts or attachments to SQLCipher (free disk space first)."
+                        .into(),
+                    true,
+                ));
+                return;
+            }
+            if let Some(prev) = self.state.core.as_ref()
+                && let Err(e) = prev.prepare_clean_shutdown()
+            {
+                self.state.status_banner = Some((
+                    format!("Cannot switch profiles yet: pending voice note could not be saved ({e})."),
+                    true,
+                ));
+                return;
+            }
+        }
         // Bump `core_gen` BEFORE shutting down the old core so ANY late `CoreEvent` emitted by
         // the old `NativeCore` across a network await is unconditionally discarded!
         self.state.core_gen = self.state.core_gen.wrapping_add(1);
         let core_gen = self.state.core_gen;
         // Shut down any previous core cleanly before switching profiles.
         if let Some(prev) = self.state.core.take() {
-            prev.shutdown();
+            prev.finish_shutdown();
         }
         self.state.active_key_for_save = Some(hex_key.clone());
         self.state.phase =
@@ -1290,9 +1309,19 @@ impl Program for AizuApp {
                 }
             },
             Msg::StartLinkingNewDevice => {
-                // Flush active & stowed unsaved text drafts to SQLCipher BEFORE linking starts so
-                // relinking the same account never discards what the user was typing!
-                let _ = self.persist_active_draft_before_exit();
+                // Flush active & stowed unsaved text drafts AND staged clipboard attachments into
+                // SQLCipher BEFORE entering `Phase::Linking`; veto linking if persistence fails
+                // (e.g. disk full) so completing a same-account relink (`AccountSwitched`) can
+                // NEVER unlink an unsaved clipboard temporary file (Round 19 C2)!
+                if !self.persist_active_draft_before_exit() {
+                    self.state.overlay = Overlay::None;
+                    self.state.status_banner = Some((
+                        "Cannot start linking yet: failed to save unsent drafts or clipboard attachments to SQLCipher (free disk space or remove staged attachments first)."
+                            .into(),
+                        true,
+                    ));
+                    return;
+                }
                 self.state.overlay = Overlay::None;
                 if let Some(core) = self.state.core.clone() {
                     self.state.phase = Phase::Linking {
@@ -1769,6 +1798,9 @@ impl Program for AizuApp {
                 }
             }
             Msg::ComposerPasteNonText => {
+                if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
+                    return;
+                }
                 let Some(target_cid) = self.state.active_conversation_id.clone() else {
                     return;
                 };
@@ -1826,13 +1858,18 @@ impl Program for AizuApp {
                     draft_voice_note_id: None,
                     draft_attachment_id: None,
                 };
+                let in_edit = matches!(self.state.composer_mode, ComposerMode::Edit { .. });
                 if matches!(self.state.phase, Phase::Ready)
+                    && !in_edit
                     && self.state.active_conversation_id.as_deref() == Some(target_cid.as_str())
                 {
                     self.state.staged_attachments.push(att);
                 } else if matches!(self.state.phase, Phase::Ready)
                     && self.state.conversations.iter().any(|c| c.id == target_cid)
                 {
+                    // If the user switched conversations OR opened `Edit` mode while the paste
+                    // read was completing, append to the stowed ordinary draft for `target_cid`
+                    // so closing/saving Edit restores the pasted image instead of deleting it!
                     self.state.drafts.entry(target_cid).or_default().attachments.push(att);
                 } else {
                     let _ = fs::remove_file(att.path);
@@ -3767,15 +3804,56 @@ impl Program for AizuApp {
                 }
             }
             Msg::InsertMention { display_name, aci } => {
+                let aci_low = aci.to_lowercase();
+                // Disambiguate colliding display names targeting distinct ACIs (e.g. two group
+                // members both named "Alex") so `encode_outbound_rich_text` maps each token to
+                // its exact selected member instead of targeting the first one twice (R19 M10)!
+                let existing_label = self
+                    .state
+                    .active_mentions
+                    .iter()
+                    .find(|(_, a)| a.eq_ignore_ascii_case(&aci_low))
+                    .map(|(n, _)| n.clone());
+                let effective_label = if let Some(lbl) = existing_label {
+                    lbl
+                } else {
+                    let name_collides = self
+                        .state
+                        .active_mentions
+                        .iter()
+                        .any(|(n, a)| n == &display_name && !a.eq_ignore_ascii_case(&aci_low));
+                    if name_collides {
+                        let short4: String = aci_low.chars().take(4).collect();
+                        let cand4 = format!("{display_name} ({short4})");
+                        let collides4 = self
+                            .state
+                            .active_mentions
+                            .iter()
+                            .any(|(n, a)| n == &cand4 && !a.eq_ignore_ascii_case(&aci_low));
+                        if collides4 {
+                            let short8: String = aci_low.chars().take(8).collect();
+                            format!("{display_name} ({short8})")
+                        } else {
+                            cand4
+                        }
+                    } else {
+                        display_name
+                    }
+                };
                 let current = self.state.composer.text().to_owned();
                 let next = if let Some(at_idx) = current.rfind('@') {
-                    format!("{}@{display_name} ", &current[..at_idx])
+                    format!("{}@{effective_label} ", &current[..at_idx])
                 } else {
-                    format!("{current}@{display_name} ")
+                    format!("{current}@{effective_label} ")
                 };
                 self.state.composer.set_text(&next);
-                if !self.state.active_mentions.iter().any(|(n, a)| n == &display_name && a == &aci) {
-                    self.state.active_mentions.push((display_name, aci));
+                if !self
+                    .state
+                    .active_mentions
+                    .iter()
+                    .any(|(n, a)| n == &effective_label && a.eq_ignore_ascii_case(&aci_low))
+                {
+                    self.state.active_mentions.push((effective_label, aci_low));
                 }
                 cx.focus("composer-input");
             }

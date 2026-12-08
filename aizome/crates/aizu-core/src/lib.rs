@@ -829,6 +829,21 @@ impl NativeCore {
         // persistence so `NativeCore::shutdown()` never tears down the epoch/DB mid-encode!
         let finish_guard = taken.take_finish_guard();
         let cid = taken.conversation_id().to_owned();
+        let recording_owner_aci = db_arc
+            .lock()
+            .ok()
+            .and_then(|db| db.our_aci())
+            .map(|s| s.to_lowercase());
+        let is_same_owner_still_active = || -> bool {
+            let Some(ref expected) = recording_owner_aci else {
+                return false;
+            };
+            db_arc
+                .lock()
+                .ok()
+                .and_then(|db| db.our_aci())
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(expected))
+        };
         let persist_durable_draft =
             |ogg_bytes: &[u8], duration_ms: u64| -> Result<WireDraftVoiceNote, String> {
                 let db = db_arc.lock().map_err(|_| "db poisoned".to_owned())?;
@@ -853,12 +868,14 @@ impl NativeCore {
             EncodedVoiceNote::Interrupted { ogg_bytes, duration_ms, error, .. } => {
                 let draft_res = persist_durable_draft(&ogg_bytes, duration_ms);
                 if let Err(ref db_err) = draft_res
-                    && net.current_account_epoch() == op_epoch
+                    && (net.current_account_epoch() == op_epoch || is_same_owner_still_active())
+                    && let Some(owner_aci) = recording_owner_aci.clone()
                 {
                     let uid = vn.allocate_recording_id();
                     vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
                         id: uid,
                         op_epoch,
+                        owner_aci,
                         conversation_id: cid.clone(),
                         duration_ms,
                         ogg_bytes,
@@ -895,11 +912,14 @@ impl NativeCore {
                 d
             }
             Err(db_err) => {
-                if net.current_account_epoch() == op_epoch {
+                if (net.current_account_epoch() == op_epoch || is_same_owner_still_active())
+                    && let Some(owner_aci) = recording_owner_aci.clone()
+                {
                     let uid = vn.allocate_recording_id();
                     vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
                         id: uid,
                         op_epoch,
+                        owner_aci,
                         conversation_id: cid.clone(),
                         duration_ms,
                         ogg_bytes,

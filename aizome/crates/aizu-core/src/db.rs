@@ -3090,21 +3090,39 @@ impl SignalDb {
             [&owner_norm],
         );
         let now = now_ms() as i64;
-        // Backfill any Desktop-originated pending `long-message` rows in normalized
+        // Backfill any Desktop-originated undownloaded `long-message` rows in normalized
         // `message_attachments` into `aizu_pending_body_attachments` so Aizu discovers and drains
-        // them cleanly after a Desktop handoff (Round 18 M4)!
+        // them cleanly after a Desktop handoff — including rows queued by Desktop before
+        // `AttachmentDownloadManager` set `pending = 1` (`path` empty + CDN pointer present, R19 M4)!
         if table_exists(&self.conn, "message_attachments")
             && table_exists(&self.conn, "aizu_pending_body_attachments")
         {
-            let _ = self.conn.execute(
+            let ma_cols = table_columns(&self.conn, "message_attachments");
+            let has_path = ma_cols.contains("path");
+            let has_cdn_key = ma_cols.contains("transitCdnKey");
+            let has_cdn_id = ma_cols.contains("cdnId");
+            let cond = if has_path && (has_cdn_key || has_cdn_id) {
+                let cdn_expr = match (has_cdn_key, has_cdn_id) {
+                    (true, true) => "(COALESCE(ma.transitCdnKey, '') != '' OR COALESCE(ma.cdnId, '') != '')",
+                    (true, false) => "COALESCE(ma.transitCdnKey, '') != ''",
+                    (false, true) => "COALESCE(ma.cdnId, '') != ''",
+                    (false, false) => "0",
+                };
+                format!(
+                    "ma.attachmentType = 'long-message' AND (COALESCE(ma.pending, 0) = 1 OR (COALESCE(ma.path, '') = '' AND {cdn_expr}))"
+                )
+            } else {
+                "ma.attachmentType = 'long-message' AND COALESCE(ma.pending, 0) = 1".to_owned()
+            };
+            let backfill_sql = format!(
                 "INSERT OR IGNORE INTO aizu_pending_body_attachments
                  (message_id, owner_aci, created_at, attempts, next_retry_at)
                  SELECT DISTINCT ma.messageId, ?1, ?2, 0, 0
                  FROM message_attachments ma
                  INNER JOIN messages m ON m.id = ma.messageId
-                 WHERE ma.attachmentType = 'long-message' AND COALESCE(ma.pending, 0) = 1",
-                params![&owner_norm, now],
+                 WHERE {cond}"
             );
+            let _ = self.conn.execute(&backfill_sql, params![&owner_norm, now]);
         }
         let mut ready = Vec::with_capacity(limit);
         if let Ok(mut stmt) = self.conn.prepare(
@@ -3351,10 +3369,29 @@ impl SignalDb {
         }
     }
 
-    /// Update a contact conversation's Storage Service metadata after uploading an updated
-    /// `ContactRecord` (`storageID`, `storageVersion`). ONLY clears `needsStorageServiceSync`
-    /// when Aizu itself marked `aizuStorageSyncOnly: true` so pre-existing offline Desktop changes
-    /// (such as mute/archive) are NEVER dropped!
+    /// Check whether a pending sync transcript row is currently queued for `message_id`
+    /// (e.g. `"verified:<aci>"`). Used to prevent a Storage Service pull from overwriting an
+    /// un-uploaded local offline verification change!
+    pub fn has_pending_sync_transcript_for_message(&self, message_id: &str) -> bool {
+        if message_id.is_empty() || !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT 1 FROM aizu_pending_sync_transcripts WHERE message_id = ?1 LIMIT 1",
+                [message_id],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    /// Record Aizu's own Storage Service lookup hint (`aizuStorageIdHint`, `aizuStorageVersionHint`)
+    /// after uploading an updated `ContactRecord`.
+    /// CRITICAL (Round 19 H3/H4): NEVER overwrite Desktop's `storageID`/`storageVersion` or clear
+    /// `needsStorageServiceSync` from Aizu! Desktop diffs remote manifest IDs against
+    /// `conversation.storageID` to decide which remote contact updates (`archived`, `mutedUntil`,
+    /// `systemGivenName`, etc.) to download, and may have recorded offline changes while Aizu was
+    /// closed. Leaving Desktop's own sync fields intact guarantees lossless Desktop handoff.
     pub fn update_conversation_storage_metadata(
         &self,
         service_id: &str,
@@ -3369,15 +3406,9 @@ impl SignalDb {
             && let Some(mut c) = self.get_conversation_raw(&cid)
             && let Some(obj) = c.as_object_mut()
         {
-            obj.insert("storageID".into(), json!(storage_id_b64));
-            obj.insert("storageVersion".into(), json!(storage_version));
-            if obj
-                .remove("aizuStorageSyncOnly")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                obj.insert("needsStorageServiceSync".into(), json!(false));
-            }
+            obj.insert("aizuStorageIdHint".into(), json!(storage_id_b64));
+            obj.insert("aizuStorageVersionHint".into(), json!(storage_version));
+            obj.remove("aizuStorageSyncOnly");
             self.upsert_conversation_raw(&cid, &c)?;
         }
         Ok(())
@@ -3385,9 +3416,12 @@ impl SignalDb {
 
     /// Apply a remote Signal Storage Service `ContactRecord`'s verification state (`0=DEFAULT`,
     /// `1=VERIFIED`, `2=UNVERIFIED`) matching Signal-Desktop `storageRecordOps.preload.ts:1747-1774`:
-    /// updates local `identityKeys.verified` + `conversations.json["verified"]` whenever we have no
-    /// local identity key OR our stored `publicKey` matches `remote_pk` (never overwriting a newer
-    /// rotated identity key!). Returns `Ok(Some(WireConversation))` if the conversation changed.
+    /// updates local `identityKeys.verified` + `conversations.json["verified"]` whenever:
+    /// - No un-uploaded local verification change (`verified:<sid>`) is currently queued (R19 H2), AND
+    /// - We have no local identity key OR our stored `publicKey` matches `remote_pk` (never overwriting
+    ///   a newer rotated identity key!).
+    /// Stores Aizu's lookup hint in `aizuStorageIdHint` WITHOUT mutating Desktop's `storageID` or
+    /// `storageVersion` (R19 H3) so Desktop still downloads any unapplied mute/archive/name updates!
     pub fn apply_contact_verification_from_storage_service(
         &self,
         service_id: &str,
@@ -3400,6 +3434,11 @@ impl SignalDb {
             return Ok(None);
         }
         let sid = normalize_service_id(service_id);
+        // Never let a remote Storage Service pull clobber a local verification change that is
+        // still queued for upload in `aizu_pending_sync_transcripts` (Round 19 H2)!
+        if self.has_pending_sync_transcript_for_message(&format!("verified:{sid}")) {
+            return Ok(None);
+        }
         let existing_id = self.load_identity_key(&sid);
         let keys_match = existing_id
             .as_ref()
@@ -3433,18 +3472,18 @@ impl SignalDb {
                 && let Some(obj) = c.as_object_mut()
             {
                 let convo_prev_ver = obj.get("verified").and_then(Value::as_u64);
-                let convo_prev_sid = obj.get("storageID").and_then(Value::as_str);
-                let convo_prev_sv = obj.get("storageVersion").and_then(Value::as_u64);
+                let convo_prev_hint = obj.get("aizuStorageIdHint").and_then(Value::as_str);
+                let convo_prev_vhint = obj.get("aizuStorageVersionHint").and_then(Value::as_u64);
                 if convo_prev_ver != Some(remote_verified as u64)
-                    || convo_prev_sid != Some(storage_id_b64)
-                    || convo_prev_sv != Some(storage_version)
+                    || convo_prev_hint != Some(storage_id_b64)
+                    || convo_prev_vhint != Some(storage_version)
                 {
                     if convo_prev_ver != Some(remote_verified as u64) {
                         changed = true;
                     }
                     obj.insert("verified".into(), json!(remote_verified));
-                    obj.insert("storageID".into(), json!(storage_id_b64));
-                    obj.insert("storageVersion".into(), json!(storage_version));
+                    obj.insert("aizuStorageIdHint".into(), json!(storage_id_b64));
+                    obj.insert("aizuStorageVersionHint".into(), json!(storage_version));
                     self.upsert_conversation_raw(&cid, &c)?;
                 }
             }
@@ -4084,11 +4123,57 @@ impl SignalDb {
         avatar_rel_path: Option<&str>,
         avatar_local_key: Option<&str>,
     ) -> Result<(Option<String>, Option<String>), CoreError> {
-        let existing_id = aci
-            .and_then(|a| self.find_conversation_id_by_service_id(a))
-            .or_else(|| e164.and_then(|e| self.find_conversation_id_by_e164(e)));
+        let aci_norm = aci
+            .filter(|a| !a.trim().is_empty())
+            .map(normalize_service_id);
+        let mut stolen_e164_cid: Option<String> = None;
+        let existing_id = if let Some(ref a) = aci_norm {
+            if let Some(cid_by_aci) = self.find_conversation_id_by_service_id(a) {
+                if let Some(e) = e164.filter(|s| !s.is_empty())
+                    && let Some(other_cid) = self.find_conversation_id_by_e164(e)
+                    && other_cid != cid_by_aci
+                {
+                    stolen_e164_cid = Some(other_cid);
+                }
+                Some(cid_by_aci)
+            } else if let Some(e) = e164.filter(|s| !s.is_empty())
+                && let Some(cid_by_e164) = self.find_conversation_id_by_e164(e)
+            {
+                // Match Signal-Desktop `ConversationController.preload.ts:887-906`:
+                // NEVER hijack an existing private conversation that already belongs to a
+                // DIFFERENT non-PNI ACI when a phone number is recycled to a new person!
+                let existing_other_aci = self
+                    .get_conversation_raw(&cid_by_e164)
+                    .and_then(|raw| {
+                        let pni_norm = raw
+                            .get("pni")
+                            .and_then(Value::as_str)
+                            .map(normalize_service_id);
+                        raw.get("serviceId")
+                            .or_else(|| raw.get("uuid"))
+                            .and_then(Value::as_str)
+                            .map(normalize_service_id)
+                            .filter(|sid| {
+                                !sid.is_empty()
+                                    && !sid.starts_with("pni:")
+                                    && pni_norm.as_deref() != Some(sid.as_str())
+                            })
+                    })
+                    .is_some_and(|existing_aci| existing_aci != *a);
+                if existing_other_aci {
+                    stolen_e164_cid = Some(cid_by_e164);
+                    None
+                } else {
+                    Some(cid_by_e164)
+                }
+            } else {
+                None
+            }
+        } else {
+            e164.and_then(|e| self.find_conversation_id_by_e164(e))
+        };
 
-        if existing_id.is_none() && aci.is_none() && e164.is_none() {
+        if existing_id.is_none() && aci_norm.is_none() && e164.is_none() {
             return Ok((None, None));
         }
 
@@ -4112,10 +4197,8 @@ impl SignalDb {
 
         let mut old_avatar: Option<String> = None;
         if let Some(m) = obj.as_object_mut() {
-            if let Some(a) = aci
-                && !a.is_empty()
-            {
-                m.insert("serviceId".into(), Value::String(a.to_lowercase()));
+            if let Some(ref a) = aci_norm {
+                m.insert("serviceId".into(), Value::String(a.clone()));
             }
             if let Some(e) = e164
                 && !e.is_empty()
@@ -4167,15 +4250,28 @@ impl SignalDb {
                 m.insert("avatar".into(), av);
             }
         }
-        self.upsert_conversation_raw(&cid, &obj)?;
+        self.in_savepoint("aizu_upsert_contact_from_sync", || {
+            if let Some(ref stale_cid) = stolen_e164_cid
+                && let Some(mut stale_obj) = self.get_conversation_raw(stale_cid)
+                && let Some(stale_m) = stale_obj.as_object_mut()
+            {
+                // Detach the recycled phone number from the previous owner's conversation so
+                // future E.164 lookups point to the new owner without altering the old chat's ACI.
+                stale_m.remove("e164");
+                self.upsert_conversation_raw(stale_cid, &stale_obj)?;
+            }
+            self.upsert_conversation_raw(&cid, &obj)?;
+            Ok(())
+        })?;
         Ok((Some(cid), old_avatar))
     }
 
     /// Match Signal-Desktop `ts/services/contactSync.preload.ts:240-262`:
-    /// after a COMPLETE contact sync (`complete == true`), clear address-book contact names
-    /// (`name`, `systemGivenName`, `systemFamilyName`, `systemFullName`) and `inbox_position`
-    /// on all non-self direct conversations omitted from the sync so removed phone contacts no
-    /// longer qualify as trusted system contacts for call IP privacy or auto-downloads!
+    /// after a COMPLETE contact sync (`complete == true`), clear ONLY `name` and `inbox_position`
+    /// on all non-self direct conversations omitted from the sync. NEVER erase `systemGivenName` /
+    /// `systemFamilyName` / `systemFullName` here — those fields are owned by Storage Service
+    /// (`storageRecordOps.preload.ts:1722`) and a complete contact sync legitimately omits
+    /// contacts whose profile sharing is disabled (Round 19 M6)!
     pub fn clear_omitted_contact_sync_names(
         &self,
         seen_cids: &HashSet<String>,
@@ -4204,20 +4300,14 @@ impl SignalDb {
             if is_me {
                 continue;
             }
-            let has_address_book_fields = raw.get("name").is_some_and(|v| !v.is_null())
-                || raw.get("systemGivenName").is_some_and(|v| !v.is_null())
-                || raw.get("systemFamilyName").is_some_and(|v| !v.is_null())
-                || raw.get("systemFullName").is_some_and(|v| !v.is_null())
+            let has_contact_sync_fields = raw.get("name").is_some_and(|v| !v.is_null())
                 || raw.get("inbox_position").is_some_and(|v| !v.is_null());
-            if !has_address_book_fields {
+            if !has_contact_sync_fields {
                 continue;
             }
             let mut next = raw;
             if let Some(obj) = next.as_object_mut() {
                 obj.remove("name");
-                obj.remove("systemGivenName");
-                obj.remove("systemFamilyName");
-                obj.remove("systemFullName");
                 obj.remove("inbox_position");
             }
             if self.upsert_conversation_raw(&cid, &next).is_ok()
@@ -6307,8 +6397,10 @@ impl SignalDb {
         } else {
             "NULL"
         };
+        let path_col = if cols.contains("path") { "path" } else { "NULL" };
+        let cdn_id_col = if cols.contains("cdnId") { "cdnId" } else { "NULL" };
         let sql = format!(
-            "SELECT editHistoryIndex, contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}
+            "SELECT editHistoryIndex, contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}, {path_col}, {cdn_id_col}
              FROM message_attachments
              WHERE messageId = ?1 AND attachmentType = 'long-message'
              ORDER BY editHistoryIndex ASC, orderInMessage ASC"
@@ -6323,6 +6415,14 @@ impl SignalDb {
                 let pending: Option<i64> = r.get(5)?;
                 let cdn_key: Option<String> = r.get(6)?;
                 let cdn_num: Option<i64> = r.get(7)?;
+                let path: Option<String> = r.get(8)?;
+                let cdn_id: Option<String> = r.get(9)?;
+                // Desktop queues undownloaded `long-message` rows BEFORE `AttachmentDownloadManager`
+                // sets `pending = 1`, so treat any row with empty `path` and a CDN key/id as pending!
+                let is_undownloaded = pending.unwrap_or(0) != 0
+                    || (path.as_deref().unwrap_or("").is_empty()
+                        && (cdn_key.as_deref().is_some_and(|k| !k.is_empty())
+                            || cdn_id.as_deref().is_some_and(|k| !k.is_empty())));
                 Ok((
                     idx,
                     json!({
@@ -6331,8 +6431,10 @@ impl SignalDb {
                         "key": key,
                         "digest": digest,
                         "cdnKey": cdn_key,
+                        "cdnId": cdn_id,
                         "cdnNumber": cdn_num.map(|n| n.max(0) as u32).unwrap_or(0),
-                        "pending": pending.unwrap_or(0) != 0,
+                        "path": path,
+                        "pending": is_undownloaded,
                     }),
                 ))
             })
@@ -8854,19 +8956,11 @@ impl SignalDb {
             {
                 // Match Signal-Desktop `VerifiedStatus`: DEFAULT=0, VERIFIED=1, UNVERIFIED=2, and mark
                 // `needsStorageServiceSync: true` (`conversations.preload.ts:3169,5926`) so shared
-                // Desktop profiles also upload the updated verification state to Storage Service!
-                // Record `aizuStorageSyncOnly: true` ONLY if the conversation wasn't already dirty,
-                // so a subsequent Aizu Storage Service upload never clears an unrelated offline
-                // Desktop mute/archive change!
-                let was_already_dirty = obj
-                    .get("needsStorageServiceSync")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                // Desktop profiles reconcile any offline changes on handoff (R19 H4: never write or
+                // clear `needsStorageServiceSync` via a private `aizuStorageSyncOnly` flag).
                 obj.insert("verified".into(), json!(row.verified));
                 obj.insert("needsStorageServiceSync".into(), json!(true));
-                if !was_already_dirty {
-                    obj.insert("aizuStorageSyncOnly".into(), json!(true));
-                }
+                obj.remove("aizuStorageSyncOnly");
                 self.upsert_conversation_raw(&cid, &c)?;
             }
             let queued_id = if let Some((owner_aci, ts, content_bytes)) = verified_sync {

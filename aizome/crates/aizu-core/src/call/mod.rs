@@ -494,7 +494,7 @@ impl CallManager {
             ..Default::default()
         };
 
-        let relays = net.fetch_ice_relays().await;
+        let relays = net.fetch_ice_relays(Some(&creds)).await;
 
         let init_state = WireCallState {
             call_id,
@@ -990,7 +990,7 @@ impl CallManager {
             return;
         }
 
-        let relays = net.fetch_ice_relays().await;
+        let relays = net.fetch_ice_relays(Some(&creds)).await;
 
         // Check that the call wasn't cancelled locally or hung up remotely while awaiting Answer / relays.
         // Because Answer has already been delivered, any local cancellation must send Hangup signaling
@@ -4187,7 +4187,8 @@ async fn resolve_first_udp_relay(relays: &[IceRelay], want_ipv6: bool) -> Option
 /// Fetches `/v2/calling/relays` and tests STUN reflexive discovery, UDP TURN allocation,
 /// and TCP/TLS (`turns:`) TURN allocation against Signal's production calling relays.
 pub async fn probe_calling_relays(net: &Arc<SignalNet>) -> String {
-    let relays = net.fetch_ice_relays().await;
+    let creds = net.credentials().await;
+    let relays = net.fetch_ice_relays(creds.as_ref()).await;
     if relays.is_empty() {
         return "relays=0 srflx=skip udp_turn=skip tcp_turn=skip".into();
     }

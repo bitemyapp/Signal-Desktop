@@ -1023,7 +1023,7 @@ fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<
                 && !msg.is_deleted
                 && !is_note_to_self
                 && within_24h
-                && !matches!(msg.status, Some(MessageStatus::Sending | MessageStatus::Error)),
+                && !matches!(msg.status, Some(MessageStatus::Sending)),
         },
     ));
     Menu::new("Message").items(items)

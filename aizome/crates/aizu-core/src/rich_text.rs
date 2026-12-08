@@ -292,8 +292,38 @@ pub fn encode_outbound_rich_text(
         0,
     );
 
-    let db_json = proto_body_ranges_to_json(&ranges);
-    (out, ranges, db_json)
+    // Coalesce immediately adjacent/overlapping `Monospace` ranges (e.g. produced when decoding a
+    // spoiler/bold span inside a monospace run as `` `code `||`secret`||` end` ``) so round-trip
+    // editing emits a single clean `Monospace` span matching Desktop, while NEVER coalescing
+    // separate `Spoiler` spans (which carry distinct reveal IDs).
+    let mono_val = Some(signalservice::body_range::AssociatedValue::Style(
+        signalservice::body_range::Style::Monospace as i32,
+    ));
+    let mut coalesced: Vec<BodyRange> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if r.associated_value == mono_val
+            && let (Some(rs), Some(rl)) = (r.start, r.length)
+            && let Some(prev) = coalesced.iter_mut().rev().find(|p| {
+                p.associated_value == mono_val
+                    && p.start.zip(p.length).is_some_and(|(ps, pl)| {
+                        let pe = ps.saturating_add(pl);
+                        rs <= pe && ps <= rs.saturating_add(rl)
+                    })
+            })
+        {
+            let ps = prev.start.unwrap_or(0);
+            let pe = ps.saturating_add(prev.length.unwrap_or(0));
+            let new_start = ps.min(rs);
+            let new_end = pe.max(rs.saturating_add(rl));
+            prev.start = Some(new_start);
+            prev.length = Some(new_end.saturating_sub(new_start));
+            continue;
+        }
+        coalesced.push(r);
+    }
+
+    let db_json = proto_body_ranges_to_json(&coalesced);
+    (out, coalesced, db_json)
 }
 
 /// Reconstruct editable inline-markdown + `@DisplayName` composer text and `(display_name, aci)`
@@ -416,9 +446,50 @@ pub fn decode_rich_text_for_editing(
 
     // Split any partially crossing style spans (`a.0 < b.0 < a.1 < b.1`) into strictly nested /
     // disjoint spans so nested spoilers inside bold AND partially overlapping spans all survive!
-    // Also split any non-monospace style that crosses a monospace boundary (since `encode_rich_text_into`
-    // treats monospace as verbatim leaf text).
+    // CRITICAL (M9 / Desktop `BodyRange.std.ts:288,295`): `Monospace` is encoded as a verbatim
+    // leaf (`` `...` ``), so any non-monospace style (especially `Spoiler`) inside or crossing a
+    // `Monospace` span MUST slice the `Monospace` span at its boundaries so `Spoiler`/`Bold`/etc.
+    // wraps the inner `` `...` `` segment (e.g. `` `code `||`secret`||` end` ``) instead of being
+    // dropped and revealing hidden spoilers on edit! Likewise slice `Monospace` around `Mention`
+    // placeholders so `@Mention` tokens inside monospace are never silently dropped on edit.
     trim_ws(&mut style_spans);
+    {
+        let mut mono_cuts: Vec<u32> = Vec::new();
+        for &(s, e, d) in &style_spans {
+            if d != "`" {
+                mono_cuts.push(s);
+                mono_cuts.push(e);
+            }
+        }
+        for &m_start in mention_at_u16.keys() {
+            mono_cuts.push(m_start);
+            mono_cuts.push(m_start.saturating_add(1));
+        }
+        mono_cuts.sort_unstable();
+        mono_cuts.dedup();
+        if !mono_cuts.is_empty() {
+            let mut sliced = Vec::with_capacity(style_spans.len() + mono_cuts.len());
+            for (s, e, d) in style_spans {
+                if d != "`" {
+                    sliced.push((s, e, d));
+                    continue;
+                }
+                let mut cur = s;
+                for &cut in &mono_cuts {
+                    if cut > cur && cut < e {
+                        if !mention_at_u16.contains_key(&cur) || cut > cur + 1 {
+                            sliced.push((cur, cut, "`"));
+                        }
+                        cur = cut;
+                    }
+                }
+                if cur < e && (!mention_at_u16.contains_key(&cur) || e > cur + 1) {
+                    sliced.push((cur, e, "`"));
+                }
+            }
+            style_spans = sliced;
+        }
+    }
     style_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
     style_spans.dedup();
 
@@ -741,6 +812,49 @@ mod tests {
                 Some(signalservice::body_range::AssociatedValue::Style(1))
             )),
             "outer bold span must survive edit"
+        );
+    }
+
+    #[test]
+    fn decode_rich_text_preserves_spoiler_inside_monospace_on_edit() {
+        // Round 19 M9: Desktop allows a Spoiler range inside (or crossing) a Monospace range.
+        // Editing an unrelated word MUST keep both the Spoiler and Monospace spans intact!
+        let body = "run token123 now";
+        let ranges = vec![
+            WireBodyRange {
+                start: 0,
+                length: 12, // "run token123"
+                kind: BodyRangeKind::Monospace,
+                mention_aci: None,
+                mention_name: None,
+            },
+            WireBodyRange {
+                start: 4,
+                length: 8, // "token123"
+                kind: BodyRangeKind::Spoiler,
+                mention_aci: None,
+                mention_name: None,
+            },
+        ];
+        let (editable, edit_mentions) = decode_rich_text_for_editing(body, &ranges);
+        let edited = editable.replace("now", "today");
+        let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+        assert_eq!(re_body, "run token123 today");
+        let spoiler = re_ranges
+            .iter()
+            .find(|r| matches!(r.associated_value, Some(signalservice::body_range::AssociatedValue::Style(3))));
+        assert_eq!(
+            spoiler.map(|r| (r.start, r.length)),
+            Some((Some(4), Some(8))),
+            "spoiler inside monospace must survive edit verbatim (editable={editable:?}, re_ranges={re_ranges:?})"
+        );
+        let mono = re_ranges
+            .iter()
+            .find(|r| matches!(r.associated_value, Some(signalservice::body_range::AssociatedValue::Style(5))));
+        assert_eq!(
+            mono.map(|r| (r.start, r.length)),
+            Some((Some(0), Some(12))),
+            "coalesced monospace span must preserve exact original bounds (editable={editable:?}, re_ranges={re_ranges:?})"
         );
     }
 }
