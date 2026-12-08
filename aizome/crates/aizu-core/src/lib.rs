@@ -1735,6 +1735,17 @@ impl NativeCore {
                 Arc::clone(&sess.db),
             )
         };
+        // Check local submit completions & veto conditions BEFORE stopping any live healthy voice
+        // recording so a vetoed shutdown NEVER discards in-progress recorded audio (Round 22 C3)!
+        net.wait_for_local_submits();
+        if let Some(local_err) = net.unacked_local_submit_failure() {
+            return Err(format!("pending message could not be saved locally: {local_err}"));
+        }
+        if vn.has_live_healthy_recording() {
+            return Err(
+                "Finish or cancel the active voice recording before closing.".to_owned(),
+            );
+        }
         vn.begin_shutdown_and_wait();
         net.wait_for_local_submits();
         let flush_res = {

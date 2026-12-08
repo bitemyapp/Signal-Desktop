@@ -518,6 +518,19 @@ impl VoiceNoteManager {
             .is_some_and(|g| g.as_ref().is_some_and(|r| !r.recovered_once.load(Ordering::Acquire)))
     }
 
+    /// Returns true ONLY when a live, healthy voice recording is currently starting or capturing
+    /// (excluding already-dead PipeWire streams that need shutdown interruption recovery, R22 C3).
+    pub fn has_live_healthy_recording(&self) -> bool {
+        if self.starting_recordings.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.recorder.lock().ok().is_some_and(|g| {
+            g.as_ref().is_some_and(|r| {
+                !r.capture_dead.load(Ordering::Acquire) && !r.recovered_once.load(Ordering::Acquire)
+            })
+        })
+    }
+
     /// Atomically fence against in-progress/starting voice recordings and acquire an RAII
     /// `VoiceLinkingGuard` for QR device linking. Cleans up any already-recovered dead recorder
     /// slot so a recovered microphone interruption never blocks linking (Round 21 H8 + M2).

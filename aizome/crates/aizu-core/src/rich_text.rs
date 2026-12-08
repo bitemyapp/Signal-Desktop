@@ -514,9 +514,9 @@ pub fn decode_rich_text_for_editing(
     body: &str,
     ranges: &[WireBodyRange],
 ) -> (String, Vec<(String, String)>) {
-    if ranges.is_empty() {
-        return (body.to_owned(), Vec::new());
-    }
+    // Do NOT short-circuit when `ranges.is_empty()` (Round 22 M3): even plain Desktop messages
+    // containing literal delimiters like `**/src/**` or `||raw||` MUST escape those delimiters
+    // before editing so re-encoding does not strip them or manufacture unintended formatting!
     let mut raw_mentions: Vec<(u32, String, String)> = Vec::new();
     let mut style_spans: Vec<(u32, u32, &'static str)> = Vec::new();
     let total_u16 = body.encode_utf16().count() as u32;
@@ -631,6 +631,54 @@ pub fn decode_rich_text_for_editing(
     // wraps the inner `` `...` `` segment (e.g. `` `code `||`secret`||` end` ``) instead of being
     // dropped and revealing hidden spoilers on edit! Likewise slice `Monospace` around `Mention`
     // placeholders so `@Mention` tokens inside monospace are never silently dropped on edit.
+    // Split any Desktop style span crossing a blank line (`\n\n`, or `\n` for `*` italic,
+    // Round 22 H9) into per-paragraph segments BEFORE nesting/encoding so `encode_rich_text_into`'s
+    // `!inner.contains("\n\n")` / `!inner.contains('\n')` guards NEVER drop a multi-paragraph
+    // spoiler and publish concealed text on edit!
+    if !style_spans.is_empty() {
+        let mut blank_line_breaks: Vec<(u32, u32)> = Vec::new();
+        let mut single_line_breaks: Vec<(u32, u32)> = Vec::new();
+        for idx in 0..u16_chars.len() {
+            let (s, e, ch) = u16_chars[idx];
+            if ch == '\n' {
+                single_line_breaks.push((s, e));
+                if let Some(&(_, e2, '\n')) = u16_chars.get(idx + 1) {
+                    blank_line_breaks.push((s, e2));
+                }
+            }
+        }
+        if !single_line_breaks.is_empty() {
+            let mut split_paras = Vec::with_capacity(style_spans.len());
+            for (s, e, d) in style_spans {
+                let breaks = if d == "*" {
+                    &single_line_breaks
+                } else {
+                    &blank_line_breaks
+                };
+                if breaks.is_empty() {
+                    split_paras.push((s, e, d));
+                    continue;
+                }
+                let mut cur = s;
+                for &(bs, be) in breaks {
+                    if be <= cur {
+                        continue;
+                    }
+                    if bs >= e {
+                        break;
+                    }
+                    if bs > cur {
+                        split_paras.push((cur, bs, d));
+                    }
+                    cur = cur.max(be);
+                }
+                if cur < e {
+                    split_paras.push((cur, e, d));
+                }
+            }
+            style_spans = split_paras;
+        }
+    }
     trim_ws(&mut style_spans);
     {
         let mut mono_cuts: Vec<u32> = Vec::new();
@@ -806,7 +854,14 @@ pub fn decode_rich_text_for_editing(
                             || next_ch == Some('~')
                             || touches_structural_delim(u16_pos, u16_end, "~~")
                     }
-                    '*' | '`' => true,
+                    '*' => {
+                        let between_alnum = prev_ch.is_some_and(char::is_alphanumeric)
+                            && next_ch.is_some_and(char::is_alphanumeric);
+                        !between_alnum
+                            || touches_structural_delim(u16_pos, u16_end, "*")
+                            || touches_structural_delim(u16_pos, u16_end, "**")
+                    }
+                    '`' => true,
                     _ => false,
                 };
                 if needs_escape {
@@ -1231,5 +1286,53 @@ mod tests {
         let (p_body, p_ranges, _) = encode_outbound_rich_text(r"C:\Users\name \\server\share", &[]);
         assert_eq!(p_body, r"C:\Users\name \\server\share");
         assert!(p_ranges.is_empty());
+    }
+
+    #[test]
+    fn round22_multiparagraph_spoiler_and_plain_literal_delimiters_roundtrip() {
+        // Round 22 H9: A Desktop-authored Spoiler spanning `\n\n` (blank line) MUST keep every
+        // paragraph concealed as a Spoiler after editing an unrelated word!
+        let orig = "secret para 1\n\nsecret para 2\ntail";
+        let ranges = vec![WireBodyRange {
+            start: 0,
+            length: 28, // "secret para 1\n\nsecret para 2"
+            kind: BodyRangeKind::Spoiler,
+            mention_aci: None,
+            mention_name: None,
+        }];
+        let (editable, edit_mentions) = decode_rich_text_for_editing(orig, &ranges);
+        let edited = editable.replace("tail", "updated");
+        let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+        assert_eq!(re_body, "secret para 1\n\nsecret para 2\nupdated");
+        let spoilers: Vec<(u32, u32)> = re_ranges
+            .iter()
+            .filter_map(|r| match r.associated_value {
+                Some(signalservice::body_range::AssociatedValue::Style(3)) => {
+                    Some((r.start.unwrap_or(0), r.length.unwrap_or(0)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spoilers,
+            vec![(0, 13), (15, 13)],
+            "both paragraphs of multi-paragraph spoiler must stay concealed (editable={editable:?})"
+        );
+
+        // Round 22 M3: Editing a plain message (ranges=[]) containing literal `**/src/**` or
+        // `||literal||` MUST preserve those literal delimiters verbatim without converting to styles!
+        let plain = "glob **/src/** and ||raw|| end";
+        let (ed_plain, ed_mentions) = decode_rich_text_for_editing(plain, &[]);
+        let edited_plain = ed_plain.replace("end", "done");
+        let (re_plain, re_plain_ranges, _) = encode_outbound_rich_text(&edited_plain, &ed_mentions);
+        assert_eq!(re_plain, "glob **/src/** and ||raw|| done");
+        assert!(
+            re_plain_ranges.is_empty(),
+            "plain literal delimiters must not become formatting ranges on edit (ed_plain={ed_plain:?})"
+        );
+
+        // Plain arithmetic like `2*3 + 4*5` stays clean without unnecessary backslashes!
+        let (ed_math, _) = decode_rich_text_for_editing("2*3 + 4*5", &[]);
+        assert_eq!(ed_math, "2*3 + 4*5");
     }
 }

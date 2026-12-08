@@ -156,6 +156,23 @@ impl AizuApp {
             };
 
             let res = (|| -> Result<(NativeCore, aizu_protocol::InitResult), String> {
+                // CRITICAL (Round 22 C1): For a brand-new standalone profile whose SQLCipher key
+                // was freshly generated in memory, persist the key to Secret Service BEFORE
+                // creating/encrypting the SQLCipher DB or starting linking so a crash can NEVER
+                // leave an unreadable database whose only key was lost!
+                if candidate.id.starts_with("fresh:") {
+                    aizu_keyring::secret_service::store_native_key(
+                        &profile.id,
+                        &profile.label,
+                        hex_key.as_str(),
+                        Duration::from_secs(5),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Failed to save new standalone profile key to Secret Service ({e}). Unlock your desktop keyring and try again."
+                        )
+                    })?;
+                }
                 let handle = NativeCore::spawn(move |ev| {
                     let _ = sender.send(Msg::CoreEvent { core_gen, event: ev });
                 })
@@ -706,12 +723,7 @@ impl AizuApp {
         if let Some(core) = self.state.core.as_ref()
             && let Err(e) = core.prepare_clean_shutdown()
         {
-            self.state.status_banner = Some((
-                format!(
-                    "Unable to save pending voice note before closing ({e}) — free disk space and try closing again."
-                ),
-                true,
-            ));
+            self.state.status_banner = Some((format!("Cannot close yet: {e}"), true));
             return false;
         }
         // Only clean up clipboard temp attachments AFTER `prepare_clean_shutdown()` verified all
@@ -1263,6 +1275,15 @@ impl Program for AizuApp {
                 let xdg =
                     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
                 let dir = xdg.join("aizome/aizu-profile");
+                // Never overwrite an existing standalone database's keyring entry with a brand-new key!
+                if dir.join("sql").join("db.sqlite").is_file() {
+                    self.state.status_banner = Some((
+                        "An Aizu standalone profile already exists — select it in the profile list instead of creating a new key."
+                            .into(),
+                        true,
+                    ));
+                    return;
+                }
                 let _ = fs::create_dir_all(&dir);
                 let key = SecretHexKey::generate();
                 let profile = aizu_keyring::inspect_profile("Aizu Standalone Profile", dir);
@@ -1358,6 +1379,9 @@ impl Program for AizuApp {
                         Some(("Saved clean Aizu keyring binding in Secret Service.".into(), false));
                 }
                 Err(e) => {
+                    // Never leave `native_binding_saved` stuck true after a failed keyring write
+                    // so the manual Save button in Settings remains enabled (Round 22 C1)!
+                    self.state.provenance.native_binding_saved = false;
                     self.state.status_banner = Some((format!("Could not save keyring binding: {e}"), true));
                 }
             },
@@ -1776,7 +1800,7 @@ impl Program for AizuApp {
                         .map(|m| WireSearchResult {
                             message: m.clone(),
                             conversation_title: title.clone(),
-                            snippet: m.body.clone(),
+                            snippet: aizu_core::rich_text::format_notification_body(&m.body, &m.body_ranges),
                         })
                         .collect();
                 } else if let Some(core) = self.state.core.clone() {
@@ -1945,12 +1969,9 @@ impl Program for AizuApp {
                     && self.state.active_conversation_id.as_deref() == Some(target_cid.as_str())
                 {
                     self.state.staged_attachments.push(att);
-                } else if matches!(self.state.phase, Phase::Ready | Phase::Linking { .. })
-                    && self.state.conversations.iter().any(|c| c.id == target_cid)
-                {
-                    // If the user switched conversations, opened `Edit` mode, or opened `Linking`
-                    // while the paste read was completing, append to the stowed ordinary draft
-                    // for `target_cid` so backing out or closing Edit preserves the pasted image!
+                } else if self.state.conversations.iter().any(|c| c.id == target_cid) {
+                    // Preserve late-completing pastes in the conversation's stowed draft even if
+                    // the user switched chats, opened Edit, opened Linking, or entered discovery!
                     self.state.drafts.entry(target_cid).or_default().attachments.push(att);
                 } else {
                     let _ = fs::remove_file(att.path);
@@ -4271,7 +4292,7 @@ impl Program for AizuApp {
                                     results.push(WireSearchResult {
                                         message: m.clone(),
                                         conversation_title: c.title.clone(),
-                                        snippet: m.body.clone(),
+                                        snippet: aizu_core::rich_text::format_notification_body(&m.body, &m.body_ranges),
                                     });
                                 }
                             }
@@ -4309,6 +4330,29 @@ impl Program for AizuApp {
                 }
             }
             Msg::OpenKeyringChooser => {
+                if self.state.core.is_some() {
+                    // Veto leaving the live chat screen for the profile chooser while a voice
+                    // recording or clipboard paste is active (Round 22 M1) so recording controls
+                    // never disappear and in-flight pastes are never stranded!
+                    if self.state.voice_recording.active || self.state.voice_recording_id.is_some() {
+                        self.state.overlay = Overlay::None;
+                        self.state.status_banner = Some((
+                            "Finish or cancel the active voice recording before switching profiles."
+                                .into(),
+                            true,
+                        ));
+                        return;
+                    }
+                    if self.state.pending_clipboard_pastes > 0 {
+                        self.state.overlay = Overlay::None;
+                        self.state.status_banner = Some((
+                            "Wait a moment for the clipboard image paste to finish before switching profiles."
+                                .into(),
+                            true,
+                        ));
+                        return;
+                    }
+                }
                 self.state.overlay = Overlay::None;
                 self.state.options.choose_keyring = true;
                 self.start_discovery(cx);

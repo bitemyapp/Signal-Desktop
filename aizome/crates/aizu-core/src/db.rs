@@ -1135,6 +1135,10 @@ impl SignalDb {
         self.temp_attachment_dir = Some(dir);
     }
 
+    pub fn temp_attachment_dir(&self) -> Option<PathBuf> {
+        self.temp_attachment_dir.clone()
+    }
+
     /// Unlink any decrypted plaintext temp media files (`att-<sanitized_id>-*` or `.stage-<sanitized_id>-*`)
     /// written for `message_id`.
     pub fn unlink_temp_media_for_message(&self, message_id: &str) {
@@ -3702,57 +3706,96 @@ impl SignalDb {
             return Ok(0);
         }
         let count = rows.len();
-        let mut by_convo: HashMap<String, (Vec<String>, Vec<(String, String)>)> = HashMap::new();
-        for (_, cid, body, mentions_json) in &rows {
-            if !body.trim().is_empty() {
-                let entry = by_convo.entry(cid.clone()).or_default();
-                entry.0.push(body.clone());
-                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(mentions_json) {
-                    for pair in arr {
-                        if let Some(a) = pair.as_array()
-                            && a.len() == 2
-                            && let (Some(name), Some(aci)) = (a[0].as_str(), a[1].as_str())
-                            && !name.is_empty()
-                            && !aci.is_empty()
-                        {
-                            let p = (name.to_owned(), aci.to_lowercase());
-                            if !entry.1.contains(&p) {
-                                entry.1.push(p);
-                            }
-                        }
+        let parse_mentions_val = |arr: &[Value]| -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            for pair in arr {
+                if let Some(a) = pair.as_array()
+                    && a.len() == 2
+                    && let (Some(name), Some(aci)) = (a[0].as_str(), a[1].as_str())
+                    && !name.is_empty()
+                    && !aci.is_empty()
+                {
+                    let p = (name.to_owned(), aci.to_lowercase());
+                    if !out.contains(&p) {
+                        out.push(p);
                     }
                 }
             }
+            out
+        };
+        let mut by_convo: HashMap<String, Vec<(String, Vec<(String, String)>)>> = HashMap::new();
+        for (_, cid, body, mentions_json) in &rows {
+            if !body.trim().is_empty() {
+                let part_mentions = serde_json::from_str::<Vec<Value>>(mentions_json)
+                    .map(|arr| parse_mentions_val(&arr))
+                    .unwrap_or_default();
+                by_convo
+                    .entry(cid.clone())
+                    .or_default()
+                    .push((body.clone(), part_mentions));
+            }
         }
         self.in_savepoint("aizu_recover_pending_submissions", || {
-            for (cid, (bodies, mut merged_mentions)) in by_convo {
+            for (cid, mut parts) in by_convo {
                 if let Some(raw) = self.get_conversation_raw(&cid) {
                     let existing = raw
                         .get("draft")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim();
-                    let mut parts = bodies;
                     if !existing.is_empty() {
-                        parts.push(existing.to_owned());
-                        // Preserve any `aizuDraftMentions` already stored on the newer draft!
-                        if let Some(arr) = raw.get("aizuDraftMentions").and_then(Value::as_array) {
-                            for pair in arr {
-                                if let Some(a) = pair.as_array()
-                                    && a.len() == 2
-                                    && let (Some(name), Some(aci)) = (a[0].as_str(), a[1].as_str())
-                                    && !name.is_empty()
-                                    && !aci.is_empty()
-                                {
-                                    let p = (name.to_owned(), aci.to_lowercase());
-                                    if !merged_mentions.contains(&p) {
-                                        merged_mentions.push(p);
-                                    }
-                                }
+                        let existing_mentions = raw
+                            .get("aizuDraftMentions")
+                            .and_then(Value::as_array)
+                            .map(|arr| parse_mentions_val(arr))
+                            .unwrap_or_default();
+                        parts.push((existing.to_owned(), existing_mentions));
+                    }
+                    // Disambiguate colliding `@DisplayName` labels targeting distinct ACIs across
+                    // recovered submissions and newer drafts (Round 22 M4) so sending the merged
+                    // draft never redirects one member's mention to another member!
+                    let mut acis_by_name: HashMap<String, Vec<String>> = HashMap::new();
+                    for (_, p_mentions) in &parts {
+                        for (name, aci) in p_mentions {
+                            let list = acis_by_name.entry(name.clone()).or_default();
+                            if !list.iter().any(|a| a == aci) {
+                                list.push(aci.clone());
                             }
                         }
                     }
-                    let merged = parts.join("\n");
+                    let mut merged_bodies: Vec<String> = Vec::with_capacity(parts.len());
+                    let mut merged_mentions: Vec<(String, String)> = Vec::new();
+                    for (mut body_part, mut part_mentions) in parts {
+                        // Rewrite longest display names first so `@Alex Smith` is not clobbered by `@Alex`.
+                        part_mentions.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+                        for (name, aci) in part_mentions {
+                            let effective_name = match acis_by_name.get(&name) {
+                                Some(acis) if acis.len() > 1 => {
+                                    let short4: String = aci.chars().take(4).collect();
+                                    let collides4 = acis
+                                        .iter()
+                                        .filter(|a| a.chars().take(4).collect::<String>() == short4)
+                                        .count()
+                                        > 1;
+                                    let tag: String = if collides4 {
+                                        aci.chars().take(8).collect()
+                                    } else {
+                                        short4
+                                    };
+                                    let disambig = format!("{name} ({tag})");
+                                    body_part = replace_mention_label_in_text(&body_part, &name, &disambig);
+                                    disambig
+                                }
+                                _ => name,
+                            };
+                            let pair = (effective_name, aci);
+                            if !merged_mentions.contains(&pair) {
+                                merged_mentions.push(pair);
+                            }
+                        }
+                        merged_bodies.push(body_part);
+                    }
+                    let merged = merged_bodies.join("\n");
                     let _ = self.set_conversation_draft_with_mentions(&cid, &merged, &merged_mentions)?;
                 }
             }
@@ -3798,6 +3841,45 @@ impl SignalDb {
         };
         self.conn
             .prepare(sql)
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map(params![&owner_norm, limit as i64], |r| {
+                    Ok(PendingSyncTranscript {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        timestamp: r.get::<_, i64>(2)?.max(0) as u64,
+                        is_edit: r.get::<_, i64>(3)? != 0,
+                        content_bytes: r.get(4)?,
+                    })
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// List strictly linked-device self-sync rows (excluding `verified:%` AND `delete_remote:%`)
+    /// so deferred verification uploads or stuck remote deletes can NEVER starve ordinary Sent or
+    /// Delete transcripts behind `LIMIT` (Round 22 H4)!
+    pub fn list_pending_self_sync_transcripts(
+        &self,
+        owner_aci: &str,
+        limit: usize,
+    ) -> Vec<PendingSyncTranscript> {
+        if self.read_only || !table_exists(&self.conn, "aizu_pending_sync_transcripts") {
+            return Vec::new();
+        }
+        let owner_norm = normalize_service_id(owner_aci);
+        self.conn
+            .prepare(
+                "SELECT id, message_id, timestamp, is_edit, content_bytes
+                 FROM aizu_pending_sync_transcripts
+                 WHERE lower(owner_aci) = lower(?1)
+                   AND message_id NOT LIKE 'verified:%'
+                   AND message_id NOT LIKE 'delete_remote:%'
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT ?2",
+            )
             .ok()
             .and_then(|mut stmt| {
                 stmt.query_map(params![&owner_norm, limit as i64], |r| {
@@ -4322,6 +4404,7 @@ impl SignalDb {
         inbox_position: Option<u32>,
         avatar_rel_path: Option<&str>,
         avatar_local_key: Option<&str>,
+        avatar_size: Option<u64>,
     ) -> Result<(Option<String>, Option<String>), CoreError> {
         let aci_norm = aci
             .filter(|a| !a.trim().is_empty())
@@ -4449,6 +4532,12 @@ impl SignalDb {
                 let mut av = json!({ "path": path, "version": 2 });
                 if let Some(lk) = avatar_local_key {
                     av["localKey"] = Value::String(lk.to_owned());
+                }
+                if let Some(sz) = avatar_size {
+                    // Signal-Desktop's `getLocalAttachmentUrl.std.ts:73` +
+                    // `attachment_channel.main.ts:707` REQUIRE plaintext `size` for version-2
+                    // encrypted avatars (omitting `size` causes HTTP 400 on Desktop, R22 M7)!
+                    av["size"] = json!(sz);
                 }
                 m.insert("avatar".into(), av);
             } else if let Some(removed_av) = m.remove("avatar") {
@@ -6865,7 +6954,42 @@ impl SignalDb {
                     params![message_id, &sig],
                 );
             }
+            if edit_history_index == -1 {
+                if hydrated {
+                    let _ = self.conn.execute(
+                        "DELETE FROM aizu_unfetchable_long_messages
+                         WHERE message_id = ?1 AND att_sig = '__root_truncated__'",
+                        [message_id],
+                    );
+                } else {
+                    // Record that this message's root `long-message` transit pointer failed
+                    // permanently without a backup locator so `forward_message` refuses to
+                    // silently forward its truncated inline prefix (Round 22 M5)!
+                    let _ = self.conn.execute(
+                        "INSERT OR IGNORE INTO aizu_unfetchable_long_messages
+                         (message_id, att_sig, owner_aci)
+                         VALUES (?1, '__root_truncated__', ?2)",
+                        params![message_id, normalize_service_id(owner_aci)],
+                    );
+                }
+            }
         }
+    }
+
+    /// Returns true if a message's root `long-message` row previously failed permanently without a
+    /// backup locator (leaving only a truncated inline prefix in `messages.body`, Round 22 M5).
+    pub fn is_root_long_message_truncated(&self, message_id: &str) -> bool {
+        if !table_exists(&self.conn, "aizu_unfetchable_long_messages") {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT 1 FROM aizu_unfetchable_long_messages
+                 WHERE message_id = ?1 AND att_sig = '__root_truncated__' LIMIT 1",
+                [message_id],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     /// Load a normalized Signal-Desktop root `long-message` (`bodyAttachment`) row from
@@ -7103,12 +7227,17 @@ impl SignalDb {
             [message_id],
         );
         self.delete_send_log_for_message(message_id);
-        // Refresh cached sidebar preview if this erased row is the conversation's latest message.
+        // Refresh cached sidebar preview if this erased row is the conversation's latest visible
+        // message (excluding quiet `keychange`/`verified-change` notices so a newer safety-number
+        // banner never prevents clearing the erased message's preview, Round 22 H7!).
         if let Some(cid) = orig.get("conversationId").and_then(Value::as_str) {
             let latest_id: Option<String> = self
                 .conn
                 .query_row(
-                    "SELECT id FROM messages WHERE conversationId = ?1 ORDER BY received_at DESC, rowid DESC LIMIT 1",
+                    "SELECT id FROM messages
+                     WHERE conversationId = ?1
+                       AND COALESCE(type, json_extract(json, '$.type'), '') NOT IN ('keychange', 'verified-change')
+                     ORDER BY received_at DESC, rowid DESC LIMIT 1",
                     [cid],
                     |r| r.get(0),
                 )
@@ -7753,21 +7882,23 @@ impl SignalDb {
             );
         }
 
-        // Keep sidebar `lastMessageStatus` in sync when updating the conversation's latest outgoing message.
+        // Keep sidebar `lastMessage`, `lastMessageBodyRanges`, and `lastMessageStatus` in sync
+        // whenever the conversation's latest visible message is updated (e.g. edited to wrap text
+        // in a spoiler, Round 22 H7, or delivery/read status changed)!
         let self_cid = self.our_conversation_id();
         let self_aci = self.our_aci();
-        if let Some(cid) = msg.get("conversationId").and_then(Value::as_str)
-            && msg.get("type").and_then(Value::as_str) == Some("outgoing")
-            && let Some(new_status) = compute_message_status_for_self(
-                msg,
-                self_cid.as_deref(),
-                self_aci.as_deref(),
-            )
+        let msg_type = msg.get("type").and_then(Value::as_str);
+        let is_quiet_notice = matches!(msg_type, Some("keychange" | "verified-change"));
+        if !is_quiet_notice
+            && let Some(cid) = msg.get("conversationId").and_then(Value::as_str)
         {
             let latest_id: Option<String> = self
                 .conn
                 .query_row(
-                    "SELECT id FROM messages WHERE conversationId = ?1 ORDER BY received_at DESC, rowid DESC LIMIT 1",
+                    "SELECT id FROM messages
+                     WHERE conversationId = ?1
+                       AND COALESCE(type, json_extract(json, '$.type'), '') NOT IN ('keychange', 'verified-change')
+                     ORDER BY received_at DESC, rowid DESC LIMIT 1",
                     [cid],
                     |r| r.get(0),
                 )
@@ -7778,9 +7909,63 @@ impl SignalDb {
                 && let Some(mut convo) = self.get_conversation_raw(cid)
                 && let Some(obj) = convo.as_object_mut()
             {
-                let status_str = status_to_str(new_status);
-                if obj.get("lastMessageStatus").and_then(Value::as_str) != Some(status_str) {
-                    obj.insert("lastMessageStatus".into(), Value::String(status_str.into()));
+                let mut convo_changed = false;
+                let (preview, preview_ranges) = if msg
+                    .get("deletedForEveryone")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || msg.get("isErased").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    (String::new(), None)
+                } else if is_view_once_message_json(msg) {
+                    ("View-once media".to_owned(), None)
+                } else if let Some(b) = msg.get("body").and_then(Value::as_str)
+                    && !b.is_empty()
+                {
+                    let br = msg
+                        .get("bodyRanges")
+                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        .cloned();
+                    (b.to_owned(), br)
+                } else if msg.get("sticker").is_some_and(|v| !v.is_null()) {
+                    ("Sticker".to_owned(), None)
+                } else if msg
+                    .get("contact")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    ("Contact".to_owned(), None)
+                } else if !self.load_message_attachments_json(id, msg).is_empty() {
+                    ("Attachment".to_owned(), None)
+                } else {
+                    (String::new(), None)
+                };
+                if obj.get("lastMessage").and_then(Value::as_str) != Some(preview.as_str()) {
+                    obj.insert("lastMessage".into(), Value::String(preview));
+                    convo_changed = true;
+                }
+                if obj.get("lastMessageBodyRanges") != preview_ranges.as_ref() {
+                    if let Some(br) = preview_ranges {
+                        obj.insert("lastMessageBodyRanges".into(), br);
+                    } else {
+                        obj.remove("lastMessageBodyRanges");
+                    }
+                    convo_changed = true;
+                }
+                if msg_type == Some("outgoing")
+                    && let Some(new_status) = compute_message_status_for_self(
+                        msg,
+                        self_cid.as_deref(),
+                        self_aci.as_deref(),
+                    )
+                {
+                    let status_str = status_to_str(new_status);
+                    if obj.get("lastMessageStatus").and_then(Value::as_str) != Some(status_str) {
+                        obj.insert("lastMessageStatus".into(), Value::String(status_str.into()));
+                        convo_changed = true;
+                    }
+                }
+                if convo_changed {
                     let _ = self.upsert_conversation_raw(cid, &convo);
                 }
             }
@@ -8559,6 +8744,14 @@ impl SignalDb {
             let Ok(Some(message)) = self.get_message_by_id(&message_id) else {
                 continue;
             };
+            // Match Signal-Desktop `MessageSearchResult.dom.tsx:177` (Round 22 H8): redact
+            // spoiler spans (`■■■■`) and expand `@mentions` in search snippets so search results
+            // NEVER expose hidden spoiler text without an explicit reveal action!
+            let safe_snippet = if message.body_ranges.is_empty() {
+                snippet
+            } else {
+                crate::rich_text::format_notification_body(&message.body, &message.body_ranges)
+            };
             let title = idx
                 .by_id
                 .get(&cid)
@@ -8567,7 +8760,7 @@ impl SignalDb {
             results.push(WireSearchResult {
                 message,
                 conversation_title: title,
-                snippet,
+                snippet: safe_snippet,
             });
         }
         Ok(results)
@@ -11759,6 +11952,36 @@ pub fn decode_fixed_bytes<const N: usize>(v: &Value) -> Option<[u8; N]> {
     None
 }
 
+/// Replace exact `@old_label` mention tokens (followed by a non-alphanumeric/non-underscore boundary)
+/// with `@new_label` when disambiguating colliding display names across crash-recovered drafts (R22 M4).
+fn replace_mention_label_in_text(text: &str, old_label: &str, new_label: &str) -> String {
+    if old_label.is_empty() || old_label == new_label {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with('@') {
+            let after_at = &rest[1..];
+            if after_at.starts_with(old_label) {
+                let next_ch = after_at[old_label.len()..].chars().next();
+                if next_ch.is_none_or(|c| !c.is_alphanumeric() && c != '_') {
+                    out.push('@');
+                    out.push_str(new_label);
+                    i += 1 + old_label.len();
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Compute an immutable SQL expression identifying a `message_attachments` `long-message` row
 /// across `editHistoryIndex` shifts when edits are inserted (Round 21 M9).
 fn long_message_att_sig_sql(cols: &HashSet<String>, alias: &str) -> String {
@@ -11889,6 +12112,7 @@ mod tests {
                 Some(1),
                 true,
                 Some(1),
+                None,
                 None,
                 None,
             )
@@ -14333,6 +14557,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let h8_cid = h8_cid_opt.unwrap();
@@ -14346,6 +14571,7 @@ mod tests {
                 Some(604_800),
                 Some(1),
                 false,
+                None,
                 None,
                 None,
                 None,
