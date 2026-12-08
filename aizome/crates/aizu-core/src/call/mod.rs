@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 
 use crate::call::audio::{OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder, PipeWireCallAudio};
 use crate::call::devices::{SelectedMediaDevices, enumerate_media_devices};
-use crate::call::screencast::ScreenCastCapture;
+use crate::call::screencast::{ScreenCastCapture, ScreenCastPickerHandle};
 use crate::call::ice::{
     CandidateKind, ParsedCandidate, STUN_BINDING_ERROR, STUN_BINDING_REQUEST,
     STUN_BINDING_RESPONSE, TURN_ALLOCATE_ERROR, TURN_ALLOCATE_RESPONSE,
@@ -2044,7 +2044,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
     let mut udp_buf6 = vec![0u8; 4096];
     let mut pending_sc_picker: Option<(
         tokio::sync::oneshot::Receiver<Result<ScreenCastCapture, String>>,
-        tokio::task::JoinHandle<()>,
+        ScreenCastPickerHandle,
     )> = None;
 
     loop {
@@ -2066,7 +2066,15 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         video.install_screen_share(sc);
                         Some("Sharing screen".into())
                     }
-                    Err(e) => Some(e),
+                    Err(e) => {
+                        // Keep active camera / existing screen share untouched on cancel or error,
+                        // and reconcile flags strictly to live capture state so peers never see
+                        // stale video_enabled=true with dead capture.
+                        video.screen_sharing = video.screencast.is_some();
+                        video.local_video_enabled =
+                            video.camera.is_some() || video.screencast.is_some();
+                        Some(e)
+                    }
                 };
                 for p in peers.values_mut().filter(|p| p.ice_connected) {
                     send_rtp_data(
@@ -2422,7 +2430,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     }
                     Some(CallCmd::SetVideoEnabled(enabled)) => {
                         if let Some((_, h)) = pending_sc_picker.take() {
-                            h.abort();
+                            h.cancel();
                         }
                         if enabled {
                             video.enable_local_camera();
@@ -2459,25 +2467,19 @@ async fn run_call_session(mut args: CallSessionArgs) {
                     }
                     Some(CallCmd::SetScreenSharing(enabled)) => {
                         if let Some((_, h)) = pending_sc_picker.take() {
-                            h.abort();
+                            h.cancel();
                         }
                         if enabled {
-                            video.stop_screen_share();
-                            if let Some(mut cam) = video.camera.take() {
-                                cam.stop();
-                            }
-                            // Run the 120s compositor picker off the select loop so LocalHangup
-                            // and media processing NEVER stall while the picker dialog is open!
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            let h = tokio::spawn(async move {
-                                let res = ScreenCastCapture::start(
-                                    DEFAULT_VIDEO_WIDTH,
-                                    DEFAULT_VIDEO_HEIGHT,
-                                    DEFAULT_VIDEO_FPS,
-                                )
-                                .await;
-                                let _ = tx.send(res);
-                            });
+                            // Keep any active camera/screencast running until the user actually
+                            // selects a source so cancelling or failing the picker never kills the
+                            // camera or leaves video_enabled out of sync with live capture.
+                            // Spawn on a detached OS thread (never spawn_blocking!) so closing the
+                            // app with an open picker never blocks Tokio runtime drop for 120s.
+                            let (rx, h) = ScreenCastCapture::spawn_picker(
+                                DEFAULT_VIDEO_WIDTH,
+                                DEFAULT_VIDEO_HEIGHT,
+                                DEFAULT_VIDEO_FPS,
+                            );
                             pending_sc_picker = Some((rx, h));
                         } else {
                             video.stop_screen_share();
@@ -2535,10 +2537,10 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         send_signaling,
                         bounded_shutdown,
                     }) => {
-                        // Abort any open screen picker and stop mic BEFORE video/screencast and
+                        // Cancel any open screen picker and stop mic BEFORE video/screencast and
                         // network awaits so hardware capture never outlives hangup or relinking!
                         if let Some((_, h)) = pending_sc_picker.take() {
-                            h.abort();
+                            h.cancel();
                         }
                         if let Some(mut io) = audio_io.take() {
                             io.stop();
@@ -3563,7 +3565,7 @@ async fn run_call_session(mut args: CallSessionArgs) {
     }
 
     if let Some((_, h)) = pending_sc_picker.take() {
-        h.abort();
+        h.cancel();
     }
     if let Some(mut io) = audio_io {
         io.stop();

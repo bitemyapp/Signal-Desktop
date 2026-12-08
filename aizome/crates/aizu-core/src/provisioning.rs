@@ -38,6 +38,7 @@ pub struct ParsedProvisioning {
     pub e164: Option<String>,
     pub profile_key: Option<Vec<u8>>,
     pub auth_credential_salt: Option<Vec<u8>>,
+    pub read_receipts: Option<bool>,
     pub provisioning_code: String,
 }
 
@@ -148,6 +149,7 @@ pub fn decrypt_and_parse_provision_envelope(
     let e164 = msg.number.filter(|s| !s.is_empty());
     let profile_key = msg.profile_key.filter(|b| !b.is_empty());
     let auth_credential_salt = msg.auth_credential_salt.filter(|b| !b.is_empty());
+    let read_receipts = msg.read_receipts;
 
     Ok(ParsedProvisioning {
         aci,
@@ -159,6 +161,7 @@ pub fn decrypt_and_parse_provision_envelope(
         e164,
         profile_key,
         auth_credential_salt,
+        read_receipts,
         provisioning_code,
     })
 }
@@ -313,11 +316,13 @@ pub fn persist_linked_account(
     aci_keys: &GeneratedIdentityPreKeys,
     pni_keys: Option<&GeneratedIdentityPreKeys>,
     auth_credential_salt: Option<&[u8]>,
+    read_receipts: Option<bool>,
 ) -> Result<(), CoreError> {
     // Wrap the ENTIRE account-switch/relink persistence (wipe or protocol clear + credentials +
-    // salt + initial-sync marker + ACI/PNI signed, last-resort, and one-time prekeys + Desktop
-    // next-ID counters) in ONE crash-atomic SQLite SAVEPOINT so a crash can NEVER leave a
-    // registered device with credentials committed but advertised private prekeys missing!
+    // salt + read-receipt preference + initial-sync marker + ACI/PNI signed, last-resort, and
+    // one-time prekeys + Desktop next-ID counters) in ONE crash-atomic SQLite SAVEPOINT so a crash
+    // can NEVER leave a registered device with credentials committed but advertised private prekeys
+    // missing!
     let wiped_different_account = db.in_savepoint("aizu_persist_link_atomic", || {
         // Match Signal-Desktop `ts/util/isRelinkingToSameAccount.std.ts` (`AccountManager.createAccount`):
         // Read previous ACI / E164 independently of `account_credentials()` (which returns None on
@@ -341,6 +346,9 @@ pub fn persist_linked_account(
             db.put_item("authCredentialSalt", &serde_json::json!(B64.encode(salt)))?;
         } else {
             let _ = db.remove_item("authCredentialSalt");
+        }
+        if let Some(rr) = read_receipts {
+            db.set_setting_bool("read-receipt-setting", rr)?;
         }
         // Persist an explicit initial-sync marker so slow (>20s) connects or restarts after linking
         // ALWAYS request Contacts, Blocked, and Configuration from the primary device!
@@ -1055,7 +1063,12 @@ mod tests {
             pni_registration_id: Some(pni_keys.registration_id),
             sender_certificate: None,
         };
-        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys), None).expect("persist");
+        persist_linked_account(&db, &creds, &aci_keys, Some(&pni_keys), None, Some(true))
+            .expect("persist");
+        assert!(
+            db.get_setting_bool("read-receipt-setting", false),
+            "ProvisionMessage.readReceipts must be persisted at link time"
+        );
 
         let reloaded = db.account_credentials().expect("reload credentials");
         assert_eq!(reloaded.aci, creds.aci);

@@ -36,7 +36,7 @@ use crate::call::audio::{
     OPUS_FRAME_SAMPLES, OpusVoiceDecoder, OpusVoiceEncoder, PipeWireCallAudio,
 };
 use crate::call::devices::SelectedMediaDevices;
-use crate::call::screencast::ScreenCastCapture;
+use crate::call::screencast::{ScreenCastCapture, ScreenCastPickerHandle};
 use crate::call::ice::{
     CandidateKind, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE, build_ice_binding_request,
     build_ice_binding_response, compute_priority, is_stun_packet, parse_stun_message,
@@ -595,13 +595,34 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
         Some("Authorizing group call membership…".into()),
     );
 
-    // 1. Obtain zkgroup membership proof token from Signal Storage Service.
-    let token = match fetch_group_membership_proof(&args.net, &args.creds, &args.group.master_key).await {
-        Ok(t) => t,
-        Err(e) => {
-            emit_error(format!("Group call authorization failed: {e}"));
-            args.mgr.clear_if_matches(args.call_id);
-            return;
+    // 1. Obtain zkgroup membership proof token from Signal Storage Service, racing against
+    //    `args.cmd_rx` so a Leave/hangup during authorization cancels BEFORE SFU join, broadcasts,
+    //    or camera startup! Non-Leave commands are buffered and replayed once setup finishes.
+    let mut pre_cmds: Vec<GroupCallCmd> = Vec::new();
+    let token = {
+        let mut auth_fut = Box::pin(fetch_group_membership_proof(
+            &args.net,
+            &args.creds,
+            &args.group.master_key,
+        ));
+        loop {
+            tokio::select! {
+                res = &mut auth_fut => break match res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        emit_error(format!("Group call authorization failed: {e}"));
+                        args.mgr.clear_if_matches(args.call_id);
+                        return;
+                    }
+                },
+                cmd = args.cmd_rx.recv() => match cmd {
+                    Some(GroupCallCmd::Leave) | None => {
+                        args.mgr.clear_if_matches(args.call_id);
+                        return;
+                    }
+                    Some(other) => pre_cmds.push(other),
+                },
+            }
         }
     };
     let Some(sfu_auth) = sfu_auth_header_from_token(&token) else {
@@ -646,22 +667,41 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
             return;
         }
     };
-    let sfu_resp_bytes = match args
-        .net
-        .http_put_sfu_json(
-            &format!("{SIGNAL_SFU_URL}/v2/conference/participants"),
-            &sfu_auth,
-            join_body,
-        )
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            emit_error(format!("SFU join failed: {e}"));
-            args.mgr.clear_if_matches(args.call_id);
-            return;
+    let sfu_resp_bytes = {
+        let sfu_url = format!("{SIGNAL_SFU_URL}/v2/conference/participants");
+        let mut join_fut = Box::pin(args.net.http_put_sfu_json(&sfu_url, &sfu_auth, join_body));
+        loop {
+            tokio::select! {
+                res = &mut join_fut => break match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        emit_error(format!("SFU join failed: {e}"));
+                        args.mgr.clear_if_matches(args.call_id);
+                        return;
+                    }
+                },
+                cmd = args.cmd_rx.recv() => match cmd {
+                    Some(GroupCallCmd::Leave) | None => {
+                        args.mgr.clear_if_matches(args.call_id);
+                        return;
+                    }
+                    Some(other) => pre_cmds.push(other),
+                },
+            }
         }
     };
+    // Final synchronous drain before broadcasting or starting capture hardware so a Leave
+    // queued right as the SFU PUT completed still prevents broadcasts and camera startup.
+    loop {
+        match args.cmd_rx.try_recv() {
+            Ok(GroupCallCmd::Leave) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                args.mgr.clear_if_matches(args.call_id);
+                return;
+            }
+            Ok(other) => pre_cmds.push(other),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+        }
+    }
     let joined: SfuJoinResponse = match serde_json::from_slice(&sfu_resp_bytes) {
         Ok(j) => j,
         Err(e) => {
@@ -723,12 +763,61 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     // Local audio + optional camera / Wayland screencast capture
     let mut selected_devices = args.mgr.selected_devices();
     let mut muted = false;
+    let mut want_initial_video = args.start_with_video;
+    let mut want_initial_screen_share = false;
+    let mut known_key_targets: HashSet<u32> = HashSet::new();
+    for cmd in pre_cmds {
+        match cmd {
+            GroupCallCmd::SetMuted(m) => muted = m,
+            GroupCallCmd::SetVideoEnabled(v) => {
+                want_initial_video = v;
+                want_initial_screen_share = false;
+            }
+            GroupCallCmd::SetScreenSharing(s) => want_initial_screen_share = s,
+            GroupCallCmd::SwitchDevices(devs) => selected_devices = devs,
+            GroupCallCmd::RemoteMediaKey {
+                sender_sid,
+                demux_id,
+                ratchet_counter,
+                secret,
+            } => {
+                apply_remote_media_key(
+                    &mut remotes,
+                    &mut frame_crypto,
+                    &args.group.members,
+                    &args.creds.aci,
+                    &sender_sid,
+                    demux_id,
+                    ratchet_counter,
+                    secret,
+                );
+            }
+            GroupCallCmd::RemoteLeaving {
+                sender_sid,
+                demux_id,
+            } => {
+                apply_remote_leaving(
+                    &mut remotes,
+                    &mut frame_crypto,
+                    &mut known_key_targets,
+                    &args.group.members,
+                    &args.creds.aci,
+                    &sender_sid,
+                    demux_id,
+                );
+            }
+            GroupCallCmd::Leave => {
+                args.mgr.clear_if_matches(args.call_id);
+                return;
+            }
+        }
+    }
     let mut local_video_enabled = false;
     let mut camera_available = true;
     let mut camera: Option<CameraCapture> = None;
     let mut screencast: Option<ScreenCastCapture> = None;
     let mut vp8_enc: Option<Vp8Encoder> = None;
-    if args.start_with_video {
+    if want_initial_video {
         if let Some(cam) = CameraCapture::start_device(
             selected_devices.video_input.as_deref(),
             DEFAULT_VIDEO_WIDTH,
@@ -769,7 +858,6 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut sfu_mrp_seq: u64 = 1;
     let mut last_sfu_mrp_seq: Option<u64> = None;
     let mut d2d_data_seq: u16 = 1;
-    let mut known_key_targets: HashSet<u32> = HashSet::new();
 
     let mut ice_tick = tokio::time::interval(Duration::from_millis(120));
     let mut media_tick = tokio::time::interval(Duration::from_millis(20));
@@ -778,8 +866,10 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     let mut buf6 = vec![0u8; 4096];
     let mut pending_sc_picker: Option<(
         tokio::sync::oneshot::Receiver<Result<ScreenCastCapture, String>>,
-        tokio::task::JoinHandle<()>,
-    )> = None;
+        ScreenCastPickerHandle,
+    )> = want_initial_screen_share.then(|| {
+        ScreenCastCapture::spawn_picker(DEFAULT_VIDEO_WIDTH, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_FPS)
+    });
 
     loop {
         let mut incoming_pkt: Option<(usize, SocketAddr, bool)> = None;
@@ -809,7 +899,13 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                         Some("Sharing screen".into())
                     }
                     Err(e) => {
-                        screen_sharing_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                        // Keep any running camera/screencast intact on cancel/error and reconcile
+                        // local_video_enabled strictly to live capture state.
+                        screen_sharing_flag.store(
+                            screencast.is_some(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        local_video_enabled = camera.is_some() || screencast.is_some();
                         Some(e)
                     }
                 };
@@ -852,7 +948,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                 }
                 Some(GroupCallCmd::SetVideoEnabled(enabled)) => {
                     if let Some((_, h)) = pending_sc_picker.take() {
-                        h.abort();
+                        h.cancel();
                     }
                     if let Some(mut sc) = screencast.take() {
                         sc.stop();
@@ -902,27 +998,17 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                 }
                 Some(GroupCallCmd::SetScreenSharing(enabled)) => {
                     if let Some((_, h)) = pending_sc_picker.take() {
-                        h.abort();
+                        h.cancel();
                     }
                     if enabled {
-                        if let Some(mut cam) = camera.take() {
-                            cam.stop();
-                        }
-                        if let Some(mut sc) = screencast.take() {
-                            sc.stop();
-                        }
-                        // Run the compositor picker off the select loop so `Leave`/hangup/media
-                        // are NEVER blocked for 120s while the user chooses a screen!
-                        let (tx, rx) = tokio::sync::oneshot::channel();
-                        let h = tokio::spawn(async move {
-                            let res = ScreenCastCapture::start(
-                                DEFAULT_VIDEO_WIDTH,
-                                DEFAULT_VIDEO_HEIGHT,
-                                DEFAULT_VIDEO_FPS,
-                            )
-                            .await;
-                            let _ = tx.send(res);
-                        });
+                        // Keep active camera / existing screen share running until the user
+                        // selects a new source, and run the portal picker on a detached OS thread
+                        // (never spawn_blocking) so window close / Leave never stalls for 120s.
+                        let (rx, h) = ScreenCastCapture::spawn_picker(
+                            DEFAULT_VIDEO_WIDTH,
+                            DEFAULT_VIDEO_HEIGHT,
+                            DEFAULT_VIDEO_FPS,
+                        );
                         pending_sc_picker = Some((rx, h));
                     } else {
                         if let Some(mut sc) = screencast.take() {
@@ -1020,10 +1106,10 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     }
                 }
                 Some(GroupCallCmd::Leave) | None => {
-                    // Abort any open screen picker and stop mic + camera BEFORE screencast/network
+                    // Cancel any open screen picker and stop mic + camera BEFORE screencast/network
                     // awaits so hardware capture never outlives hangup, shutdown, or relinking!
                     if let Some((_, h)) = pending_sc_picker.take() {
-                        h.abort();
+                        h.cancel();
                     }
                     if let Some(mut io) = audio_io.take() {
                         io.stop();
@@ -1516,7 +1602,7 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
     }
 
     if let Some((_, h)) = pending_sc_picker.take() {
-        h.abort();
+        h.cancel();
     }
     if let Some(mut io) = audio_io {
         io.stop();

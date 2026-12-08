@@ -109,6 +109,22 @@ pub struct StagedAttachment {
     pub is_temp: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SavedDraft {
+    pub text: String,
+    pub attachments: Vec<StagedAttachment>,
+    pub mode: ComposerMode,
+    pub mentions: Vec<(String, String)>,
+}
+
+impl SavedDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.attachments.is_empty()
+            && matches!(self.mode, ComposerMode::Normal)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Overlay {
     None,
@@ -191,11 +207,15 @@ pub enum Msg {
     SelectConversation(String),
     SelectNextConversation(i32),
     SelectPinnedIndex(usize),
-    ConversationsLoaded(Result<Vec<WireConversation>, String>),
+    ConversationsLoaded {
+        account_gen: u64,
+        result: Result<Vec<WireConversation>, String>,
+    },
     ConversationDetailLoaded(Result<WireConversation, String>),
 
     // Timeline & Messages
     MessagesLoaded {
+        account_gen: u64,
         conversation_id: String,
         prepend: bool,
         result: Result<(Vec<WireMessage>, bool), String>,
@@ -218,10 +238,10 @@ pub enum Msg {
     ComposerEscape,
     ComposerUpWhenEmpty,
     ComposerPasteNonText,
-    ClipboardImageReady(Option<(PathBuf, String, u64)>),
+    ClipboardImageReady(Option<(String, PathBuf, String, u64)>),
     MessageSent {
         conversation_id: String,
-        failed_draft: Option<(String, Vec<StagedAttachment>, ComposerMode)>,
+        failed_draft: Option<SavedDraft>,
         result: Result<Option<WireMessage>, String>,
     },
     StartReply(String),
@@ -280,6 +300,7 @@ pub enum Msg {
 
     // Media & Attachments
     MediaDecoded {
+        account_gen: u64,
         key: String,
         result: Result<Image, String>,
     },
@@ -398,6 +419,7 @@ pub struct AizuState {
     pub provenance: SessionProvenance,
 
     pub core: Option<NativeCore>,
+    pub account_gen: u64,
     pub socket_status: SocketStatusSnapshot,
     pub core_metrics: Option<CoreMetrics>,
     pub active_call: Option<WireCallState>,
@@ -428,7 +450,7 @@ pub struct AizuState {
     pub in_chat_results: Vec<WireSearchResult>,
 
     pub composer: EditorContent,
-    pub drafts: HashMap<String, String>,
+    pub drafts: HashMap<String, SavedDraft>,
     pub active_mentions: Vec<(String, String)>,
     pub revealed_spoilers: HashSet<String>,
     pub voice_recording: VoiceRecordingState,
@@ -465,6 +487,7 @@ impl AizuState {
             active_key_for_save: None,
             provenance: SessionProvenance::default(),
             core: None,
+            account_gen: 0,
             socket_status: SocketStatusSnapshot::default(),
             core_metrics: None,
             active_call: None,

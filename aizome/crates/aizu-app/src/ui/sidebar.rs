@@ -145,8 +145,16 @@ fn view_conversation_row(state: &AizuState, convo: &WireConversation) -> Element
     let unread = convo.has_unread();
     let time_str = format_sidebar_time(convo.sort_timestamp());
 
-    let local_draft = state.drafts.get(&convo.id).filter(|d| !d.trim().is_empty());
-    let draft_text = local_draft.map(String::as_str).or(convo.draft.as_deref().filter(|d| !d.trim().is_empty()));
+    let local_draft = state.drafts.get(&convo.id).and_then(|d| {
+        if !d.text.trim().is_empty() {
+            Some(d.text.as_str())
+        } else if !d.attachments.is_empty() {
+            Some("[Attachment]")
+        } else {
+            None
+        }
+    });
+    let draft_text = local_draft.or(convo.draft.as_deref().filter(|d| !d.trim().is_empty()));
 
     let preview_line: Element<Msg> = if !convo.typing_users.is_empty() {
         text(format!("{} typing…", convo.typing_users.join(", ")))

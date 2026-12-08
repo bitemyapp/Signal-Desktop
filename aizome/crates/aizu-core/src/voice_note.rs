@@ -313,6 +313,11 @@ pub struct VoiceNoteManager {
     on_event: EventCb,
     recorder: Mutex<Option<ActiveRecorder>>,
     playback: Mutex<Option<ActivePlayback>>,
+    /// Monotonic generation counters fenced under `recorder`/`playback` locks so `cancel_recording()`
+    /// / `stop_playback()` during account relinking can NEVER race with an in-flight audio decode
+    /// or PipeWire startup!
+    rec_gen: AtomicU64,
+    play_gen: AtomicU64,
 }
 
 impl VoiceNoteManager {
@@ -321,12 +326,15 @@ impl VoiceNoteManager {
             on_event,
             recorder: Mutex::new(None),
             playback: Mutex::new(None),
+            rec_gen: AtomicU64::new(0),
+            play_gen: AtomicU64::new(0),
         }
     }
 
     /// Start capturing mono 48 kHz audio from the selected (or default) PipeWire input device.
     pub fn start_recording(&self, input_device: Option<&str>) -> Result<VoiceRecordingState, CoreError> {
         self.cancel_recording();
+        let my_gen = self.rec_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let ring: Arc<Mutex<FixedPcmRing>> = Arc::new(Mutex::new(FixedPcmRing::with_capacity(48_000)));
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 10)));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -410,18 +418,40 @@ impl VoiceNoteManager {
             duration_ms: 0,
             levels: Vec::new(),
         };
-        if let Ok(mut g) = self.recorder.lock() {
-            *g = Some(ActiveRecorder {
-                quit_tx,
-                stop_flag,
-                pw_thread: Some(pw_thread),
-                drain_thread: Some(drain_thread),
-                samples,
-                started_at,
-            });
+        let mut active = ActiveRecorder {
+            quit_tx,
+            stop_flag,
+            pw_thread: Some(pw_thread),
+            drain_thread: Some(drain_thread),
+            samples,
+            started_at,
+        };
+        let cancelled = {
+            if let Ok(mut g) = self.recorder.lock() {
+                if self.rec_gen.load(Ordering::Acquire) != my_gen {
+                    true
+                } else {
+                    *g = Some(active);
+                    return {
+                        (self.on_event)(CoreEvent::VoiceRecordingState(state.clone()));
+                        Ok(state)
+                    };
+                }
+            } else {
+                true
+            }
+        };
+        if cancelled {
+            let _ = active.quit_tx.send(());
+            if let Some(t) = active.pw_thread.take() {
+                let _ = t.join();
+            }
+            active.stop_flag.store(true, Ordering::Release);
+            if let Some(t) = active.drain_thread.take() {
+                let _ = t.join();
+            }
         }
-        (self.on_event)(CoreEvent::VoiceRecordingState(state.clone()));
-        Ok(state)
+        Err(core_err("Voice recording cancelled".into()))
     }
 
     /// Stop recording, encode captured audio into a temporary Ogg Opus file, and return `(path, duration_ms)`.
@@ -462,9 +492,12 @@ impl VoiceNoteManager {
         Ok((path, duration_ms.max(100)))
     }
 
-    /// Cancel an active recording without producing a file.
+    /// Cancel an active recording without producing a file (and invalidate any in-flight `start_recording`).
     pub fn cancel_recording(&self) {
-        let rec = self.recorder.lock().ok().and_then(|mut g| g.take());
+        let rec = self.recorder.lock().ok().and_then(|mut g| {
+            self.rec_gen.fetch_add(1, Ordering::AcqRel);
+            g.take()
+        });
         if let Some(mut rec) = rec {
             let _ = rec.quit_tx.send(());
             if let Some(t) = rec.pw_thread.take() {
@@ -513,6 +546,7 @@ impl VoiceNoteManager {
         }
 
         self.stop_playback();
+        let my_gen = self.play_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
         let raw_bytes = std::fs::read(path).map_err(|e| core_err(format!("read voice note: {e}")))?;
         let (pcm, duration_ms) = if raw_bytes.starts_with(b"OggS") {
@@ -523,6 +557,10 @@ impl VoiceNoteManager {
         };
         if pcm.is_empty() {
             return Err(core_err("Voice note contained no decodable audio".into()));
+        }
+        // Check cancellation BEFORE spawning PipeWire threads (e.g. account relink while decoding)!
+        if self.play_gen.load(Ordering::Acquire) != my_gen {
+            return Err(core_err("Voice playback cancelled".into()));
         }
 
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
@@ -590,26 +628,49 @@ impl VoiceNoteManager {
             position_ms: 0,
             duration_ms,
         };
-        if let Ok(mut g) = self.playback.lock() {
-            *g = Some(ActivePlayback {
-                message_id: message_id.to_owned(),
-                attachment_index,
-                quit_tx,
-                stop_flag,
-                finished,
-                pw_thread: Some(pw_thread),
-                watch_thread: Some(watch_thread),
-                paused,
-                position_ms,
-                duration_ms,
-            });
+        let mut active = ActivePlayback {
+            message_id: message_id.to_owned(),
+            attachment_index,
+            quit_tx,
+            stop_flag,
+            finished,
+            pw_thread: Some(pw_thread),
+            watch_thread: Some(watch_thread),
+            paused,
+            position_ms,
+            duration_ms,
+        };
+        let cancelled = {
+            if let Ok(mut g) = self.playback.lock() {
+                if self.play_gen.load(Ordering::Acquire) != my_gen {
+                    true
+                } else {
+                    *g = Some(active);
+                    (self.on_event)(CoreEvent::VoicePlaybackState(Some(st.clone())));
+                    return Ok(st);
+                }
+            } else {
+                true
+            }
+        };
+        if cancelled {
+            active.stop_flag.store(true, Ordering::Release);
+            let _ = active.quit_tx.send(());
+            if let Some(t) = active.pw_thread.take() {
+                let _ = t.join();
+            }
+            if let Some(t) = active.watch_thread.take() {
+                let _ = t.join();
+            }
         }
-        (self.on_event)(CoreEvent::VoicePlaybackState(Some(st.clone())));
-        Ok(st)
+        Err(core_err("Voice playback cancelled".into()))
     }
 
     pub fn stop_playback(&self) {
-        let active = self.playback.lock().ok().and_then(|mut g| g.take());
+        let active = self.playback.lock().ok().and_then(|mut g| {
+            self.play_gen.fetch_add(1, Ordering::AcqRel);
+            g.take()
+        });
         if let Some(mut active) = active {
             active.stop_flag.store(true, Ordering::Release);
             let _ = active.quit_tx.send(());

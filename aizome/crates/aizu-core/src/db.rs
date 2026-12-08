@@ -987,9 +987,17 @@ impl SignalDb {
                 && existing_mcols.contains("expireTimer")
                 && existing_mcols.contains("expirationStartTimestamp")
             {
-                let _ = conn.execute_batch(
-                    "ALTER TABLE messages ADD COLUMN expiresAt INT GENERATED ALWAYS AS (ifnull(expirationStartTimestamp + (expireTimer * 1000), 9007199254740991));
-                     CREATE INDEX IF NOT EXISTS messages_expires_at ON messages (expiresAt);",
+                let _ = conn.execute(
+                    "ALTER TABLE messages ADD COLUMN expiresAt INT GENERATED ALWAYS AS (ifnull(expirationStartTimestamp + (expireTimer * 1000), 9007199254740991))",
+                    [],
+                );
+            }
+            // Always ensure `messages_expires_at` exists whenever `expiresAt` is present so an
+            // interruption between `ALTER TABLE` and `CREATE INDEX` heals on the next open!
+            if table_has_column_including_generated(&conn, "messages", "expiresAt") {
+                let _ = conn.execute(
+                    "CREATE INDEX IF NOT EXISTS messages_expires_at ON messages (expiresAt)",
+                    [],
                 );
             }
             if table_exists(&conn, "edited_messages")
@@ -1091,6 +1099,11 @@ impl SignalDb {
         self.read_only
     }
 
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn profile_dir(&self) -> &Path {
         &self.profile_dir
     }
@@ -1101,7 +1114,8 @@ impl SignalDb {
         self.temp_attachment_dir = Some(dir);
     }
 
-    /// Unlink any decrypted plaintext temp media files (`att-<sanitized_id>-*`) written for `message_id`.
+    /// Unlink any decrypted plaintext temp media files (`att-<sanitized_id>-*` or `.stage-<sanitized_id>-*`)
+    /// written for `message_id`.
     pub fn unlink_temp_media_for_message(&self, message_id: &str) {
         let Some(ref dir) = self.temp_attachment_dir else {
             return;
@@ -1110,11 +1124,12 @@ impl SignalDb {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        let prefix = format!("att-{sanitized}-");
+        let att_prefix = format!("att-{sanitized}-");
+        let stage_prefix = format!(".stage-{sanitized}-");
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str()
-                    && name.starts_with(&prefix)
+                    && (name.starts_with(&att_prefix) || name.starts_with(&stage_prefix))
                 {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -1800,16 +1815,17 @@ impl SignalDb {
                         && sl_cols.contains("content_hint")
                         && sl_cols.contains("recipients_json")
                     {
-                        let legacy_rows: Vec<_> = self
-                            .conn
-                            .prepare(
-                                "SELECT message_id, timestamp, content_bytes, content_hint, recipients_json
-                                 FROM aizu_send_log
-                                 WHERE lower(owner_aci) = lower(?1) AND timestamp >= ?2 AND content_hint != 2",
-                            )
-                            .ok()
-                            .and_then(|mut stmt| {
-                                stmt.query_map(params![aci, cutoff], |r| {
+                        let legacy_rows = {
+                            let mut stmt = self
+                                .conn
+                                .prepare(
+                                    "SELECT message_id, timestamp, content_bytes, content_hint, recipients_json
+                                     FROM aizu_send_log
+                                     WHERE lower(owner_aci) = lower(?1) AND timestamp >= ?2 AND content_hint != 2",
+                                )
+                                .map_err(|e| core_err(format!("prepare legacy aizu_send_log: {e}")))?;
+                            let rows = stmt
+                                .query_map(params![aci, cutoff], |r| {
                                     Ok((
                                         r.get::<_, String>(0)?,
                                         r.get::<_, i64>(1)?,
@@ -1818,23 +1834,28 @@ impl SignalDb {
                                         r.get::<_, String>(4)?,
                                     ))
                                 })
-                                .ok()
-                                .map(|rows| rows.flatten().collect())
-                            })
-                            .unwrap_or_default();
+                                .map_err(|e| core_err(format!("query legacy aizu_send_log: {e}")))?;
+                            let mut out = Vec::new();
+                            for row_res in rows {
+                                out.push(row_res.map_err(|e| {
+                                    core_err(format!("read legacy aizu_send_log row: {e}"))
+                                })?);
+                            }
+                            out
+                        };
                         for (mid, ts, bytes, hint, recips_json) in legacy_rows {
                             if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
                                 let pairs: Vec<(String, Vec<u32>)> =
                                     recips.into_iter().map(|s| (s, Vec::new())).collect();
                                 if !pairs.is_empty() && ts > 0 {
-                                    self.store_send_log_entry(
+                                    self.try_store_send_log_entry(
                                         aci,
                                         &mid,
                                         ts as u64,
                                         &bytes,
                                         hint as i32,
                                         &pairs,
-                                    );
+                                    )?;
                                 }
                             }
                         }
@@ -2471,17 +2492,41 @@ impl SignalDb {
         content_hint: i32,
         recipients: &[(String, Vec<u32>)],
     ) {
+        if let Err(e) = self.try_store_send_log_entry(
+            owner_aci,
+            message_id,
+            timestamp,
+            content_bytes,
+            content_hint,
+            recipients,
+        ) {
+            log::warn!("store_send_log_entry failed: {e}");
+        }
+    }
+
+    /// Fallible version of `store_send_log_entry` that propagates every SQLite error so callers
+    /// (such as atomic savepoints in `send_edit` and legacy `aizu_send_log` migration) can roll
+    /// back atomically instead of committing a partial state!
+    pub fn try_store_send_log_entry(
+        &self,
+        owner_aci: &str,
+        message_id: &str,
+        timestamp: u64,
+        content_bytes: &[u8],
+        content_hint: i32,
+        recipients: &[(String, Vec<u32>)],
+    ) -> Result<(), CoreError> {
         if self.read_only || !self.has_send_log_tables() {
-            return;
+            return Ok(());
         }
         let owner_norm = normalize_service_id(owner_aci);
         if self.our_aci().is_some_and(|a| !a.eq_ignore_ascii_case(&owner_norm)) {
-            return;
+            return Ok(());
         }
         // Refuse to write send-log payloads for messages that were already deleted, erased, or
         // expired while the send/edit was in flight (prevents resurrected disappearing text!).
         if !message_id.is_empty() && !self.is_message_alive_for_media(message_id, now_ms()) {
-            return;
+            return Ok(());
         }
         let payload_cols = table_columns(&self.conn, "sendLogPayloads");
         let recip_cols = table_columns(&self.conn, "sendLogRecipients");
@@ -2491,16 +2536,17 @@ impl SignalDb {
             "recipientUuid"
         };
         let cutoff = now_ms().saturating_sub(24 * 3600 * 1000) as i64;
-        let _ = self.in_savepoint("aizu_store_send_log_sp", || {
-            let _ = self.conn.execute(
-                "DELETE FROM sendLogPayloads WHERE timestamp < ?1",
-                [cutoff],
-            );
+        self.in_savepoint("aizu_store_send_log_sp", || {
+            self.conn
+                .execute("DELETE FROM sendLogPayloads WHERE timestamp < ?1", [cutoff])
+                .map_err(|e| core_err(format!("prune expired sendLogPayloads: {e}")))?;
             if table_exists(&self.conn, "aizu_send_log_resends") {
-                let _ = self.conn.execute(
-                    "DELETE FROM aizu_send_log_resends WHERE payload_id NOT IN (SELECT id FROM sendLogPayloads)",
-                    [],
-                );
+                self.conn
+                    .execute(
+                        "DELETE FROM aizu_send_log_resends WHERE payload_id NOT IN (SELECT id FROM sendLogPayloads)",
+                        [],
+                    )
+                    .map_err(|e| core_err(format!("prune aizu_send_log_resends: {e}")))?;
             }
             let payload_id: i64 = if payload_cols.contains("urgent")
                 && payload_cols.contains("hasPniSignatureMessage")
@@ -2542,26 +2588,34 @@ impl SignalDb {
                     // Fallback to all known active session device IDs for this peer (or [1] if none).
                     let known = self.device_ids_for_service_id(&owner_norm, &norm);
                     if known.is_empty() {
-                        let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, 1i64]);
+                        self.conn
+                            .execute(&ins_recip, params![payload_id, &norm, 1i64])
+                            .map_err(|e| core_err(format!("insert sendLogRecipients: {e}")))?;
                     } else {
                         for d in known {
-                            let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, d as i64]);
+                            self.conn
+                                .execute(&ins_recip, params![payload_id, &norm, d as i64])
+                                .map_err(|e| core_err(format!("insert sendLogRecipients: {e}")))?;
                         }
                     }
                 } else {
                     for &d in dev_ids {
-                        let _ = self.conn.execute(&ins_recip, params![payload_id, &norm, d as i64]);
+                        self.conn
+                            .execute(&ins_recip, params![payload_id, &norm, d as i64])
+                            .map_err(|e| core_err(format!("insert sendLogRecipients: {e}")))?;
                     }
                 }
             }
             if !message_id.is_empty() && table_exists(&self.conn, "sendLogMessageIds") {
-                let _ = self.conn.execute(
-                    "INSERT OR IGNORE INTO sendLogMessageIds (payloadId, messageId) VALUES (?1, ?2)",
-                    params![payload_id, message_id],
-                );
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO sendLogMessageIds (payloadId, messageId) VALUES (?1, ?2)",
+                        params![payload_id, message_id],
+                    )
+                    .map_err(|e| core_err(format!("insert sendLogMessageIds: {e}")))?;
             }
             Ok(())
-        });
+        })
     }
 
     /// Look up a recipient-bound 24-hour resend entry in Signal-Desktop's canonical `sendLogPayloads`
@@ -4630,10 +4684,14 @@ impl SignalDb {
         Ok(())
     }
 
-    /// Shift `message_attachments.editHistoryIndex` up by +1 whenever a new revision is prepended
-    /// to `editHistory` (preserving Desktop's `ROOT_MESSAGE_ATTACHMENT_EDIT_HISTORY_INDEX = -1`
-    /// while keeping older revision attachment rows aligned with their new array indices!).
-    pub fn shift_edit_history_attachment_indices(&self, message_id: &str) -> Result<(), CoreError> {
+    /// Shift `message_attachments.editHistoryIndex` up by +1 for all history rows at or after
+    /// `min_index` (`>= 0`, preserving Desktop's `ROOT_MESSAGE_ATTACHMENT_EDIT_HISTORY_INDEX = -1`
+    /// and any newer history rows `< min_index` when inserting an out-of-order middle revision!).
+    pub fn shift_edit_history_attachment_indices_from(
+        &self,
+        message_id: &str,
+        min_index: i64,
+    ) -> Result<(), CoreError> {
         if self.read_only || !table_exists(&self.conn, "message_attachments") {
             return Ok(());
         }
@@ -4641,13 +4699,14 @@ impl SignalDb {
         if !cols.contains("editHistoryIndex") {
             return Ok(());
         }
+        let min_idx = min_index.max(0);
         // Two-phase negative flip avoids PRIMARY KEY (messageId, editHistoryIndex, ...) collisions.
         self.conn
             .execute(
                 "UPDATE message_attachments
                  SET editHistoryIndex = -(editHistoryIndex + 2)
-                 WHERE messageId = ?1 AND editHistoryIndex >= 0",
-                [message_id],
+                 WHERE messageId = ?1 AND editHistoryIndex >= ?2",
+                params![message_id, min_idx],
             )
             .map_err(|e| core_err(format!("shift editHistoryIndex phase1: {e}")))?;
         self.conn
@@ -4659,6 +4718,12 @@ impl SignalDb {
             )
             .map_err(|e| core_err(format!("shift editHistoryIndex phase2: {e}")))?;
         Ok(())
+    }
+
+    /// Shift all `message_attachments.editHistoryIndex >= 0` up by +1 when prepending a new latest
+    /// revision to `editHistory`.
+    pub fn shift_edit_history_attachment_indices(&self, message_id: &str) -> Result<(), CoreError> {
+        self.shift_edit_history_attachment_indices_from(message_id, 0)
     }
 
     /// Return `(digest_b64, transit_cdn_key)` for normalized root (`editHistoryIndex = -1`) link
@@ -5016,18 +5081,20 @@ impl SignalDb {
         false
     }
 
-    /// Apply a delivery or read receipt from `sender_sid` for specific `receipt_sent_at` revision
-    /// timestamp to outgoing message `msg_id`, matching Signal-Desktop (`MessageReceipts.preload.ts:492-533`):
+    /// Apply a delivery (`receipt_type = 0`), read (`1`), or viewed (`2`) receipt from `sender_sid`
+    /// for specific `receipt_sent_at` revision timestamp to outgoing message `msg_id`, matching
+    /// Signal-Desktop (`MessageReceipts.preload.ts:460-533`):
     /// - Updates the matching `editHistory` revision entry's `sendStateByConversationId`.
-    /// - Updates the root `delivered_to` / `read_by` / `sendStateByConversationId` ONLY when
-    ///   `receipt_sent_at` matches the latest revision (`editMessageTimestamp`, or `sent_at` when unedited),
-    ///   so a delayed read receipt for revision 1 NEVER marks revision 2 as `Read`!
+    /// - Updates the root `delivered_to` / `read_by` / `viewed_by` / `sendStateByConversationId`
+    ///   ONLY when `receipt_sent_at` matches the latest revision (`editMessageTimestamp`, or
+    ///   `sent_at` when unedited), so a delayed read receipt for revision 1 NEVER marks revision 2
+    ///   as `Read`!
     pub fn apply_delivery_or_read_receipt(
         &self,
         msg_id: &str,
         sender_sid: &str,
         receipt_sent_at: u64,
-        is_read: bool,
+        receipt_type: i32,
         now: u64,
     ) -> Result<Option<WireMessage>, CoreError> {
         let Some(mut msg) = self.get_message_raw(msg_id) else {
@@ -5053,6 +5120,11 @@ impl SignalDb {
             Some(ets) => receipt_sent_at == 0 || receipt_sent_at == ets,
             None => receipt_sent_at == 0 || receipt_sent_at == msg_sent_at,
         };
+        let status_label = match receipt_type {
+            2 => "Viewed",
+            1 => "Read",
+            _ => "Delivered",
+        };
 
         let update_send_states = |send_states: &mut serde_json::Map<String, Value>| -> bool {
             let target_key = sender_cid
@@ -5060,23 +5132,28 @@ impl SignalDb {
                 .filter(|k| send_states.contains_key(*k))
                 .or_else(|| send_states.contains_key(&norm).then_some(norm.as_str()))
                 .map(ToOwned::to_owned);
-            if let Some(key) = target_key
-                && let Some(eobj) = send_states.get_mut(&key).and_then(Value::as_object_mut)
-            {
-                let cur = eobj.get("status").and_then(Value::as_str).unwrap_or("");
-                let next_status = if is_read {
-                    if cur != "Read" && cur != "Viewed" { Some("Read") } else { None }
-                } else if cur != "Delivered" && cur != "Read" && cur != "Viewed" {
-                    Some("Delivered")
-                } else {
-                    None
-                };
-                if let Some(st) = next_status {
-                    eobj.insert("status".into(), json!(st));
-                    eobj.insert("updatedAt".into(), json!(now));
-                    eobj.remove("error");
-                    return true;
+            if let Some(key) = target_key {
+                if let Some(eobj) = send_states.get_mut(&key).and_then(Value::as_object_mut) {
+                    let cur = eobj.get("status").and_then(Value::as_str).unwrap_or("");
+                    let next_status = match receipt_type {
+                        2 => (cur != "Viewed").then_some("Viewed"),
+                        1 => (cur != "Read" && cur != "Viewed").then_some("Read"),
+                        _ => (cur != "Delivered" && cur != "Read" && cur != "Viewed")
+                            .then_some("Delivered"),
+                    };
+                    if let Some(st) = next_status {
+                        eobj.insert("status".into(), json!(st));
+                        eobj.insert("updatedAt".into(), json!(now));
+                        eobj.remove("error");
+                        return true;
+                    }
                 }
+            } else {
+                // Match Desktop `getNewSendStateByConversationId` (`MessageReceipts.preload.ts:463`):
+                // populate the recipient's send state if missing so Viewed/Read/Delivered never drops.
+                let key = sender_cid.clone().unwrap_or_else(|| norm.clone());
+                send_states.insert(key, json!({ "status": status_label, "updatedAt": now }));
+                return true;
             }
             false
         };
@@ -5098,10 +5175,9 @@ impl SignalDb {
                             changed = true;
                         }
                     } else if let Some(key) = sender_cid.as_deref().or(Some(norm.as_str())) {
-                        let st = if is_read { "Read" } else { "Delivered" };
                         rev_obj.insert(
                             "sendStateByConversationId".into(),
-                            json!({ key: { "status": st, "updatedAt": now } }),
+                            json!({ key: { "status": status_label, "updatedAt": now } }),
                         );
                         changed = true;
                     }
@@ -5122,7 +5198,7 @@ impl SignalDb {
                 obj.insert("delivered".into(), json!(delivered_to.len()));
                 changed = true;
             }
-            if is_read {
+            if receipt_type == 1 || receipt_type == 2 {
                 let mut read_by: Vec<String> = obj
                     .get("read_by")
                     .and_then(Value::as_array)
@@ -5134,11 +5210,30 @@ impl SignalDb {
                     changed = true;
                 }
             }
+            if receipt_type == 2 {
+                let mut viewed_by: Vec<String> = obj
+                    .get("viewed_by")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+                    .unwrap_or_default();
+                if !viewed_by.iter().any(|x| normalize_service_id(x) == norm) {
+                    viewed_by.push(norm.clone());
+                    obj.insert("viewed_by".into(), json!(viewed_by));
+                    changed = true;
+                }
+            }
             if let Some(send_states) = obj
                 .get_mut("sendStateByConversationId")
                 .and_then(Value::as_object_mut)
-                && update_send_states(send_states)
             {
+                if update_send_states(send_states) {
+                    changed = true;
+                }
+            } else if let Some(key) = sender_cid.as_deref().or(Some(norm.as_str())) {
+                obj.insert(
+                    "sendStateByConversationId".into(),
+                    json!({ key: { "status": status_label, "updatedAt": now } }),
+                );
                 changed = true;
             }
         }
@@ -8836,6 +8931,9 @@ fn compute_message_status(msg: &Value) -> Option<MessageStatus> {
             return Some(MessageStatus::Sending);
         }
     }
+    if msg.get("viewed_by").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return Some(MessageStatus::Viewed);
+    }
     if msg.get("read_by").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
         return Some(MessageStatus::Read);
     }
@@ -10463,6 +10561,89 @@ mod tests {
         assert!(
             db_post.has_expires_at,
             "reopening pre-Round-8 standalone profile must add generated expiresAt + index"
+        );
+
+        // 14. Round 10 GPT L1: interrupted upgrade (expiresAt present, index missing) recreates index on open!
+        db_post
+            .conn
+            .execute("DROP INDEX IF EXISTS messages_expires_at", [])
+            .unwrap();
+        drop(db_post);
+        let db_idx = SignalDb::open(upg_tmp.path(), &key).unwrap();
+        let plan: String = db_idx
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE expiresAt <= 12345",
+                [],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("messages_expires_at"),
+            "missing messages_expires_at index must be recreated even when expiresAt column already exists: {plan}"
+        );
+
+        // 15. Round 10 GPT H7: `unlink_temp_media_for_message` removes BOTH `att-*` and partial `.stage-*` files!
+        let td2 = tempfile::tempdir().unwrap();
+        let stage_f = td2.path().join(".stage-msg_exp-0-full-deadbeef.jpg");
+        let att_f = td2.path().join("att-msg_exp-0-full.jpg");
+        let other_f = td2.path().join("att-other-0-full.jpg");
+        fs::write(&stage_f, b"partial-plaintext").unwrap();
+        fs::write(&att_f, b"full-plaintext").unwrap();
+        fs::write(&other_f, b"keep-me").unwrap();
+        let mut db_idx = db_idx;
+        db_idx.set_temp_attachment_dir(td2.path().to_path_buf());
+        db_idx.unlink_temp_media_for_message("msg_exp");
+        assert!(!stage_f.exists(), "partial .stage-* file must be removed on message expiry/erasure");
+        assert!(!att_f.exists(), "att-* file must be removed on message expiry/erasure");
+        assert!(other_f.exists(), "unrelated message temp media must be untouched");
+
+        // 16. Round 10 GPT M7: `shift_edit_history_attachment_indices_from` shifts only >= min_index!
+        let shift_cid = db_idx.ensure_direct_conversation(alice, Some("Alice")).unwrap();
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-shift",
+                    "conversationId": shift_cid,
+                    "type": "incoming",
+                    "sourceServiceId": alice,
+                    "sent_at": 1000,
+                    "received_at": 1000,
+                    "received_at_ms": 1000,
+                    "body": "shift test",
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .conn
+            .execute(
+                "INSERT INTO message_attachments (conversationId, messageId, editHistoryIndex, attachmentType, orderInMessage, sentAt, size, path, contentType)
+                 VALUES (?1, 'm-shift', -1, 'preview', 0, 1000, 100, 'root.jpg', 'image/jpeg'),
+                        (?1, 'm-shift', 0, 'preview', 0, 1000, 100, 'rev2.jpg', 'image/jpeg'),
+                        (?1, 'm-shift', 1, 'preview', 0, 1000, 100, 'rev0.jpg', 'image/jpeg')",
+                [&shift_cid],
+            )
+            .unwrap();
+        db_idx.shift_edit_history_attachment_indices_from("m-shift", 1).unwrap();
+        let indices: Vec<(i64, String)> = {
+            let mut stmt = db_idx
+                .conn
+                .prepare("SELECT editHistoryIndex, path FROM message_attachments WHERE messageId = 'm-shift' ORDER BY editHistoryIndex ASC")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            indices,
+            vec![
+                (-1, "root.jpg".to_owned()),
+                (0, "rev2.jpg".to_owned()),
+                (2, "rev0.jpg".to_owned()),
+            ],
+            "middle-revision insert at index 1 must keep -1 and 0 fixed and shift 1 -> 2"
         );
     }
 }

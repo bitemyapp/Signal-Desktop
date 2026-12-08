@@ -1,8 +1,9 @@
 //! `aizome_kit::Program` implementation for Aizu 合図 (native Signal client).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use aizome_kit::WindowState;
@@ -22,8 +23,8 @@ use crate::format::format_bytes;
 use crate::instance::{SingleInstance, acquire};
 use crate::media::{decode_image_file, generate_demo_photo};
 use crate::state::{
-    AizuState, ChatFilter, ComposerMode, InspectorTab, LaunchOptions, Msg, Overlay, Phase, SessionProvenance,
-    SettingsTab, StagedAttachment,
+    AizuState, ChatFilter, ComposerMode, InspectorTab, LaunchOptions, Msg, Overlay, Phase, SavedDraft,
+    SessionProvenance, SettingsTab, StagedAttachment,
 };
 use crate::ui::view_root;
 
@@ -128,7 +129,11 @@ impl AizuApp {
         let Some(core) = self.state.core.clone() else {
             return;
         };
-        cx.spawn(move || Msg::ConversationsLoaded(core.list_conversations().map_err(|e| e.to_string())));
+        let account_gen = self.state.account_gen;
+        cx.spawn(move || Msg::ConversationsLoaded {
+            account_gen,
+            result: core.list_conversations().map_err(|e| e.to_string()),
+        });
     }
 
     fn load_messages(
@@ -144,6 +149,7 @@ impl AizuApp {
         let Some(core) = self.state.core.clone() else {
             return;
         };
+        let account_gen = self.state.account_gen;
         if prepend {
             self.state.loading_older = true;
         }
@@ -156,7 +162,7 @@ impl AizuApp {
                     60,
                 )
                 .map_err(|e| e.to_string());
-            Msg::MessagesLoaded { conversation_id, prepend, result: res }
+            Msg::MessagesLoaded { account_gen, conversation_id, prepend, result: res }
         });
     }
 
@@ -167,6 +173,7 @@ impl AizuApp {
         let Some(core) = self.state.core.clone() else {
             return;
         };
+        let account_gen = self.state.account_gen;
         let to_fetch: Vec<String> = self
             .state
             .conversations
@@ -188,7 +195,7 @@ impl AizuApp {
                     Some(p) => decode_image_file(&p, 96),
                     None => Err("no avatar".into()),
                 });
-                Msg::MediaDecoded { key, result: res }
+                Msg::MediaDecoded { account_gen, key, result: res }
             });
         }
     }
@@ -200,6 +207,7 @@ impl AizuApp {
         let Some(core) = self.state.core.clone() else {
             return;
         };
+        let account_gen = self.state.account_gen;
         let to_fetch: Vec<(String, usize)> = self
             .state
             .active_messages()
@@ -225,54 +233,142 @@ impl AizuApp {
                             None => Err("pending".into()),
                         },
                     );
-                Msg::MediaDecoded { key, result: res }
+                Msg::MediaDecoded { account_gen, key, result: res }
             });
         }
     }
 
+    fn paste_temp_dir() -> PathBuf {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        base.join(format!("aizu-paste-{}", std::process::id()))
+    }
+
+    fn unlink_temp_attachments(atts: &[StagedAttachment]) {
+        for att in atts {
+            if att.is_temp {
+                let _ = fs::remove_file(&att.path);
+            }
+        }
+    }
+
+    fn cleanup_all_temp_attachments(&mut self) {
+        Self::unlink_temp_attachments(&self.state.staged_attachments);
+        for d in self.state.drafts.values() {
+            Self::unlink_temp_attachments(&d.attachments);
+        }
+        let _ = fs::remove_dir_all(Self::paste_temp_dir());
+    }
+
+    /// Flush all account-scoped UI caches (conversations, messages, open chat, drafts,
+    /// staged temp files, media cache, active call overlays, and identity provenance).
+    fn reset_account_ui_state(&mut self) {
+        self.state.account_gen = self.state.account_gen.wrapping_add(1);
+        self.cleanup_all_temp_attachments();
+        self.state.conversations.clear();
+        self.state.active_conversation_id = None;
+        self.state.messages.clear();
+        self.state.has_more_older.clear();
+        self.state.loading_older = false;
+        self.state.composer = EditorContent::new("");
+        self.state.drafts.clear();
+        self.state.composer_mode = ComposerMode::Normal;
+        self.state.active_mentions.clear();
+        self.state.revealed_spoilers.clear();
+        self.state.voice_recording = Default::default();
+        self.state.voice_recording_conversation_id = None;
+        self.state.voice_playback = None;
+        self.state.group_rename_draft = None;
+        self.state.staged_attachments.clear();
+        self.state.emoji_popover_open = false;
+        self.state.last_typing_sent = None;
+        self.state.in_chat_search_open = false;
+        self.state.in_chat_query.clear();
+        self.state.in_chat_results.clear();
+        self.state.highlighted_message_id = None;
+        self.state.unseen_while_scrolled_up = 0;
+        self.state.gallery_items.clear();
+        self.state.safety_number = None;
+        self.state.media_cache = crate::media::MediaCache::new(192);
+        self.state.overlay = Overlay::None;
+        self.state.status_banner = None;
+        self.state.active_call = None;
+        self.state.call_starting = false;
+        self.state.ended_call_ids.clear();
+        self.state.remote_video_frame = None;
+        self.state.local_video_frame = None;
+        self.state.participant_video_frames.clear();
+        self.state.active_group_calls.clear();
+        self.state.video_call_expanded = false;
+        self.state.provenance.self_id = None;
+        self.state.provenance.self_title = None;
+    }
+
     fn select_conversation(&mut self, id: String, cx: &mut Cx<Msg>) {
-        // Persist draft from previous conversation only if it actually changed.
+        // Persist FULL draft (text, staged attachments, reply/edit mode, mentions) from previous
+        // conversation so switching chats never drops unsent attachments or leaks temp pastes!
         if let Some(prev_id) = self.state.active_conversation_id.clone() {
             let draft_text = self.state.composer.text();
-            let prev_saved = self
+            let prev_saved_text = self
                 .state
                 .drafts
                 .get(&prev_id)
-                .cloned()
+                .map(|d| d.text.clone())
                 .or_else(|| self.state.conversations.iter().find(|c| c.id == prev_id).and_then(|c| c.draft.clone()))
                 .unwrap_or_default();
-            if draft_text.trim().is_empty() {
-                self.state.drafts.remove(&prev_id);
+            let saved = SavedDraft {
+                text: draft_text.clone(),
+                attachments: std::mem::take(&mut self.state.staged_attachments),
+                mode: std::mem::take(&mut self.state.composer_mode),
+                mentions: std::mem::take(&mut self.state.active_mentions),
+            };
+            if saved.is_empty() {
+                if let Some(old) = self.state.drafts.remove(&prev_id) {
+                    Self::unlink_temp_attachments(&old.attachments);
+                }
             } else {
-                self.state.drafts.insert(prev_id.clone(), draft_text.clone());
+                self.state.drafts.insert(prev_id.clone(), saved);
             }
-            if draft_text != prev_saved
-                && let Some(core) = self.state.core.clone()
-            {
-                let prev_copy = prev_id;
-                let draft_copy = draft_text;
-                cx.spawn(move || {
-                    let _ = core.set_conversation_state(&prev_copy, json!({ "draft": draft_copy }));
-                    Msg::ActionCompleted(Ok(()))
-                });
+            if draft_text != prev_saved_text {
+                if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == prev_id) {
+                    c.draft = (!draft_text.trim().is_empty()).then_some(draft_text.clone());
+                }
+                if let Some(core) = self.state.core.clone() {
+                    let prev_copy = prev_id;
+                    let draft_copy = draft_text;
+                    cx.spawn(move || {
+                        let _ = core.set_conversation_state(&prev_copy, json!({ "draft": draft_copy }));
+                        Msg::ActionCompleted(Ok(()))
+                    });
+                }
             }
         }
 
-        // Restore draft for newly selected conversation.
+        // Restore full draft for newly selected conversation (taking ownership of staged_attachments
+        // so active chat attachments are never duplicated between `drafts` and `staged_attachments`).
         let next_draft = self
             .state
             .drafts
-            .get(&id)
-            .cloned()
-            .or_else(|| self.state.conversations.iter().find(|c| c.id == id).and_then(|c| c.draft.clone()))
-            .unwrap_or_default();
+            .remove(&id)
+            .unwrap_or_else(|| SavedDraft {
+                text: self
+                    .state
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.draft.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
 
         self.state.active_conversation_id = Some(id.clone());
-        self.state.composer = EditorContent::new(&next_draft);
-        self.state.composer_mode = ComposerMode::Normal;
-        self.state.active_mentions.clear();
+        self.state.composer = EditorContent::new(&next_draft.text);
+        self.state.composer_mode = next_draft.mode;
+        self.state.active_mentions = next_draft.mentions;
         self.state.group_rename_draft = None;
-        self.state.staged_attachments.clear();
+        self.state.staged_attachments = next_draft.attachments;
         self.state.emoji_popover_open = false;
         self.state.unseen_while_scrolled_up = 0;
         self.state.snap_bottom_token += 1;
@@ -516,6 +612,7 @@ impl Program for AizuApp {
     }
 
     fn close_requested(&mut self, _window: WindowKey, cx: &mut Cx<Msg>) -> bool {
+        self.cleanup_all_temp_attachments();
         if let Some(core) = self.state.core.take() {
             core.shutdown();
         }
@@ -620,25 +717,7 @@ impl Program for AizuApp {
                     // Clear demo mode and any previous session state so switching profiles
                     // (including from --demo) loads real messages, avatars, and media.
                     self.state.options.demo = false;
-                    self.state.conversations.clear();
-                    self.state.active_conversation_id = None;
-                    self.state.messages.clear();
-                    self.state.has_more_older.clear();
-                    self.state.loading_older = false;
-                    self.state.drafts.clear();
-                    self.state.composer_mode = ComposerMode::Normal;
-                    self.state.staged_attachments.clear();
-                    self.state.gallery_items.clear();
-                    self.state.safety_number = None;
-                    self.state.media_cache = crate::media::MediaCache::new(192);
-                    self.state.status_banner = None;
-                    self.state.active_call = None;
-                    self.state.call_starting = false;
-                    self.state.ended_call_ids.clear();
-                    self.state.remote_video_frame = None;
-                    self.state.local_video_frame = None;
-                    self.state.participant_video_frames.clear();
-                    self.state.video_call_expanded = false;
+                    self.reset_account_ui_state();
 
                     self.state.core = Some(handle.clone());
                     self.state.socket_status = init.socket_status.clone();
@@ -735,9 +814,19 @@ impl Program for AizuApp {
             Msg::MetricsLoaded(Err(_)) => {}
 
             Msg::CoreEvent(ev) => match ev {
+                CoreEvent::AccountSwitched => {
+                    // Flush ALL cached Account A conversations, open chat messages, drafts,
+                    // media cache, and staged temp files BEFORE Account B's batches render!
+                    self.reset_account_ui_state();
+                    self.update_window_title(cx);
+                }
                 CoreEvent::SocketStatus(s) => self.state.socket_status = s,
                 CoreEvent::ConversationsUpdated(batch) => {
                     for c in batch {
+                        if c.is_note_to_self && self.state.provenance.self_id.is_none() {
+                            self.state.provenance.self_id = Some(c.id.clone());
+                            self.state.provenance.self_title = Some(c.title.clone());
+                        }
                         self.upsert_conversation(c);
                     }
                     self.queue_avatar_decodes(cx);
@@ -899,26 +988,42 @@ impl Program for AizuApp {
                     self.select_conversation(id, cx);
                 }
             }
-            Msg::ConversationsLoaded(Ok(list)) => {
-                self.state.conversations = list;
-                if self.state.active_conversation_id.is_none()
-                    && let Some(first) = self.state.visible_conversations().first()
-                {
-                    let id = first.id.clone();
-                    self.select_conversation(id, cx);
+            Msg::ConversationsLoaded { account_gen, result } => {
+                if account_gen != self.state.account_gen {
+                    return;
                 }
-                self.queue_avatar_decodes(cx);
-                self.update_window_title(cx);
-            }
-            Msg::ConversationsLoaded(Err(e)) => {
-                self.state.status_banner = Some((format!("Failed to load conversations: {e}"), true));
+                match result {
+                    Ok(list) => {
+                        if self.state.provenance.self_id.is_none()
+                            && let Some(nts) = list.iter().find(|c| c.is_note_to_self)
+                        {
+                            self.state.provenance.self_id = Some(nts.id.clone());
+                            self.state.provenance.self_title = Some(nts.title.clone());
+                        }
+                        self.state.conversations = list;
+                        if self.state.active_conversation_id.is_none()
+                            && let Some(first) = self.state.visible_conversations().first()
+                        {
+                            let id = first.id.clone();
+                            self.select_conversation(id, cx);
+                        }
+                        self.queue_avatar_decodes(cx);
+                        self.update_window_title(cx);
+                    }
+                    Err(e) => {
+                        self.state.status_banner = Some((format!("Failed to load conversations: {e}"), true));
+                    }
+                }
             }
             Msg::ConversationDetailLoaded(Ok(detail)) => {
                 self.upsert_conversation(detail);
             }
             Msg::ConversationDetailLoaded(Err(_)) => {}
 
-            Msg::MessagesLoaded { conversation_id, prepend, result } => {
+            Msg::MessagesLoaded { account_gen, conversation_id, prepend, result } => {
+                if account_gen != self.state.account_gen {
+                    return;
+                }
                 self.state.loading_older = false;
                 match result {
                     Ok((mut msgs, has_more)) => {
@@ -1072,6 +1177,12 @@ impl Program for AizuApp {
                 }
             }
             Msg::ComposerPasteNonText => {
+                let Some(target_cid) = self.state.active_conversation_id.clone() else {
+                    return;
+                };
+                static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
+                let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let paste_dir = Self::paste_temp_dir();
                 let clip = cx.clipboard_read();
                 cx.spawn(move || {
                     let mimes = clip.types();
@@ -1081,28 +1192,42 @@ impl Program for AizuApp {
 
                     let result = picked.and_then(|(mime, ext)| {
                         let bytes = clip.read_type(mime, Duration::from_secs(2), 25 * 1024 * 1024)?;
-                        let base = std::env::var_os("XDG_RUNTIME_DIR")
-                            .map(PathBuf::from)
-                            .filter(|p| p.is_dir())
-                            .unwrap_or_else(std::env::temp_dir);
-                        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-                        let name = format!("clipboard-{stamp}.{ext}");
-                        let dest = base.join(format!("aizu-paste-{}-{name}", std::process::id()));
-                        fs::write(&dest, &bytes).ok()?;
+                        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&paste_dir);
+                        let _ = fs::set_permissions(&paste_dir, fs::Permissions::from_mode(0o700));
+                        let now = chrono::Utc::now();
+                        let stamp = now.format("%Y%m%d-%H%M%S");
+                        let nanos = now.timestamp_subsec_nanos();
+                        let name = format!("clipboard-{stamp}-{seq:04}.{ext}");
+                        let dest = paste_dir.join(format!("paste-{stamp}-{nanos:09}-{seq:04}.{ext}"));
+                        if fs::write(&dest, &bytes).is_err() {
+                            let _ = fs::remove_file(&dest);
+                            return None;
+                        }
                         let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-                        Some((dest, name, bytes.len() as u64))
+                        Some((target_cid, dest, name, bytes.len() as u64))
                     });
                     Msg::ClipboardImageReady(result)
                 });
             }
-            Msg::ClipboardImageReady(Some((path, file_name, size_bytes))) => {
-                self.state.staged_attachments.push(StagedAttachment {
+            Msg::ClipboardImageReady(Some((target_cid, path, file_name, size_bytes))) => {
+                let att = StagedAttachment {
                     path,
                     file_name,
                     size_bytes,
                     is_image: true,
                     is_temp: true,
-                });
+                };
+                if matches!(self.state.phase, Phase::Ready)
+                    && self.state.active_conversation_id.as_deref() == Some(target_cid.as_str())
+                {
+                    self.state.staged_attachments.push(att);
+                } else if matches!(self.state.phase, Phase::Ready)
+                    && self.state.conversations.iter().any(|c| c.id == target_cid)
+                {
+                    self.state.drafts.entry(target_cid).or_default().attachments.push(att);
+                } else {
+                    let _ = fs::remove_file(att.path);
+                }
             }
             Msg::ClipboardImageReady(None) => {}
             Msg::ComposerSubmit => {
@@ -1125,6 +1250,7 @@ impl Program for AizuApp {
 
                 match mode {
                     ComposerMode::Edit { message_id, .. } => {
+                        Self::unlink_temp_attachments(&staged);
                         if self.state.options.demo {
                             if let Some(list) = self.state.messages.get_mut(&cid)
                                 && let Some(m) = list.iter_mut().find(|m| m.id == message_id)
@@ -1285,7 +1411,12 @@ impl Program for AizuApp {
                                     }
                                     None
                                 } else {
-                                    Some((trimmed, staged_backup, mode_backup))
+                                    Some(SavedDraft {
+                                        text: trimmed,
+                                        attachments: staged_backup,
+                                        mode: mode_backup,
+                                        mentions,
+                                    })
                                 };
                                 Msg::MessageSent {
                                     conversation_id: cid_clone,
@@ -1304,23 +1435,38 @@ impl Program for AizuApp {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    // Restore unsent draft text, attachments, and reply mode when sending failed
-                    // before persisting a retryable message row (e.g. disk full or blocked chat)!
-                    if let Some((draft_text, staged_atts, prev_mode)) = failed_draft {
+                    // Restore FULL unsent draft (text, staged attachments, reply mode, AND mentions)
+                    // when sending failed before persisting a retryable message row!
+                    if let Some(draft) = failed_draft {
                         if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str()) {
-                            if self.state.composer.text().trim().is_empty() && !draft_text.is_empty() {
-                                self.state.composer = EditorContent::new(&draft_text);
+                            let composer_empty = self.state.composer.text().trim().is_empty();
+                            if composer_empty && !draft.text.is_empty() {
+                                self.state.composer = EditorContent::new(&draft.text);
+                                if self.state.active_mentions.is_empty() {
+                                    self.state.active_mentions = draft.mentions;
+                                }
                             }
-                            if self.state.staged_attachments.is_empty() && !staged_atts.is_empty() {
-                                self.state.staged_attachments = staged_atts;
+                            if self.state.staged_attachments.is_empty() && !draft.attachments.is_empty() {
+                                self.state.staged_attachments = draft.attachments;
+                            } else {
+                                Self::unlink_temp_attachments(&draft.attachments);
                             }
                             if matches!(self.state.composer_mode, ComposerMode::Normal)
-                                && !matches!(prev_mode, ComposerMode::Normal)
+                                && !matches!(draft.mode, ComposerMode::Normal)
                             {
-                                self.state.composer_mode = prev_mode;
+                                self.state.composer_mode = draft.mode;
                             }
-                        } else if !draft_text.is_empty() {
-                            self.state.drafts.entry(conversation_id).or_insert(draft_text);
+                        } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
+                            && !draft.is_empty()
+                        {
+                            if self.state.drafts.contains_key(&conversation_id) {
+                                Self::unlink_temp_attachments(&draft.attachments);
+                            } else {
+                                self.state.drafts.insert(conversation_id, draft);
+                            }
+                        } else {
+                            // Account switched or chat removed — never leak old temp attachments!
+                            Self::unlink_temp_attachments(&draft.attachments);
                         }
                     }
                     self.state.status_banner = Some((format!("Failed to send message: {e}"), true));
@@ -1580,13 +1726,18 @@ impl Program for AizuApp {
             Msg::GalleryLoaded { result: Err(_), .. } => {}
 
             // Media & Lightbox
-            Msg::MediaDecoded { key, result } => match result {
-                Ok(img) => self.state.media_cache.insert(key, img),
-                Err(err) => {
-                    log::warn!("media decode failed for {key}: {err}");
-                    self.state.media_cache.mark_failed(&key);
+            Msg::MediaDecoded { account_gen, key, result } => {
+                if account_gen != self.state.account_gen {
+                    return;
                 }
-            },
+                match result {
+                    Ok(img) => self.state.media_cache.insert(key, img),
+                    Err(err) => {
+                        log::warn!("media decode failed for {key}: {err}");
+                        self.state.media_cache.mark_failed(&key);
+                    }
+                }
+            }
             Msg::OpenAttachment { message_id, attachment_index } => {
                 let found = self.state.active_messages().iter().find(|m| m.id == message_id).and_then(|m| {
                     let a = m.attachments.get(attachment_index)?;
@@ -1665,7 +1816,12 @@ impl Program for AizuApp {
                                 image_key: full_key.clone(),
                                 file_path: Some(path.clone()),
                             };
-                            cx.spawn(move || Msg::MediaDecoded { key: full_key, result: decode_image_file(&path, 2048) });
+                            let account_gen = self.state.account_gen;
+                            cx.spawn(move || Msg::MediaDecoded {
+                                account_gen,
+                                key: full_key,
+                                result: decode_image_file(&path, 2048),
+                            });
                         }
                     } else {
                         cx.open_url(&format!("file://{}", path.display()));
@@ -2626,6 +2782,7 @@ impl Program for AizuApp {
                 }
             }
             Msg::QuitRequested => {
+                self.cleanup_all_temp_attachments();
                 if let Some(core) = self.state.core.take() {
                     core.shutdown();
                 }

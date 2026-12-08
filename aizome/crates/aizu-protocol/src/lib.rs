@@ -610,6 +610,9 @@ pub enum CoreEvent {
     Notification(NotificationEvent),
     BadgeCount(u32),
     LinkingState(WireLinkingState),
+    /// Emitted synchronously on QR relink BEFORE Account B's conversations arrive so the UI
+    /// immediately clears Account A's cached conversations, open chat, drafts, and media!
+    AccountSwitched,
     CallStateChanged(Option<WireCallState>),
     /// Coalesced notification that a fresh overwrite-latest video frame is ready
     /// to fetch via `NativeCore::take_call_video_frame(is_local, participant_id)`.

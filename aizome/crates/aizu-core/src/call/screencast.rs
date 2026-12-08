@@ -51,7 +51,7 @@ impl PortalSessionGuard {
                     ) {
                         let _: Result<(), _> = proxy.call("Close", &());
                     }
-                    drop(conn);
+                    let _ = conn.close();
                 });
         }
     }
@@ -71,6 +71,45 @@ struct RawFrame {
     is_bgra: bool,
 }
 
+/// Cancellable handle for an in-flight `org.freedesktop.portal.ScreenCast` picker running on a
+/// detached OS thread (NEVER `tokio::task::spawn_blocking`, so closing the app with an open
+/// compositor dialog NEVER freezes Tokio runtime drop for 120 seconds!).
+pub struct ScreenCastPickerHandle {
+    cancelled: Arc<AtomicBool>,
+    active_request: Arc<Mutex<Option<(zbus::blocking::Connection, String)>>>,
+}
+
+impl ScreenCastPickerHandle {
+    /// Cancel the in-flight picker and ask `xdg-desktop-portal` to dismiss its compositor dialog
+    /// via `org.freedesktop.portal.Request::Close` on the SAME D-Bus connection (required by the
+    /// portal spec so the request owner matches) on a detached background thread.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let req = self.active_request.lock().ok().and_then(|mut g| g.take());
+        if let Some((conn, path)) = req {
+            let _ = std::thread::Builder::new()
+                .name("aizu-portal-cancel".into())
+                .spawn(move || {
+                    if let Ok(proxy) = zbus::blocking::Proxy::new(
+                        &conn,
+                        "org.freedesktop.portal.Desktop",
+                        path.as_str(),
+                        "org.freedesktop.portal.Request",
+                    ) {
+                        let _: Result<(), _> = proxy.call("Close", &());
+                    }
+                    let _ = conn.close();
+                });
+        }
+    }
+}
+
+impl Drop for ScreenCastPickerHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Active Wayland ScreenCast capture producing `CapturedFrame`s for the VP8 video pipeline.
 pub struct ScreenCastCapture {
     quit_tx: Option<pw::channel::Sender<()>>,
@@ -85,9 +124,15 @@ pub struct ScreenCastCapture {
 }
 
 impl ScreenCastCapture {
-    /// Prompt the user via `xdg-desktop-portal` ScreenCast and start streaming frames into `latest`.
-    pub async fn start(target_w: u32, target_h: u32, fps: u32) -> Result<Self, String> {
-        let (portal_guard, pw_fd, node_id) = request_portal_screencast().await?;
+    /// Start streaming PipeWire frames from an already-authorized portal ScreenCast session.
+    fn start_from_portal(
+        portal_guard: PortalSessionGuard,
+        pw_fd: OwnedFd,
+        node_id: u32,
+        target_w: u32,
+        target_h: u32,
+        fps: u32,
+    ) -> Result<Self, String> {
         log::info!(
             "Wayland ScreenCast portal granted PipeWire node_id={node_id}; streaming -> {target_w}x{target_h}@{fps}"
         );
@@ -198,25 +243,80 @@ pub fn predict_portal_request_path(unique_name: &str, handle_token: &str) -> Str
     format!("/org/freedesktop/portal/desktop/request/{sender}/{handle_token}")
 }
 
-/// Run the `org.freedesktop.portal.ScreenCast` D-Bus sequence on a blocking task:
-/// `CreateSession` -> `SelectSources` -> `Start` -> `OpenPipeWireRemote`.
-async fn request_portal_screencast() -> Result<(PortalSessionGuard, OwnedFd, u32), String> {
-    tokio::task::spawn_blocking(request_portal_screencast_blocking)
-        .await
-        .map_err(|e| format!("portal task join failed: {e}"))?
+/// Spawn the Wayland ScreenCast picker + PipeWire capture setup on a regular detached OS thread
+/// (NEVER `tokio::task::spawn_blocking`!) returning a oneshot receiver and a cancellable handle
+/// that dismisses the compositor dialog via `org.freedesktop.portal.Request::Close`.
+impl ScreenCastCapture {
+    pub fn spawn_picker(
+        target_w: u32,
+        target_h: u32,
+        fps: u32,
+    ) -> (
+        tokio::sync::oneshot::Receiver<Result<Self, String>>,
+        ScreenCastPickerHandle,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let active_request: Arc<Mutex<Option<(zbus::blocking::Connection, String)>>> =
+            Arc::new(Mutex::new(None));
+        let handle = ScreenCastPickerHandle {
+            cancelled: Arc::clone(&cancelled),
+            active_request: Arc::clone(&active_request),
+        };
+        let spawn_res = std::thread::Builder::new()
+            .name("aizu-portal-picker".into())
+            .spawn(move || {
+                let res = Self::start_blocking_cancellable(
+                    target_w,
+                    target_h,
+                    fps,
+                    &cancelled,
+                    &active_request,
+                );
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawn_res {
+            let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+            let _ = err_tx.send(Err(format!("spawn screencast picker thread: {e}")));
+            return (err_rx, handle);
+        }
+        (rx, handle)
+    }
+
+    fn start_blocking_cancellable(
+        target_w: u32,
+        target_h: u32,
+        fps: u32,
+        cancelled: &AtomicBool,
+        active_request: &Mutex<Option<(zbus::blocking::Connection, String)>>,
+    ) -> Result<Self, String> {
+        let (portal_guard, pw_fd, node_id) =
+            request_portal_screencast_blocking(cancelled, active_request)?;
+        if cancelled.load(Ordering::Acquire) {
+            drop(portal_guard);
+            return Err("Screen share cancelled".into());
+        }
+        Self::start_from_portal(portal_guard, pw_fd, node_id, target_w, target_h, fps)
+    }
 }
 
 /// Subscribe to `org.freedesktop.portal.Request::Response` on the predicted request path
-/// *before* executing `call_fn`, then wait up to `timeout` for the response signal.
+/// *before* executing `call_fn`, then wait in short 250ms slices up to `timeout` (exiting
+/// immediately if `cancelled` is set!).
 fn call_portal_with_response<F>(
     conn: &zbus::blocking::Connection,
     handle_token: &str,
     timeout: Duration,
+    cancelled: &AtomicBool,
+    active_request: &Mutex<Option<(zbus::blocking::Connection, String)>>,
     call_fn: F,
 ) -> Result<HashMap<String, OwnedValue>, String>
 where
     F: FnOnce() -> Result<OwnedObjectPath, String>,
 {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Screen share cancelled".into());
+    }
     let unique = conn
         .unique_name()
         .ok_or_else(|| "D-Bus connection has no unique name".to_owned())?;
@@ -237,6 +337,29 @@ where
         .map_err(|e| format!("portal Response signal subscribe: {e}"))?;
 
     let actual_path = call_fn()?;
+    let already_cancelled = {
+        let mut g = active_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancelled.load(Ordering::Acquire) {
+            true
+        } else {
+            *g = Some((conn.clone(), actual_path.as_str().to_owned()));
+            false
+        }
+    };
+    if already_cancelled {
+        if let Ok(p) = zbus::blocking::Proxy::new(
+            conn,
+            "org.freedesktop.portal.Desktop",
+            actual_path.as_str(),
+            "org.freedesktop.portal.Request",
+        ) {
+            let _: Result<(), _> = p.call("Close", &());
+        }
+        let _ = conn.clone().close();
+        return Err("Screen share cancelled".into());
+    }
     if actual_path.as_str() != expected_path {
         log::debug!(
             "portal returned request path {} (expected {}); subscribing fallback",
@@ -255,7 +378,7 @@ where
             .map_err(|e| format!("portal fallback Response signal: {e}"))?;
     }
 
-    // Receive with a bounded timeout via a helper thread so we never deadlock indefinitely.
+    // Receive in short slices so hangup/cancel exits within <=250ms instead of blocking for 120s!
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("aizu-portal-wait".into())
@@ -271,9 +394,42 @@ where
         })
         .map_err(|e| format!("spawn portal wait thread: {e}"))?;
 
-    let (code, results) = rx
-        .recv_timeout(timeout)
-        .map_err(|_| "Timed out waiting for ScreenCast portal response".to_owned())??;
+    let deadline = Instant::now() + timeout;
+    let outcome = loop {
+        if cancelled.load(Ordering::Acquire) {
+            break Err("Screen share cancelled".to_owned());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break Err("Timed out waiting for ScreenCast portal response".to_owned());
+        }
+        match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
+            Ok(res) => break res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err("portal wait thread closed without Response".to_owned());
+            }
+        }
+    };
+    let still_pending = active_request.lock().ok().and_then(|mut g| g.take());
+    if outcome.is_err() {
+        // On timeout or cancellation, dismiss the active Request (if cancel() didn't already)
+        // and close the D-Bus connection so the `aizu-portal-wait` thread exits immediately.
+        if let Some((c, p)) = still_pending {
+            if let Ok(proxy) = zbus::blocking::Proxy::new(
+                &c,
+                "org.freedesktop.portal.Desktop",
+                p.as_str(),
+                "org.freedesktop.portal.Request",
+            ) {
+                let _: Result<(), _> = proxy.call("Close", &());
+            }
+            let _ = c.close();
+        } else {
+            let _ = conn.clone().close();
+        }
+    }
+    let (code, results) = outcome?;
 
     if code != 0 {
         return Err(if code == 1 {
@@ -285,7 +441,13 @@ where
     Ok(results)
 }
 
-fn request_portal_screencast_blocking() -> Result<(PortalSessionGuard, OwnedFd, u32), String> {
+fn request_portal_screencast_blocking(
+    cancelled: &AtomicBool,
+    active_request: &Mutex<Option<(zbus::blocking::Connection, String)>>,
+) -> Result<(PortalSessionGuard, OwnedFd, u32), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Screen share cancelled".into());
+    }
     let conn = zbus::blocking::Connection::session()
         .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
     let proxy = zbus::blocking::Proxy::new(
@@ -301,14 +463,21 @@ fn request_portal_screencast_blocking() -> Result<(PortalSessionGuard, OwnedFd, 
     // 1. CreateSession
     let req_tok1 = format!("aizu_sc_req1_{token_base}");
     let sess_tok = format!("aizu_sc_sess_{token_base}");
-    let res1 = call_portal_with_response(&conn, &req_tok1, Duration::from_secs(15), || {
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("handle_token", Value::from(req_tok1.as_str()));
-        opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
-        proxy
-            .call("CreateSession", &(opts,))
-            .map_err(|e| format!("ScreenCast CreateSession: {e}"))
-    })?;
+    let res1 = call_portal_with_response(
+        &conn,
+        &req_tok1,
+        Duration::from_secs(15),
+        cancelled,
+        active_request,
+        || {
+            let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+            opts.insert("handle_token", Value::from(req_tok1.as_str()));
+            opts.insert("session_handle_token", Value::from(sess_tok.as_str()));
+            proxy
+                .call("CreateSession", &(opts,))
+                .map_err(|e| format!("ScreenCast CreateSession: {e}"))
+        },
+    )?;
     let session_handle: String = res1
         .get("session_handle")
         .and_then(|v| v.downcast_ref::<zbus::zvariant::Str<'_>>().ok())
@@ -316,29 +485,45 @@ fn request_portal_screencast_blocking() -> Result<(PortalSessionGuard, OwnedFd, 
         .ok_or_else(|| "ScreenCast CreateSession missing session_handle".to_owned())?;
     let session_path = OwnedObjectPath::try_from(session_handle)
         .map_err(|e| format!("invalid session_handle path: {e}"))?;
+    // Hold guard early so any cancellation/error in steps 2-4 cleanly closes the portal session!
+    let guard = PortalSessionGuard::new(conn.clone(), session_path.clone());
 
     // 2. SelectSources (Monitor | Window = 1 | 2 = 3, cursor_mode = 2 Embedded)
     let req_tok2 = format!("aizu_sc_req2_{token_base}");
-    let _ = call_portal_with_response(&conn, &req_tok2, Duration::from_secs(15), || {
-        let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
-        opts2.insert("handle_token", Value::from(req_tok2.as_str()));
-        opts2.insert("types", Value::from(3u32));
-        opts2.insert("multiple", Value::from(false));
-        opts2.insert("cursor_mode", Value::from(2u32));
-        proxy
-            .call("SelectSources", &(&session_path, opts2))
-            .map_err(|e| format!("ScreenCast SelectSources: {e}"))
-    })?;
+    let _ = call_portal_with_response(
+        &conn,
+        &req_tok2,
+        Duration::from_secs(15),
+        cancelled,
+        active_request,
+        || {
+            let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
+            opts2.insert("handle_token", Value::from(req_tok2.as_str()));
+            opts2.insert("types", Value::from(3u32));
+            opts2.insert("multiple", Value::from(false));
+            opts2.insert("cursor_mode", Value::from(2u32));
+            proxy
+                .call("SelectSources", &(&session_path, opts2))
+                .map_err(|e| format!("ScreenCast SelectSources: {e}"))
+        },
+    )?;
 
-    // 3. Start (user-interactive compositor picker — allow up to 120s)
+    // 3. Start (user-interactive compositor picker — allow up to 120s, polled every 250ms for cancel)
     let req_tok3 = format!("aizu_sc_req3_{token_base}");
-    let res3 = call_portal_with_response(&conn, &req_tok3, Duration::from_secs(120), || {
-        let mut opts3: HashMap<&str, Value<'_>> = HashMap::new();
-        opts3.insert("handle_token", Value::from(req_tok3.as_str()));
-        proxy
-            .call("Start", &(&session_path, "", opts3))
-            .map_err(|e| format!("ScreenCast Start: {e}"))
-    })?;
+    let res3 = call_portal_with_response(
+        &conn,
+        &req_tok3,
+        Duration::from_secs(120),
+        cancelled,
+        active_request,
+        || {
+            let mut opts3: HashMap<&str, Value<'_>> = HashMap::new();
+            opts3.insert("handle_token", Value::from(req_tok3.as_str()));
+            proxy
+                .call("Start", &(&session_path, "", opts3))
+                .map_err(|e| format!("ScreenCast Start: {e}"))
+        },
+    )?;
 
     // Extract first stream's PipeWire node_id from `streams: a(ua{sv})`.
     let streams_val = res3
@@ -353,13 +538,17 @@ fn request_portal_screencast_blocking() -> Result<(PortalSessionGuard, OwnedFd, 
         .map(|(id, _)| *id)
         .ok_or_else(|| "ScreenCast returned zero video streams".to_owned())?;
 
+    if cancelled.load(Ordering::Acquire) {
+        drop(guard);
+        return Err("Screen share cancelled".into());
+    }
+
     // 4. OpenPipeWireRemote
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
     let fd: zbus::zvariant::OwnedFd = proxy
         .call("OpenPipeWireRemote", &(&session_path, empty_opts))
         .map_err(|e| format!("ScreenCast OpenPipeWireRemote: {e}"))?;
 
-    let guard = PortalSessionGuard::new(conn, session_path);
     Ok((guard, fd.into(), node_id))
 }
 

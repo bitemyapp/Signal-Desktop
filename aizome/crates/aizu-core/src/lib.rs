@@ -503,7 +503,7 @@ impl NativeCore {
         attachment_index: usize,
         thumbnail: bool,
     ) -> Result<ResolvedMedia, CoreError> {
-        let (rec, profile_dir, temp_dir, read_only, db_arc) = {
+        let ctx = {
             let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
             let db = sess.db.lock().map_err(|_| core_err("db poisoned".into()))?;
@@ -531,17 +531,25 @@ impl NativeCore {
                 sess.temp_media.path().to_path_buf(),
                 db.is_read_only(),
                 Arc::clone(&sess.db),
+                Arc::clone(&sess.net),
+                sess.net.current_account_epoch(),
             )
         };
+        let (rec, profile_dir, temp_dir, read_only, db_arc, net_arc, op_epoch) = ctx;
 
         // Atomically stage plaintext temp media outside `db.lock()` and commit via `rename` ONLY
-        // while holding `db.lock()` after re-verifying the message is still alive/un-erased/un-expired
-        // (prevents an in-flight download or read from resurrecting plaintext after expiry/deletion!).
+        // while holding `db.lock()` after re-verifying the account epoch AND message liveness
+        // (prevents an in-flight download/read from resurrecting plaintext after expiry, deletion,
+        // or account relinking!).
         let publish_temp = |is_thumb: bool, content_type: &str, plain: &[u8]| -> Result<PathBuf, CoreError> {
             let (stage, final_path) =
                 stage_temp_media(&temp_dir, message_id, attachment_index, is_thumb, content_type, plain)?;
             let commit_res = {
                 let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+                if net_arc.current_account_epoch() != op_epoch {
+                    let _ = fs::remove_file(&stage);
+                    return Err(core_err("Account changed during attachment resolve".into()));
+                }
                 if !db.is_message_alive_for_media(message_id, crate::db::now_ms()) {
                     let _ = fs::remove_file(&stage);
                     return Err(core_err("Attachment was deleted or expired".into()));
@@ -641,7 +649,7 @@ impl NativeCore {
     }
 
     pub fn resolve_avatar(&self, conversation_id: &str) -> Result<Option<PathBuf>, CoreError> {
-        let (convo_raw, profile_dir, temp_dir) = {
+        let (convo_raw, profile_dir, temp_dir, db_arc, net_arc, op_epoch) = {
             let guard = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = guard.as_ref().ok_or(CoreError::Disconnected)?;
             let db = sess.db.lock().map_err(|_| core_err("db poisoned".into()))?;
@@ -649,7 +657,14 @@ impl NativeCore {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            (raw, db.profile_dir().to_path_buf(), sess.temp_media.path().to_path_buf())
+            (
+                raw,
+                db.profile_dir().to_path_buf(),
+                sess.temp_media.path().to_path_buf(),
+                Arc::clone(&sess.db),
+                Arc::clone(&sess.net),
+                sess.net.current_account_epoch(),
+            )
         };
 
         let Some(avatar) = convo_raw.get("profileAvatar").or_else(|| convo_raw.get("avatar")) else {
@@ -671,10 +686,28 @@ impl NativeCore {
                 let version = avatar.get("version").and_then(Value::as_u64).map(|v| v as u32);
                 let size = avatar.get("size").and_then(Value::as_u64).map(|s| s as usize);
                 if let Ok(plain) = read_local_attachment(&abs, local_key, version, size) {
-                    let out = temp_dir.join(format!("avatar-{}.bin", sanitize_filename(conversation_id)));
-                    if fs::write(&out, &plain).is_ok() {
-                        return Ok(Some(out));
+                    // Re-acquire `db.lock()` (which serializes with account-switch media wipe!)
+                    // and verify the account epoch & conversation still match BEFORE writing a
+                    // single byte to `temp_dir`, so an in-flight decode can NEVER recreate Account
+                    // A's avatar after relinking to Account B!
+                    let db = db_arc.lock().map_err(|_| core_err("db poisoned".into()))?;
+                    if net_arc.current_account_epoch() != op_epoch
+                        || db.get_conversation_raw(conversation_id).is_none()
+                    {
+                        return Ok(None);
                     }
+                    let sanitized = sanitize_filename(conversation_id);
+                    let out = temp_dir.join(format!("avatar-{sanitized}.bin"));
+                    let stage = temp_dir.join(format!(
+                        ".stage-avatar-{sanitized}-{}.bin",
+                        uuid::Uuid::new_v4()
+                    ));
+                    if fs::write(&stage, &plain).is_ok() {
+                        if fs::rename(&stage, &out).is_ok() {
+                            return Ok(Some(out));
+                        }
+                    }
+                    let _ = fs::remove_file(&stage);
                 }
             }
         }
@@ -913,7 +946,10 @@ fn stage_temp_media(
         sanitize_filename(message_id),
         uuid::Uuid::new_v4()
     ));
-    fs::write(&stage_path, bytes).map_err(|e| core_err(format!("write temp media: {e}")))?;
+    if let Err(e) = fs::write(&stage_path, bytes) {
+        let _ = fs::remove_file(&stage_path);
+        return Err(core_err(format!("write temp media: {e}")));
+    }
     Ok((stage_path, final_path))
 }
 
