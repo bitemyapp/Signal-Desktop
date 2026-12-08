@@ -117,6 +117,7 @@ pub enum Overlay {
     Settings { tab: SettingsTab },
     Lightbox {
         message_id: String,
+        attachment_index: usize,
         title: String,
         subtitle: String,
         image_key: String,
@@ -297,6 +298,7 @@ pub enum Msg {
     },
     AttachmentResolvedForOpen {
         message_id: String,
+        attachment_index: usize,
         title: String,
         subtitle: String,
         is_image: bool,

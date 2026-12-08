@@ -973,21 +973,40 @@ pub async fn run_group_call_session(mut args: GroupCallSessionArgs) {
                     }
                 }
                 Some(GroupCallCmd::Leave) | None => {
+                    // Stop capture devices IMMEDIATELY before any network awaits so mic/camera/
+                    // screencast never outlive hangup, shutdown, or account relinking!
+                    if let Some(mut sc) = screencast.take() {
+                        sc.stop();
+                    }
+                    if let Some(mut cam) = camera.take() {
+                        cam.stop();
+                    }
+                    if let Some(mut io) = audio_io.take() {
+                        io.stop();
+                    }
                     if let Some(addr) = sfu_addr {
                         // Notify SFU & remote participants cleanly.
                         let leave_sfu = DeviceToSfu {
                             leave: Some(LeaveMessage {}),
                             ..Default::default()
                         };
-                        send_sfu_control(
-                            &sock4, sock6.as_ref(), addr, &mut srtp, &mut sfu_data_seq,
-                            &mut sfu_mrp_seq, last_sfu_mrp_seq, leave_sfu,
-                        ).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(120),
+                            send_sfu_control(
+                                &sock4, sock6.as_ref(), addr, &mut srtp, &mut sfu_data_seq,
+                                &mut sfu_mrp_seq, last_sfu_mrp_seq, leave_sfu,
+                            ),
+                        )
+                        .await;
                         let leave_d2d = DeviceToDevice {
                             leaving: Some(Leaving { demux_id: Some(local_demux_id) }),
                             ..Default::default()
                         };
-                        send_d2d_rtp(&sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto, local_demux_id, &mut d2d_data_seq, &leave_d2d).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(120),
+                            send_d2d_rtp(&sock4, sock6.as_ref(), addr, &mut srtp, &mut frame_crypto, local_demux_id, &mut d2d_data_seq, &leave_d2d),
+                        )
+                        .await;
                     }
                     break;
                 }

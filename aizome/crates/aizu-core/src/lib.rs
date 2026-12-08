@@ -40,6 +40,10 @@ struct ActiveSession {
     net: Arc<SignalNet>,
     voice_notes: Arc<VoiceNoteManager>,
     temp_media: TempDir,
+    /// Exclusive `flock` lock file inside `temp_media` held for the lifetime of this session so
+    /// a future writable startup can safely sweep stale `aizu-media-*` directories left behind
+    /// after `SIGKILL`/crash without ever disturbing another running Aizu instance!
+    _temp_media_lock: Option<fs::File>,
 }
 
 /// In-process pure-Rust Signal core engine (owns a compact 2-thread Tokio runtime,
@@ -133,23 +137,27 @@ impl NativeCore {
 
         // Create private temp media dir BEFORE spawning background tasks so an early temp-dir
         // failure cannot leak orphaned sweeper / receive-loop tasks holding the profile lock!
-        let temp_media = {
-            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        // On writable opens, also sweep stale `aizu-media-*` directories whose owner crashed/SIGKILLed.
+        let (temp_media, temp_media_lock) = {
+            let temp_root = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
-                .filter(|p| p.is_dir());
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(std::env::temp_dir);
+            if !read_only {
+                sweep_stale_temp_media_dirs(&temp_root);
+            }
             let mut b = tempfile::Builder::new();
             b.prefix("aizu-media-");
-            let dir = match runtime_dir {
-                Some(rt) => b.tempdir_in(rt),
-                None => b.tempdir(),
-            }
-            .map_err(|e| core_err(format!("create temp media dir: {e}")))?;
+            let dir = b
+                .tempdir_in(&temp_root)
+                .map_err(|e| core_err(format!("create temp media dir: {e}")))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
             }
-            dir
+            let lock_file = acquire_temp_media_lock(dir.path());
+            (dir, lock_file)
         };
         let mut db = db;
         db.set_temp_attachment_dir(temp_media.path().to_path_buf());
@@ -174,6 +182,7 @@ impl NativeCore {
             net,
             voice_notes,
             temp_media,
+            _temp_media_lock: temp_media_lock,
         });
 
         Ok(InitResult {
@@ -895,6 +904,86 @@ fn sanitize_filename(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect()
+}
+
+fn acquire_temp_media_lock(dir: &Path) -> Option<fs::File> {
+    let lock_path = dir.join(".aizu-media.lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .ok()?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Some(file)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new().create(true).write(true).open(&lock_path).ok()
+    }
+}
+
+/// Remove stale `aizu-media-*` temp directories left behind after `SIGKILL`/crash without ever
+/// disturbing another live Aizu process (which holds an exclusive `flock` on `.aizu-media.lock`,
+/// or for an older pre-lock binary, was modified within the last 24 hours).
+fn sweep_stale_temp_media_dirs(temp_root: &Path) {
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return;
+    };
+    #[cfg(unix)]
+    let my_uid = unsafe { libc::geteuid() };
+    let legacy_cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 3600));
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("aizu-media-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != my_uid {
+                continue;
+            }
+        }
+        let lock_path = path.join(".aizu-media.lock");
+        if lock_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+                    continue;
+                };
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    // Acquired exclusive lock -> previous owner process is dead; safe to sweep!
+                    let _ = fs::remove_dir_all(&path);
+                    drop(file);
+                }
+            }
+        } else if let (Some(cutoff), Ok(mtime)) = (legacy_cutoff, meta.modified())
+            && mtime < cutoff
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn read_self_memory_bytes() -> (u64, u64) {

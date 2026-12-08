@@ -160,11 +160,13 @@ enum ActiveCallSlot {
         call_id: u64,
         peer_sid: String,
         cmd_tx: mpsc::UnboundedSender<CallCmd>,
+        task: Option<tokio::task::JoinHandle<()>>,
     },
     GroupRunning {
         call_id: u64,
         group_id_bytes: Vec<u8>,
         cmd_tx: mpsc::UnboundedSender<group::GroupCallCmd>,
+        task: Option<tokio::task::JoinHandle<()>>,
     },
 }
 
@@ -414,13 +416,14 @@ impl CallManager {
                 call_id,
                 group_id_bytes: group_ctx.group_id_bytes.clone(),
                 cmd_tx,
+                task: None,
             });
         }
         self.set_snapshot(Some(init_state.clone()));
 
         let mgr = Arc::clone(self);
         let net_c = Arc::clone(net);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             group::run_group_call_session(group::GroupCallSessionArgs {
                 mgr,
                 net: net_c,
@@ -432,6 +435,7 @@ impl CallManager {
             })
             .await;
         });
+        self.attach_task_handle(call_id, handle);
 
         Ok(init_state)
     }
@@ -523,6 +527,7 @@ impl CallManager {
                 call_id,
                 peer_sid: peer_sid.clone(),
                 cmd_tx,
+                task: None,
             });
         }
         self.set_snapshot(Some(init_state.clone()));
@@ -533,11 +538,21 @@ impl CallManager {
             return Err(e);
         }
 
+        // Verify the call was not cancelled / stopped (e.g. account relink) while awaiting offer send.
+        let still_active = self
+            .active
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().map(ActiveCallSlot::call_id) == Some(call_id));
+        if !still_active {
+            return Err(core_err("Call cancelled while sending offer".into()));
+        }
+
         // Spawn the UDP/ICE/TURN/SRTP/PipeWire/VP8 session loop.
         let mgr = Arc::clone(self);
         let net_c = Arc::clone(net);
         let cid = conversation_id.to_owned();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             run_call_session(CallSessionArgs {
                 mgr,
                 net: net_c,
@@ -560,6 +575,7 @@ impl CallManager {
             })
             .await;
         });
+        self.attach_task_handle(call_id, handle);
 
         Ok(init_state)
     }
@@ -661,6 +677,7 @@ impl CallManager {
                             call_id,
                             peer_sid: source_norm.clone(),
                             cmd_tx: cmd_tx.clone(),
+                            task: None,
                         });
                         true
                     }
@@ -687,7 +704,7 @@ impl CallManager {
 
             let is_video_call = offer.r#type == Some(1); // OFFER_VIDEO_CALL
             let mgr = Arc::clone(self);
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 mgr.complete_incoming_offer(
                     net,
                     creds,
@@ -700,6 +717,7 @@ impl CallManager {
                 )
                 .await;
             });
+            self.attach_task_handle(call_id, handle);
             return;
         }
 
@@ -1191,30 +1209,59 @@ impl CallManager {
         Ok(())
     }
 
-    /// Terminate any active call and return `true` if a running call was signaled to hang up.
-    pub fn stop_all(&self) -> bool {
-        let mut had_running = false;
-        if let Ok(mut g) = self.active.lock()
+    fn attach_task_handle(&self, call_id: u64, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut g) = self.active.lock() {
+            match g.as_mut() {
+                Some(ActiveCallSlot::Running { call_id: id, task, .. })
+                | Some(ActiveCallSlot::GroupRunning { call_id: id, task, .. })
+                    if *id == call_id =>
+                {
+                    *task = Some(handle);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        handle.abort();
+    }
+
+    /// Terminate any active call and WAIT for its capture/media worker to finish (aborting if
+    /// stalled so mic/camera/screencast hardware NEVER outlives shutdown or account relinking!).
+    pub async fn stop_all_and_wait(&self) {
+        let task_handle = if let Ok(mut g) = self.active.lock()
             && let Some(slot) = g.take()
         {
             match slot {
-                ActiveCallSlot::Running { cmd_tx, .. } => {
-                    had_running = cmd_tx
-                        .send(CallCmd::LocalHangup {
-                            peer_hangup_type: 0,
-                            sync_hangup_type: 0,
-                            send_signaling: true,
-                        })
-                        .is_ok();
+                ActiveCallSlot::Running { cmd_tx, task, .. } => {
+                    let _ = cmd_tx.send(CallCmd::LocalHangup {
+                        peer_hangup_type: 0,
+                        sync_hangup_type: 0,
+                        send_signaling: true,
+                    });
+                    task
                 }
-                ActiveCallSlot::GroupRunning { cmd_tx, .. } => {
-                    had_running = cmd_tx.send(group::GroupCallCmd::Leave).is_ok();
+                ActiveCallSlot::GroupRunning { cmd_tx, task, .. } => {
+                    let _ = cmd_tx.send(group::GroupCallCmd::Leave);
+                    task
                 }
-                ActiveCallSlot::Reserving { .. } => {}
+                ActiveCallSlot::Reserving { .. } => None,
+            }
+        } else {
+            None
+        };
+        self.set_snapshot(None);
+        if let Some(mut handle) = task_handle {
+            // `LocalHangup`/`Leave` stops PipeWire/camera synchronously before sending bounded
+            // hangup packets; if the task is blocked elsewhere (e.g. relay setup or stalled send),
+            // abort it so `Drop` on capture handles still completes BEFORE this returns!
+            if tokio::time::timeout(Duration::from_millis(350), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(150), handle).await;
             }
         }
-        self.set_snapshot(None);
-        had_running
     }
 
     fn send_cmd(&self, call_id: u64, cmd: CallCmd) -> bool {
@@ -1251,7 +1298,7 @@ impl CallManager {
     ) -> Option<CallCmd> {
         if let Ok(g) = self.active.lock() {
             match g.as_ref() {
-                Some(ActiveCallSlot::Running { call_id: id, peer_sid, cmd_tx }) if *id == call_id => {
+                Some(ActiveCallSlot::Running { call_id: id, peer_sid, cmd_tx, .. }) if *id == call_id => {
                     let ok = peer_sid.eq_ignore_ascii_case(source_sid)
                         || (allow_self_sync && our_aci.eq_ignore_ascii_case(source_sid));
                     if ok {
@@ -2404,24 +2451,33 @@ async fn run_call_session(mut args: CallSessionArgs) {
                         emit_state(phase, muted, remote_muted, &video, connected_at_ms, 0, 0, None);
                     }
                     Some(CallCmd::LocalHangup { peer_hangup_type, sync_hangup_type, send_signaling }) => {
+                        // Stop local camera/screencast/mic capture IMMEDIATELY before any network
+                        // awaits so hardware capture never outlives hangup or account switching!
+                        video.stop();
+                        if let Some(mut io) = audio_io.take() {
+                            io.stop();
+                        }
                         let peer_hangup_device_id = (peer_hangup_type != 0).then_some(args.creds.device_id);
                         for p in peers.values_mut().filter(|p| p.ice_connected) {
-                            send_rtp_data(
-                                &sock4,
-                                sock6.as_ref(),
-                                p.selected_peer,
-                                turn_state.as_ref(),
-                                turn_tcp.as_ref(),
-                                p.srtp.as_mut(),
-                                &mut rtp_data_seq,
-                                RtpDataMessage {
-                                    hangup: Some(RtpHangup {
-                                        id: Some(args.call_id),
-                                        r#type: Some(peer_hangup_type),
-                                        device_id: peer_hangup_device_id,
-                                    }),
-                                    ..Default::default()
-                                },
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(80),
+                                send_rtp_data(
+                                    &sock4,
+                                    sock6.as_ref(),
+                                    p.selected_peer,
+                                    turn_state.as_ref(),
+                                    turn_tcp.as_ref(),
+                                    p.srtp.as_mut(),
+                                    &mut rtp_data_seq,
+                                    RtpDataMessage {
+                                        hangup: Some(RtpHangup {
+                                            id: Some(args.call_id),
+                                            r#type: Some(peer_hangup_type),
+                                            device_id: peer_hangup_device_id,
+                                        }),
+                                        ..Default::default()
+                                    },
+                                ),
                             )
                             .await;
                         }
@@ -2442,8 +2498,16 @@ async fn run_call_session(mut args: CallSessionArgs) {
                                 }),
                                 ..Default::default()
                             };
-                            let _ = args.net.send_call_message(&args.creds, &args.peer_sid, h_peer, true).await;
-                            let _ = args.net.send_call_message(&args.creds, &args.creds.aci, h_sync, true).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(120),
+                                args.net.send_call_message(&args.creds, &args.peer_sid, h_peer, true),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(120),
+                                args.net.send_call_message(&args.creds, &args.creds.aci, h_sync, true),
+                            )
+                            .await;
                         }
                         break;
                     }

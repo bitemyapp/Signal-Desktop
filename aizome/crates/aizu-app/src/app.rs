@@ -1557,6 +1557,7 @@ impl Program for AizuApp {
                 if self.state.options.demo && is_image {
                     self.state.overlay = Overlay::Lightbox {
                         message_id,
+                        attachment_index,
                         title,
                         subtitle,
                         image_key: key,
@@ -1569,6 +1570,7 @@ impl Program for AizuApp {
                     if is_image {
                         self.state.overlay = Overlay::Lightbox {
                             message_id: message_id.clone(),
+                            attachment_index,
                             title: title.clone(),
                             subtitle: subtitle.clone(),
                             image_key: key.clone(),
@@ -1586,6 +1588,7 @@ impl Program for AizuApp {
                         let _ = inline_key;
                         Msg::AttachmentResolvedForOpen {
                             message_id,
+                            attachment_index,
                             title,
                             subtitle,
                             is_image,
@@ -1594,18 +1597,23 @@ impl Program for AizuApp {
                     });
                 }
             }
-            Msg::AttachmentResolvedForOpen { message_id, title, subtitle, is_image, result } => match result {
+            Msg::AttachmentResolvedForOpen { message_id, attachment_index, title, subtitle, is_image, result } => match result {
                 Ok(path) => {
                     if is_image {
-                        // Only update the lightbox if it is still open for THIS exact message!
-                        let still_same_msg = matches!(
+                        // Only update the lightbox if it is still open for THIS exact `(message_id, attachment_index)`!
+                        let still_same_attachment = matches!(
                             &self.state.overlay,
-                            Overlay::Lightbox { message_id: open_id, .. } if open_id == &message_id
+                            Overlay::Lightbox {
+                                message_id: open_id,
+                                attachment_index: open_idx,
+                                ..
+                            } if open_id == &message_id && *open_idx == attachment_index
                         );
-                        if still_same_msg {
-                            let full_key = format!("full:{message_id}:{}", path.display());
+                        if still_same_attachment {
+                            let full_key = format!("full:{message_id}:{attachment_index}:{}", path.display());
                             self.state.overlay = Overlay::Lightbox {
                                 message_id,
+                                attachment_index,
                                 title,
                                 subtitle,
                                 image_key: full_key.clone(),

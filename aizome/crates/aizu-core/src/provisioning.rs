@@ -566,13 +566,17 @@ pub async fn replenish_prekeys_if_low(
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
                 verify_active_account(&d, None)?;
                 d.in_savepoint("aizu_rotate_aci_spk", || {
-                    d.save_signed_pre_key(
+                    // Save as `confirmed: false` BEFORE gRPC upload (matching Desktop
+                    // `AccountManager.preload.ts:621`) so a failed upload retries promptly
+                    // rather than suppressing rotation for 48 hours!
+                    d.save_signed_pre_key_with_confirmed(
                         &creds.aci,
                         spk_id,
                         now,
                         &spk_kp.public_key.serialize(),
                         &spk_kp.private_key.serialize(),
                         &spk_sig,
+                        false,
                     )?;
                     d.advance_signed_pre_key_id(false, spk_id.saturating_add(1))?;
                     Ok(())
@@ -590,6 +594,11 @@ pub async fn replenish_prekeys_if_low(
                 )
                 .await
                 .map_err(|e| core_err(format!("rotate ACI signed prekey: {e:?}")))?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, None)?;
+                d.confirm_signed_pre_key(&creds.aci, spk_id)?;
+            }
             log::info!("Rotated ACI signed EC prekey (id={spk_id})");
             replenished = true;
         }
@@ -621,7 +630,7 @@ pub async fn replenish_prekeys_if_low(
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
                 verify_active_account(&d, None)?;
                 d.in_savepoint("aizu_rotate_aci_lr_kpk", || {
-                    d.save_kyber_pre_key(&creds.aci, kpk_id, &kpk_ser, true)?;
+                    d.save_kyber_pre_key_with_confirmed(&creds.aci, kpk_id, &kpk_ser, true, false)?;
                     d.advance_kyber_pre_key_id(false, kpk_id.saturating_add(1))?;
                     Ok(())
                 })?;
@@ -642,6 +651,11 @@ pub async fn replenish_prekeys_if_low(
                 )
                 .await
                 .map_err(|e| core_err(format!("rotate ACI last-resort Kyber prekey: {e:?}")))?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, None)?;
+                d.confirm_kyber_pre_key(&creds.aci, kpk_id)?;
+            }
             log::info!("Rotated ACI last-resort Kyber-1024 prekey (id={kpk_id})");
             replenished = true;
         }
@@ -772,13 +786,14 @@ pub async fn replenish_prekeys_if_low(
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
                 verify_active_account(&d, Some(pni))?;
                 d.in_savepoint("aizu_rotate_pni_spk", || {
-                    d.save_signed_pre_key(
+                    d.save_signed_pre_key_with_confirmed(
                         pni,
                         spk_id,
                         now,
                         &spk_kp.public_key.serialize(),
                         &spk_kp.private_key.serialize(),
                         &spk_sig,
+                        false,
                     )?;
                     d.advance_signed_pre_key_id(true, spk_id.saturating_add(1))?;
                     Ok(())
@@ -796,6 +811,11 @@ pub async fn replenish_prekeys_if_low(
                 )
                 .await
                 .map_err(|e| core_err(format!("rotate PNI signed prekey: {e:?}")))?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.confirm_signed_pre_key(pni, spk_id)?;
+            }
             log::info!("Rotated PNI signed EC prekey (id={spk_id})");
             replenished = true;
         }
@@ -827,7 +847,7 @@ pub async fn replenish_prekeys_if_low(
                 let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
                 verify_active_account(&d, Some(pni))?;
                 d.in_savepoint("aizu_rotate_pni_lr_kpk", || {
-                    d.save_kyber_pre_key(pni, kpk_id, &kpk_ser, true)?;
+                    d.save_kyber_pre_key_with_confirmed(pni, kpk_id, &kpk_ser, true, false)?;
                     d.advance_kyber_pre_key_id(true, kpk_id.saturating_add(1))?;
                     Ok(())
                 })?;
@@ -846,6 +866,11 @@ pub async fn replenish_prekeys_if_low(
                 )
                 .await
                 .map_err(|e| core_err(format!("rotate PNI last-resort Kyber prekey: {e:?}")))?;
+            {
+                let d = db.lock().map_err(|_| core_err("db poisoned".into()))?;
+                verify_active_account(&d, Some(pni))?;
+                d.confirm_kyber_pre_key(pni, kpk_id)?;
+            }
             log::info!("Rotated PNI last-resort Kyber-1024 prekey (id={kpk_id})");
             replenished = true;
         }
