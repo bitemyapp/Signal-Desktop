@@ -220,6 +220,74 @@ struct EarlyReceiptEntry {
     received_at: Instant,
 }
 
+struct LocalSubmitTracker {
+    in_flight: usize,
+    next_id: u64,
+    unacked_failures: HashMap<u64, String>,
+}
+
+/// RAII guard keeping an in-flight local outgoing submission visible to `wait_for_local_submits`
+/// so clean window close NEVER deletes clipboard temp images or tears down SQLCipher while a
+/// submitted message is still reading/staging its attachments and committing `save_message`!
+pub struct LocalSubmitGuard {
+    id: u64,
+    tracker: Arc<(Mutex<LocalSubmitTracker>, std::sync::Condvar)>,
+}
+
+impl LocalSubmitGuard {
+    /// Record a Pass 1 local-persistence failure BEFORE dropping the guard so `prepare_clean_shutdown`
+    /// vetoes closing until the UI receives `Msg::MessageSent` and restores the unsent draft/images!
+    pub fn record_failure(&self, err: String) -> u64 {
+        if let Ok(mut st) = self.tracker.0.lock() {
+            st.unacked_failures.insert(self.id, err);
+        }
+        self.id
+    }
+}
+
+impl Drop for LocalSubmitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.tracker.0.lock() {
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if st.in_flight == 0 {
+                self.tracker.1.notify_all();
+            }
+        }
+    }
+}
+
+struct StagedLocalAttachment {
+    plaintext: Vec<u8>,
+    rel_path: String,
+    local_key: String,
+    pt_hash: String,
+    file_name: Option<String>,
+    content_type: String,
+    is_voice_note: bool,
+}
+
+/// Locally staged and persisted outgoing message from Pass 1 (`persist_outgoing_message_locally`)
+/// ready for Pass 2 network CDN upload and WebSocket transmission (`transmit_persisted_outgoing_message`).
+pub struct PersistedOutgoingMessage {
+    op_epoch: u64,
+    creds: AccountCredentials,
+    conversation_id: String,
+    convo_raw: Value,
+    is_group: bool,
+    is_note_to_self: bool,
+    timestamp: u64,
+    wire_body: String,
+    proto_body_ranges: Vec<signalservice::BodyRange>,
+    proto_quote: Option<signalservice::data_message::Quote>,
+    expire_timer: u32,
+    group_v2: Option<signalservice::GroupContextV2>,
+    share_profile: bool,
+    initial_audience_set: Option<HashSet<String>>,
+    msg_id: String,
+    msg_obj: Value,
+    staged_atts: Vec<StagedLocalAttachment>,
+}
+
 /// Attachment descriptor passed to `SignalNet::send_text_message` (preserves original filenames
 /// on forward and Signal `VOICE_MESSAGE` flags/duration on recovered voice-note drafts).
 #[derive(Clone, Debug)]
@@ -288,6 +356,9 @@ pub struct SignalNet {
     /// two standalone voice notes or documents submitted together) never share the same millisecond
     /// and get deduplicated/dropped by Signal-Desktop!
     last_outgoing_ts: std::sync::atomic::AtomicU64,
+    /// Tracks active local-only outgoing submit workers reading temp files & committing
+    /// `save_message` so clean close waits before deleting clipboard temp files or closing DB.
+    in_flight_local_submits: Arc<(Mutex<LocalSubmitTracker>, std::sync::Condvar)>,
     /// Synchronous per-peer lock (never held across `.await`) serializing Double Ratchet
     /// SessionRecord read-modify-write between incoming WebSocket decrypt and outgoing encrypt/prekeys.
     session_rmw_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -347,6 +418,10 @@ impl SignalNet {
         let (shutdown_tx, _) = watch::channel(false);
         let (epoch_tx, _) = watch::channel(1u64);
         let live_epoch = Arc::new(std::sync::atomic::AtomicU64::new(1u64));
+        let initial_last_ts = db
+            .lock()
+            .map(|d| d.max_outgoing_timestamp())
+            .unwrap_or(0);
         let calls = CallManager::new(Arc::clone(&on_event));
 
         Arc::new(Self {
@@ -380,7 +455,15 @@ impl SignalNet {
             group_send_locks: Mutex::new(HashMap::new()),
             edit_locks: Mutex::new(HashMap::new()),
             sync_transcript_locks: Mutex::new(HashMap::new()),
-            last_outgoing_ts: std::sync::atomic::AtomicU64::new(0),
+            last_outgoing_ts: std::sync::atomic::AtomicU64::new(initial_last_ts),
+            in_flight_local_submits: Arc::new((
+                Mutex::new(LocalSubmitTracker {
+                    in_flight: 0,
+                    next_id: 1,
+                    unacked_failures: HashMap::new(),
+                }),
+                std::sync::Condvar::new(),
+            )),
             session_rmw_locks: Mutex::new(HashMap::new()),
             prekey_upload_lock: tokio::sync::Mutex::new(()),
             initial_sync_lock: tokio::sync::Mutex::new(()),
@@ -399,6 +482,9 @@ impl SignalNet {
         self.live_epoch
             .store(next_epoch, std::sync::atomic::Ordering::Release);
         let _ = self.epoch_tx.send_replace(next_epoch);
+        if let Ok(mut st) = self.in_flight_local_submits.0.lock() {
+            st.unacked_failures.clear();
+        }
     }
 
     pub(crate) fn emit_for_epoch(&self, op_epoch: u64, ev: CoreEvent) {
@@ -687,12 +773,15 @@ impl SignalNet {
         }
     }
 
-    /// Allocate a strictly monotonic outgoing millisecond timestamp so concurrent standalone
-    /// sends (voice notes, documents, edits) NEVER collide on the same millisecond on Desktop!
-    pub(crate) fn next_outgoing_timestamp(&self) -> u64 {
+    /// Allocate a strictly monotonic outgoing millisecond timestamp strictly greater than both
+    /// `last_outgoing_ts` and `min_after` so concurrent sends AND edits after a backward system
+    /// clock jump NEVER collide or sort behind their target revision!
+    pub(crate) fn next_outgoing_timestamp_after(&self, min_after: u64) -> u64 {
         let mut prev = self.last_outgoing_ts.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let next = now_ms().max(prev.saturating_add(1));
+            let next = now_ms()
+                .max(prev.saturating_add(1))
+                .max(min_after.saturating_add(1));
             match self.last_outgoing_ts.compare_exchange_weak(
                 prev,
                 next,
@@ -702,6 +791,50 @@ impl SignalNet {
                 Ok(_) => return next,
                 Err(actual) => prev = actual,
             }
+        }
+    }
+
+    pub(crate) fn next_outgoing_timestamp(&self) -> u64 {
+        self.next_outgoing_timestamp_after(0)
+    }
+
+    pub fn acquire_local_submit_guard(&self) -> LocalSubmitGuard {
+        let id = if let Ok(mut st) = self.in_flight_local_submits.0.lock() {
+            st.in_flight = st.in_flight.saturating_add(1);
+            let id = st.next_id;
+            st.next_id = st.next_id.saturating_add(1);
+            id
+        } else {
+            0
+        };
+        LocalSubmitGuard {
+            id,
+            tracker: Arc::clone(&self.in_flight_local_submits),
+        }
+    }
+
+    pub fn wait_for_local_submits(&self) {
+        if let Ok(mut st) = self.in_flight_local_submits.0.lock() {
+            while st.in_flight > 0 {
+                match self.in_flight_local_submits.1.wait(st) {
+                    Ok(guard) => st = guard,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    pub fn unacked_local_submit_failure(&self) -> Option<String> {
+        self.in_flight_local_submits
+            .0
+            .lock()
+            .ok()
+            .and_then(|st| st.unacked_failures.values().next().cloned())
+    }
+
+    pub fn ack_failed_local_submit(&self, id: u64) {
+        if let Ok(mut st) = self.in_flight_local_submits.0.lock() {
+            st.unacked_failures.remove(&id);
         }
     }
 
@@ -794,6 +927,393 @@ impl SignalNet {
                 sync_content,
             )
             .await;
+    }
+
+    /// Derive Signal Storage Service 32-byte encryption key from `masterKey`
+    /// (`ts/Crypto.node.ts:225`: `HMAC-SHA256(masterKey, "Storage Service Encryption")`).
+    pub(crate) fn derive_storage_service_key(master_key: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256>>::new_from_slice(master_key).expect("HMAC accepts any key");
+        mac.update(b"Storage Service Encryption");
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Derive Signal Storage Service manifest key (`ts/Crypto.node.ts:231`:
+    /// `HMAC-SHA256(storageServiceKey, "Manifest_<version>")`).
+    pub(crate) fn derive_storage_manifest_key(storage_key: &[u8; 32], version: u64) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = <Hmac<Sha256>>::new_from_slice(storage_key).expect("HMAC accepts any key");
+        mac.update(format!("Manifest_{version}").as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Derive Signal Storage Service item key (`ts/Crypto.node.ts:248`):
+    /// - When `record_ikm` is non-empty: RFC 5869 HKDF-SHA256(ikm=`record_ikm`, salt=0^32,
+    ///   info=`"20240801_SIGNAL_STORAGE_SERVICE_ITEM_" || key`) -> 32 bytes.
+    /// - Otherwise: `HMAC-SHA256(storageServiceKey, "Item_<base64(key)>")`.
+    pub(crate) fn derive_storage_item_key(
+        storage_key: &[u8; 32],
+        record_ikm: &[u8],
+        key: &[u8],
+    ) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        if record_ikm.is_empty() {
+            let mut mac = <Hmac<Sha256>>::new_from_slice(storage_key).expect("HMAC accepts any key");
+            mac.update(format!("Item_{}", B64.encode(key)).as_bytes());
+            mac.finalize().into_bytes().into()
+        } else {
+            let zero_salt = [0u8; 32];
+            let mut extract = <Hmac<Sha256>>::new_from_slice(&zero_salt).expect("HMAC salt");
+            extract.update(record_ikm);
+            let prk: [u8; 32] = extract.finalize().into_bytes().into();
+            let mut expand = <Hmac<Sha256>>::new_from_slice(&prk).expect("HMAC prk");
+            expand.update(b"20240801_SIGNAL_STORAGE_SERVICE_ITEM_");
+            expand.update(key);
+            expand.update(&[1u8]);
+            expand.finalize().into_bytes().into()
+        }
+    }
+
+    pub(crate) fn encrypt_storage_blob(plaintext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, CoreError> {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit as _};
+        let mut iv = [0u8; 12];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut iv);
+        let cipher = Aes256Gcm::new(&(*key).into());
+        let ct = cipher
+            .encrypt((&iv).into(), plaintext)
+            .map_err(|_| core_err("Storage Service AES-GCM encrypt failed".into()))?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub(crate) fn decrypt_storage_blob(blob: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, CoreError> {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit as _};
+        if blob.len() < 12 + 16 {
+            return Err(core_err("Storage Service ciphertext too short".into()));
+        }
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&blob[..12]);
+        let cipher = Aes256Gcm::new(&(*key).into());
+        cipher
+            .decrypt((&iv).into(), &blob[12..])
+            .map_err(|_| core_err("Storage Service AES-GCM decrypt failed".into()))
+    }
+
+    /// Update a contact's `identityState` (`VERIFIED` / `DEFAULT`) + `identityKey` inside Signal's
+    /// Storage Service (`storage.signal.org/v1/storage/`), update local `storageID`/`storageVersion`,
+    /// and notify linked Desktop/Android/iOS devices via `SyncMessage::FetchLatest(STORAGE_MANIFEST)`!
+    /// Returns `Ok(false)` if this account has no stored `storageKey`/`masterKey`, `Ok(true)` once
+    /// uploaded, or `Err` on transient network/conflict failure so the durable queue retries!
+    async fn upload_contact_verification_to_storage_service(
+        &self,
+        creds: &AccountCredentials,
+        op_epoch: u64,
+        target_aci: &str,
+        expected_pk: &[u8],
+        verified: bool,
+    ) -> Result<bool, CoreError> {
+        let aci_norm = normalize_service_id(target_aci);
+        let aci_bin_opt = uuid::Uuid::parse_str(&aci_norm)
+            .ok()
+            .map(|u| u.as_bytes().to_vec());
+        let (storage_key, local_storage_id_opt, local_convo_raw) = {
+            let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed before Storage Service upload".into()));
+            }
+            let sk: Option<[u8; 32]> = db
+                .load_item_bytes("storageKey")
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                .or_else(|| {
+                    db.load_item_bytes("masterKey")
+                        .filter(|b| b.len() == 32)
+                        .map(|mk| Self::derive_storage_service_key(&mk))
+                });
+            let Some(storage_key) = sk else {
+                // Account never received a storageKey/masterKey; leave `needsStorageServiceSync: true`
+                // on the conversation row and let legacy `SyncMessage::Verified` proceed.
+                return Ok(false);
+            };
+            let convo_raw = db
+                .find_conversation_id_by_service_id(&aci_norm)
+                .and_then(|cid| db.get_conversation_raw(&cid));
+            let local_sid = convo_raw
+                .as_ref()
+                .and_then(|c| c.get("storageID").and_then(Value::as_str))
+                .and_then(|s| B64.decode(s.trim()).ok());
+            (storage_key, local_sid, convo_raw)
+        };
+
+        let conn = self
+            .auth_conn
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| core_err("Not connected to Signal for Storage Service auth".into()))?;
+        let auth_resp = conn
+            .send(
+                chat::Request {
+                    method: Method::GET,
+                    path: http::uri::PathAndQuery::from_static("/v1/storage/auth"),
+                    headers: http::HeaderMap::new(),
+                    body: None,
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| core_err(format!("GET /v1/storage/auth failed: {e}")))?;
+        if !auth_resp.status.is_success() {
+            return Err(core_err(format!(
+                "GET /v1/storage/auth HTTP {}",
+                auth_resp.status.as_u16()
+            )));
+        }
+        let auth_json: Value = serde_json::from_slice(auth_resp.body.as_deref().unwrap_or(&[]))
+            .map_err(|e| core_err(format!("parse /v1/storage/auth JSON: {e}")))?;
+        let st_user = auth_json
+            .get("username")
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("storage auth missing username".into()))?;
+        let st_pass = auth_json
+            .get("password")
+            .and_then(Value::as_str)
+            .ok_or_else(|| core_err("storage auth missing password".into()))?;
+        let auth_header = format!("Basic {}", B64.encode(format!("{st_user}:{st_pass}")));
+
+        for _attempt in 0..3 {
+            if self.current_account_epoch() != op_epoch {
+                return Err(core_err("Account changed during Storage Service upload".into()));
+            }
+            let manifest_http = self
+                .http
+                .get("https://storage.signal.org/v1/storage/manifest")
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .send()
+                .await
+                .map_err(|e| core_err(format!("GET storage manifest: {e}")))?;
+            if manifest_http.status() == reqwest::StatusCode::NOT_FOUND {
+                // Brand-new account with no manifest initialized yet — do not clobber; rely on Desktop/primary init.
+                return Ok(false);
+            }
+            if !manifest_http.status().is_success() {
+                return Err(core_err(format!(
+                    "GET storage manifest HTTP {}",
+                    manifest_http.status().as_u16()
+                )));
+            }
+            let manifest_bytes = manifest_http
+                .bytes()
+                .await
+                .map_err(|e| core_err(format!("read storage manifest: {e}")))?;
+            let outer_manifest = signalservice::StorageManifest::decode(manifest_bytes.as_ref())
+                .map_err(|e| core_err(format!("decode StorageManifest: {e}")))?;
+            let manifest_key = Self::derive_storage_manifest_key(&storage_key, outer_manifest.version);
+            let manifest_pt = Self::decrypt_storage_blob(&outer_manifest.value, &manifest_key)?;
+            let mut manifest = signalservice::ManifestRecord::decode(manifest_pt.as_slice())
+                .map_err(|e| core_err(format!("decode ManifestRecord: {e}")))?;
+
+            let contact_type = signalservice::manifest_record::identifier::Type::Contact as i32;
+            let mut candidate_keys: Vec<Vec<u8>> = Vec::new();
+            if let Some(ref lid) = local_storage_id_opt
+                && manifest
+                    .identifiers
+                    .iter()
+                    .any(|id| id.r#type == contact_type && id.raw == *lid)
+            {
+                candidate_keys.push(lid.clone());
+            }
+            for id in &manifest.identifiers {
+                if id.r#type == contact_type && !candidate_keys.iter().any(|k| k == &id.raw) {
+                    candidate_keys.push(id.raw.clone());
+                }
+            }
+
+            let mut existing_match: Option<(Vec<u8>, signalservice::ContactRecord)> = None;
+            'search: for chunk in candidate_keys.chunks(100) {
+                let read_op = signalservice::ReadOperation {
+                    read_key: chunk.to_vec(),
+                };
+                let read_http = self
+                    .http
+                    .put("https://storage.signal.org/v1/storage/read")
+                    .header(reqwest::header::AUTHORIZATION, &auth_header)
+                    .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+                    .body(read_op.encode_to_vec())
+                    .send()
+                    .await
+                    .map_err(|e| core_err(format!("PUT storage/read: {e}")))?;
+                if !read_http.status().is_success() {
+                    return Err(core_err(format!(
+                        "PUT storage/read HTTP {}",
+                        read_http.status().as_u16()
+                    )));
+                }
+                let items_bytes = read_http
+                    .bytes()
+                    .await
+                    .map_err(|e| core_err(format!("read storage items: {e}")))?;
+                let items = signalservice::StorageItems::decode(items_bytes.as_ref())
+                    .map_err(|e| core_err(format!("decode StorageItems: {e}")))?;
+                for item in items.items {
+                    let item_key = Self::derive_storage_item_key(
+                        &storage_key,
+                        &manifest.record_ikm,
+                        &item.key,
+                    );
+                    let Ok(pt) = Self::decrypt_storage_blob(&item.value, &item_key) else {
+                        continue;
+                    };
+                    let Ok(rec) = signalservice::StorageRecord::decode(pt.as_slice()) else {
+                        continue;
+                    };
+                    if let Some(signalservice::storage_record::Record::Contact(contact)) = rec.record {
+                        let aci_matches = (!contact.aci.is_empty()
+                            && contact.aci.eq_ignore_ascii_case(&aci_norm))
+                            || (aci_bin_opt.is_some()
+                                && aci_bin_opt.as_deref() == Some(contact.aci_binary.as_slice()));
+                        if aci_matches {
+                            existing_match = Some((item.key, contact));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+
+            let (old_key_opt, mut contact_rec) = match existing_match {
+                Some((k, c)) => (Some(k), c),
+                None => {
+                    let mut c = signalservice::ContactRecord {
+                        aci: aci_norm.clone(),
+                        aci_binary: aci_bin_opt.clone().unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    if let Some(ref raw) = local_convo_raw {
+                        if let Some(e164) = raw.get("e164").and_then(Value::as_str) {
+                            c.e164 = e164.to_owned();
+                        }
+                        if let Some(pk) = raw
+                            .get("profileKey")
+                            .and_then(Value::as_str)
+                            .and_then(|s| B64.decode(s.trim()).ok())
+                        {
+                            c.profile_key = pk;
+                        }
+                        c.whitelisted = raw
+                            .get("profileSharing")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        c.blocked = raw.get("isBlocked").and_then(Value::as_bool).unwrap_or(false);
+                        c.archived = raw.get("isArchived").and_then(Value::as_bool).unwrap_or(false);
+                    }
+                    (None, c)
+                }
+            };
+
+            contact_rec.identity_key = expected_pk.to_vec();
+            contact_rec.identity_state = if verified {
+                signalservice::contact_record::IdentityState::Verified as i32
+            } else {
+                signalservice::contact_record::IdentityState::Default as i32
+            };
+
+            let mut new_key = vec![0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut new_key);
+            let new_item_key =
+                Self::derive_storage_item_key(&storage_key, &manifest.record_ikm, &new_key);
+            let record_proto = signalservice::StorageRecord {
+                record: Some(signalservice::storage_record::Record::Contact(contact_rec)),
+            };
+            let enc_item = Self::encrypt_storage_blob(&record_proto.encode_to_vec(), &new_item_key)?;
+
+            let mut delete_keys = Vec::new();
+            if let Some(ref old_key) = old_key_opt {
+                manifest.identifiers.retain(|id| id.raw != *old_key);
+                delete_keys.push(old_key.clone());
+            }
+            manifest.identifiers.push(signalservice::manifest_record::Identifier {
+                raw: new_key.clone(),
+                r#type: contact_type,
+            });
+            let new_version = manifest.version.saturating_add(1);
+            manifest.version = new_version;
+            manifest.source_device = creds.device_id;
+
+            let new_manifest_key = Self::derive_storage_manifest_key(&storage_key, new_version);
+            let enc_manifest =
+                Self::encrypt_storage_blob(&manifest.encode_to_vec(), &new_manifest_key)?;
+            let write_op = signalservice::WriteOperation {
+                manifest: Some(signalservice::StorageManifest {
+                    version: new_version,
+                    value: enc_manifest,
+                }),
+                insert_item: vec![signalservice::StorageItem {
+                    key: new_key.clone(),
+                    value: enc_item,
+                }],
+                delete_key: delete_keys,
+                clear_all: false,
+            };
+            let put_http = self
+                .http
+                .put("https://storage.signal.org/v1/storage/")
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+                .body(write_op.encode_to_vec())
+                .send()
+                .await
+                .map_err(|e| core_err(format!("PUT /v1/storage/: {e}")))?;
+            if put_http.status() == reqwest::StatusCode::CONFLICT {
+                continue;
+            }
+            if !put_http.status().is_success() {
+                return Err(core_err(format!(
+                    "PUT /v1/storage/ HTTP {}",
+                    put_http.status().as_u16()
+                )));
+            }
+
+            if let Ok(db) = self.db.lock()
+                && self.current_account_epoch() == op_epoch
+            {
+                let _ = db.update_conversation_storage_metadata(
+                    &aci_norm,
+                    &B64.encode(&new_key),
+                    new_version,
+                );
+            }
+
+            // Notify linked Desktop/Android/iOS devices to pull the updated Storage Manifest!
+            let mut pad = vec![0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut pad);
+            let fetch_sync = Content {
+                content: Some(signalservice::content::Content::SyncMessage(
+                    signalservice::SyncMessage {
+                        content: Some(signalservice::sync_message::Content::FetchLatest(
+                            signalservice::sync_message::FetchLatest {
+                                r#type: Some(
+                                    signalservice::sync_message::fetch_latest::Type::StorageManifest
+                                        as i32,
+                                ),
+                            },
+                        )),
+                        padding: Some(pad),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let fetch_ts = self.next_outgoing_timestamp();
+            let _ = self.send_sync_content(creds, &fetch_sync, fetch_ts).await;
+            return Ok(true);
+        }
+        Err(core_err("Storage Service manifest conflict persisted after 3 retries".into()))
     }
 
     /// Match Signal-Desktop `ts/services/calling.preload.ts:4430-4437` (`hideIp`):
@@ -2225,15 +2745,26 @@ impl SignalNet {
                         }
                     }
 
-                    // Durably persist decrypted plaintext (tagged with `creds.aci`!) inside THIS SAME
-                    // savepoint (skipping low-latency CallMessages). If storage fails, rollback the
-                    // entire savepoint including ratchet advancement so server redelivery decrypts cleanly!
-                    let pending_id = if is_call_msg {
+                    // Enforce phone-number-only blocklists BEFORE `store_pending_envelope` so a
+                    // crash between commit and dispatch can NEVER replay a blocked sender's message!
+                    // (Signal ratchet advancement still commits so server redelivery never loops.)
+                    let e164_blocked = !is_call_msg
+                        && !sid.eq_ignore_ascii_case(&creds.aci)
+                        && source_e164
+                            .as_deref()
+                            .is_some_and(|e| db.is_e164_blocked(e));
+
+                    // Durably persist decrypted plaintext (tagged with `creds.aci` and certified
+                    // `source_e164`!) inside THIS SAME savepoint (skipping low-latency CallMessages
+                    // and already-blocked E.164 messages). If storage fails, rollback the entire
+                    // savepoint including ratchet advancement so server redelivery decrypts cleanly!
+                    let pending_id = if is_call_msg || e164_blocked {
                         None
                     } else {
                         match db.store_pending_envelope(
                             &creds.aci,
                             Some(sid),
+                            source_e164.as_deref(),
                             source_device,
                             env_ts,
                             server_ts,
@@ -2249,6 +2780,10 @@ impl SignalNet {
                             }
                         }
                     };
+
+                    if e164_blocked {
+                        return Ok((None, None, Vec::new(), false));
+                    }
 
                     let kc_events = store.take_keychange_events();
                     Ok((Some(content), pending_id, kc_events, pre_call_hide_ip))
@@ -2300,10 +2835,16 @@ impl SignalNet {
             AtomicRxOutcome::DecryptErr { err, failed_ct } => {
                 log::warn!("decrypt envelope (type={env_type}) failed: {err}");
                 // Send rate-limited PlaintextContent DecryptionErrorMessage back to the sender
-                // ONLY for ACI-addressed envelopes — NEVER for PNI-addressed PreKey failures,
-                // because sending an unsealed DEM over the authenticated connection would disclose
-                // our ACI to a sender who only had our PNI (Desktop MessageReceiver.preload.ts:2076)!
+                // ONLY for ACI-addressed envelopes from NON-BLOCKED senders — NEVER for PNI
+                // failures (would disclose ACI) and NEVER for blocked ACI/E.164 senders (matches
+                // Signal-Desktop `MessageReceiver.preload.ts:2058,2076`)!
+                let sender_blocked = !sid.eq_ignore_ascii_case(&creds.aci)
+                    && self.db.lock().ok().is_some_and(|db| {
+                        db.is_service_id_blocked(sid)
+                            || source_e164.as_deref().is_some_and(|e| db.is_e164_blocked(e))
+                    });
                 if !is_pni_dest
+                    && !sender_blocked
                     && let Some((ct_type, raw_ct)) = failed_ct
                     && source_device > 0
                 {
@@ -2615,6 +3156,26 @@ impl SignalNet {
                 }
                 continue;
             };
+            // Enforce phone-number-only blocklists on replayed envelopes too (in case the sender
+            // was blocked via E.164 after the envelope was initially persisted before a crash!).
+            let replay_e164_blocked = row
+                .source_sid
+                .as_deref()
+                .is_none_or(|s| !s.eq_ignore_ascii_case(&creds.aci))
+                && row.source_e164.as_deref().is_some_and(|e164| {
+                    self.db
+                        .lock()
+                        .ok()
+                        .is_some_and(|db| db.is_e164_blocked(e164))
+                });
+            if replay_e164_blocked {
+                if let Ok(db) = self.db.lock()
+                    && self.current_account_epoch() == task_epoch
+                {
+                    db.delete_pending_envelope(&row.id);
+                }
+                continue;
+            }
             let ok = self
                 .dispatch_decrypted_content(
                     &creds,
@@ -5451,13 +6012,17 @@ impl SignalNet {
         if self.current_account_epoch() != op_epoch {
             return false;
         }
-        // Handle durable contact verification syncs (`SyncMessage::Verified`): check live identity
-        // key & state still match (never send an outdated state after key rotation or a newer
-        // toggle!), transmit via `send_sync_content`, and delete on success.
+        // Handle durable contact verification syncs (`SyncMessage::Verified` + Signal Storage
+        // Service ContactRecord upload + `SyncMessage::FetchLatest(STORAGE_MANIFEST)`):
+        // Desktop explicitly drops legacy `SyncMessage::Verified` (`MessageReceiver.preload.ts:3113`)
+        // and reads verification updates from Storage Service (`storageRecordOps.preload.ts:1758`),
+        // while mobile clients also consume `SyncMessage::Verified`. Run BOTH and retain the queue
+        // row for reconnect retry if either Storage Service upload (when a storage key is present)
+        // or the linked-device sync fails transiently!
         if let Some(signalservice::content::Content::SyncMessage(ref sm)) = sync_content.content
             && let Some(signalservice::sync_message::Content::Verified(ref vp)) = sm.content
         {
-            let still_current = {
+            let live_verified_target: Option<(String, Vec<u8>, bool)> = {
                 let Ok(db) = self.db.lock() else {
                     return false;
                 };
@@ -5479,23 +6044,40 @@ impl SignalNet {
                             .and_then(|b| uuid::Uuid::from_slice(b).ok())
                             .map(|u| u.to_string())
                     });
-                let matches_live = target_aci
+                let live_match = target_aci
                     .as_deref()
-                    .and_then(|aci| db.load_identity_key(aci))
-                    .is_some_and(|row| {
+                    .and_then(|aci| db.load_identity_key(aci).map(|row| (aci.to_owned(), row)))
+                    .filter(|(_, row)| {
                         vp.identity_key.as_deref() == Some(row.public_key.as_slice())
                             && vp.state == Some(row.verified as i32)
                     });
-                if !matches_live {
-                    if let Some(pid) = pending_id {
-                        db.delete_pending_sync_transcript(pid);
+                match live_match {
+                    Some((aci, row)) => Some((aci, row.public_key, row.verified == 1)),
+                    None => {
+                        if let Some(pid) = pending_id {
+                            db.delete_pending_sync_transcript(pid);
+                        }
+                        return true;
                     }
-                    return true;
                 }
-                true
             };
-            if !still_current {
+            let Some((target_aci, expected_pk, is_verified)) = live_verified_target else {
                 return true;
+            };
+            if let Err(e) = self
+                .upload_contact_verification_to_storage_service(
+                    creds,
+                    op_epoch,
+                    &target_aci,
+                    &expected_pk,
+                    is_verified,
+                )
+                .await
+            {
+                log::warn!(
+                    "Storage Service contact verification upload failed (retained for reconnect): {e}"
+                );
+                return false;
             }
             return match self.send_sync_content(creds, sync_content, timestamp).await {
                 Ok(()) => {
@@ -5544,10 +6126,13 @@ impl SignalNet {
             }
             // Match Signal-Desktop `background.preload.ts:3515` + `Server.node.ts:6275`:
             // Desktop routes `SyncMessage::Sent` with `edit_message` directly to `Edits.onEdit`
-            // (which drops duplicate timestamps without merging recipients!), whereas unwrapping
-            // `edit_message.data_message` into `sent.message` with `timestamp = edit_ts` and
-            // `is_recipient_update = true` routes to `handleDataMessage`, looks up the edit via
-            // `edited_messages.sentAt`, and merges the newly reached recipients!
+            // (`handleEditMessage.preload.ts:134`), which drops duplicate edit timestamps outright;
+            // unwrapping `edit_message.data_message` into `sent.message` with `timestamp = edit_ts`
+            // and `is_recipient_update = true` routes to `handleDataMessage.preload.ts:212` (which
+            // updates top-level `sendStateByConversationId` + `unidentifiedDeliveries` via
+            // `edited_messages.sentAt`; note upstream Desktop itself has no receive path that mutates
+            // `editHistory[i].sendStateByConversationId` on an existing revision, whereas Aizu and
+            // mobile clients merge both root and `editHistory` cleanly).
             if is_edit
                 && let Some(edit_proto) = sent.edit_message.take()
                 && let Some(dm) = edit_proto.data_message
@@ -5783,7 +6368,9 @@ impl SignalNet {
                 break;
             }
             // Collect all pending `bodyAttachment` pointers with their exact revision timestamp +
-            // `(cdn_key, digest)` signature under DB lock.
+            // `(cdn_key, digest)` signature under DB lock — consulting BOTH message JSON AND
+            // Signal-Desktop's normalized `message_attachments` `long-message` rows (which Desktop
+            // strips from `messages.json` per `Server.node.ts:2792,3347`!).
             let pending_ptrs: Vec<(u64, Option<String>, Option<String>, AttachmentPointer)> = {
                 let Ok(db) = self.db.lock() else { break };
                 if self.current_account_epoch() != op_epoch {
@@ -5797,20 +6384,31 @@ impl SignalNet {
                     db.delete_pending_body_attachment(&mid);
                     continue;
                 };
+                let norm_long_atts = db.load_all_long_message_attachments_json(&mid);
                 let mut out = Vec::new();
                 if let Some(hist) = raw.get("editHistory").and_then(Value::as_array) {
-                    for rev in hist {
-                        if let Some(ba) = rev.get("bodyAttachment")
+                    for (idx, rev) in hist.iter().enumerate() {
+                        let ba_opt = rev
+                            .get("bodyAttachment")
+                            .filter(|v| !v.is_null())
+                            .or_else(|| norm_long_atts.get(&(idx as i64)));
+                        if let Some(ba) = ba_opt
                             && ba.get("pending").and_then(Value::as_bool) == Some(true)
                             && let Some(ts) = rev.get("timestamp").and_then(Value::as_u64)
                             && let Some(ptr) = json_to_attachment_pointer(ba)
                         {
                             let (k, d) = body_att_sig(ba);
-                            out.push((ts, k, d, ptr));
+                            if !out.iter().any(|(t, ok, od, _)| *t == ts && ok == &k && od == &d) {
+                                out.push((ts, k, d, ptr));
+                            }
                         }
                     }
                 }
-                if let Some(ba) = raw.get("bodyAttachment")
+                let root_ba_opt = raw
+                    .get("bodyAttachment")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| norm_long_atts.get(&-1));
+                if let Some(ba) = root_ba_opt
                     && ba.get("pending").and_then(Value::as_bool) == Some(true)
                     && let Some(root_ts) = raw
                         .get("editMessageTimestamp")
@@ -5853,6 +6451,8 @@ impl SignalNet {
                 && let Some(mut raw) = db.get_message_raw(&mid)
                 && let Some(obj) = raw.as_object_mut()
             {
+                let norm_long_atts = db.load_all_long_message_attachments_json(&mid);
+                let mut cleared_norm_indices: Vec<i64> = Vec::new();
                 let latest_ts = obj
                     .get("editMessageTimestamp")
                     .or_else(|| obj.get("sent_at"))
@@ -5860,11 +6460,16 @@ impl SignalNet {
                     .and_then(Value::as_u64);
                 for (rev_ts, key_sig, dig_sig, text_opt) in resolved {
                     if let Some(hist) = obj.get_mut("editHistory").and_then(Value::as_array_mut) {
-                        for rev in hist.iter_mut() {
+                        for (idx, rev) in hist.iter_mut().enumerate() {
+                            let idx_i64 = idx as i64;
+                            let json_matches = rev
+                                .get("bodyAttachment")
+                                .is_some_and(|ba| sig_matches(ba, &key_sig, &dig_sig));
+                            let norm_matches = norm_long_atts
+                                .get(&idx_i64)
+                                .is_some_and(|ba| sig_matches(ba, &key_sig, &dig_sig));
                             if rev.get("timestamp").and_then(Value::as_u64) == Some(rev_ts)
-                                && rev
-                                    .get("bodyAttachment")
-                                    .is_some_and(|ba| sig_matches(ba, &key_sig, &dig_sig))
+                                && (json_matches || norm_matches)
                                 && let Some(robj) = rev.as_object_mut()
                             {
                                 if let Some(ref full_text) = text_opt {
@@ -5876,17 +6481,22 @@ impl SignalNet {
                                 {
                                     ba.insert("pending".into(), json!(false));
                                 }
+                                if norm_matches {
+                                    cleared_norm_indices.push(idx_i64);
+                                }
                             }
                         }
                     }
                     // ONLY update root `msg["body"]` when root STILL carries this exact
-                    // `bodyAttachment` signature AND matches `latest_ts` (so a newer short edit
-                    // that arrived during download is NEVER overwritten by the older body!).
-                    if latest_ts == Some(rev_ts)
-                        && obj
-                            .get("bodyAttachment")
-                            .is_some_and(|ba| sig_matches(ba, &key_sig, &dig_sig))
-                    {
+                    // `bodyAttachment` signature (in JSON or normalized `message_attachments`) AND
+                    // matches `latest_ts` so a newer short edit is NEVER overwritten!
+                    let root_json_matches = obj
+                        .get("bodyAttachment")
+                        .is_some_and(|ba| sig_matches(ba, &key_sig, &dig_sig));
+                    let root_norm_matches = norm_long_atts
+                        .get(&-1)
+                        .is_some_and(|ba| sig_matches(ba, &key_sig, &dig_sig));
+                    if latest_ts == Some(rev_ts) && (root_json_matches || root_norm_matches) {
                         if let Some(ref full_text) = text_opt {
                             obj.insert("body".into(), json!(full_text));
                         }
@@ -5896,13 +6506,24 @@ impl SignalNet {
                         {
                             ba.insert("pending".into(), json!(false));
                         }
+                        if root_norm_matches {
+                            cleared_norm_indices.push(-1);
+                        }
                     }
                 }
-                let still_pending = obj
-                    .get("bodyAttachment")
-                    .and_then(|v| v.get("pending"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
+                for idx in &cleared_norm_indices {
+                    db.clear_long_message_attachment_row(&mid, *idx);
+                }
+                let norm_still_pending = db
+                    .load_all_long_message_attachments_json(&mid)
+                    .values()
+                    .any(|ba| ba.get("pending").and_then(Value::as_bool) == Some(true));
+                let still_pending = norm_still_pending
+                    || obj
+                        .get("bodyAttachment")
+                        .and_then(|v| v.get("pending"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
                     || obj
                         .get("editHistory")
                         .and_then(Value::as_array)
@@ -5971,8 +6592,12 @@ impl SignalNet {
         .await
     }
 
+    /// Local-only Pass 1 of sending an outgoing message: validate chat state, read & encrypt
+    /// attachments into `attachments.noindex`, allocate a monotonic outgoing timestamp, and commit
+    /// `messages` + atomically delete `submission_id` & `draft_voice_note_id` inside SQLCipher
+    /// WITHOUT performing any network I/O!
     #[allow(clippy::too_many_arguments)]
-    pub async fn send_text_message_with_options(
+    pub async fn persist_outgoing_message_locally(
         &self,
         conversation_id: &str,
         body: &str,
@@ -5984,7 +6609,7 @@ impl SignalNet {
         voice_duration_ms: Option<u64>,
         expected_epoch: Option<u64>,
         submission_id: Option<&str>,
-    ) -> Result<Option<WireMessage>, CoreError> {
+    ) -> Result<PersistedOutgoingMessage, CoreError> {
         let op_epoch = expected_epoch.unwrap_or_else(|| self.current_account_epoch());
         if self.current_account_epoch() != op_epoch {
             return Err(core_err("Account changed before sending message".into()));
@@ -6064,15 +6689,6 @@ impl SignalNet {
         // 1. Stage local encrypted attachments FIRST (before CDN upload) so a transient network/CDN
         //    failure never loses the user's message, clipboard image, or voice note!
         //    Clean up any already-staged blobs if reading/staging a subsequent attachment fails.
-        struct StagedLocalAttachment {
-            plaintext: Vec<u8>,
-            rel_path: String,
-            local_key: String,
-            pt_hash: String,
-            file_name: Option<String>,
-            content_type: String,
-            is_voice_note: bool,
-        }
         let mut staged_atts: Vec<StagedLocalAttachment> = Vec::with_capacity(attachments.len());
         let mut db_atts = Vec::with_capacity(attachments.len());
         let mut consumed_draft_voice_ids: Vec<String> = Vec::new();
@@ -6299,7 +6915,55 @@ impl SignalNet {
                 }
             }
         };
-        self.emit_for_epoch(op_epoch, CoreEvent::MessageAdded(pending_wire));
+        self.emit_for_epoch(op_epoch, CoreEvent::MessageAdded(pending_wire.clone()));
+
+        Ok(PersistedOutgoingMessage {
+            op_epoch,
+            creds,
+            conversation_id: conversation_id.to_owned(),
+            convo_raw,
+            is_group,
+            is_note_to_self,
+            timestamp,
+            wire_body,
+            proto_body_ranges,
+            proto_quote,
+            expire_timer,
+            group_v2,
+            share_profile,
+            initial_audience_set,
+            msg_id,
+            msg_obj,
+            staged_atts,
+        })
+    }
+
+    /// Pass 2 of sending an outgoing message: upload locally staged attachments to Signal CDN,
+    /// transmit over WebSocket, finalize SQLCipher outcomes, and sync to linked devices.
+    pub async fn transmit_persisted_outgoing_message(
+        &self,
+        persisted: PersistedOutgoingMessage,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let PersistedOutgoingMessage {
+            op_epoch,
+            creds,
+            conversation_id,
+            convo_raw,
+            is_group,
+            is_note_to_self,
+            timestamp,
+            wire_body,
+            proto_body_ranges,
+            proto_quote,
+            expire_timer,
+            group_v2,
+            share_profile,
+            initial_audience_set,
+            msg_id,
+            mut msg_obj,
+            staged_atts,
+        } = persisted;
+        let conversation_id = conversation_id.as_str();
 
         // 2. Upload staged attachments to Signal CDN; if upload fails, mark message Error/Retry
         //    while keeping the locally staged encrypted files intact for Retry!
@@ -6599,11 +7263,53 @@ impl SignalNet {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_text_message_with_options(
+        &self,
+        conversation_id: &str,
+        body: &str,
+        quote_message_id: Option<&str>,
+        attachments: &[OutboundAttachment],
+        mentions: &[(String, String)],
+        pre_encoded_body_ranges: Option<Vec<signalservice::BodyRange>>,
+        is_voice_note: bool,
+        voice_duration_ms: Option<u64>,
+        expected_epoch: Option<u64>,
+        submission_id: Option<&str>,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let persisted = self
+            .persist_outgoing_message_locally(
+                conversation_id,
+                body,
+                quote_message_id,
+                attachments,
+                mentions,
+                pre_encoded_body_ranges,
+                is_voice_note,
+                voice_duration_ms,
+                expected_epoch,
+                submission_id,
+            )
+            .await?;
+        self.transmit_persisted_outgoing_message(persisted).await
+    }
+
     pub async fn send_edit(
         &self,
         conversation_id: &str,
         message_id: &str,
         new_body: &str,
+    ) -> Result<Option<String>, CoreError> {
+        self.send_edit_with_mentions(conversation_id, message_id, new_body, &[])
+            .await
+    }
+
+    pub async fn send_edit_with_mentions(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        new_body: &str,
+        mentions: &[(String, String)],
     ) -> Result<Option<String>, CoreError> {
         // Serialize concurrent local edits on the same `message_id` so two overlapping edits
         // (e.g. a long first edit waiting on CDN upload + a short second edit) NEVER interleave or
@@ -6618,8 +7324,15 @@ impl SignalNet {
             .await
             .clone()
             .ok_or_else(|| core_err("Not linked".into()))?;
-        let now = self.next_outgoing_timestamp();
-        let (convo_raw, target_ts, existing_quote, is_note_to_self, orig_expire_timer, wire_atts) = {
+        let (wire_body, proto_body_ranges, db_body_ranges) =
+            encode_outbound_rich_text(new_body, mentions);
+        if wire_body.len() > Self::MAX_LONG_BODY_BYTES {
+            return Err(core_err(
+                "Edited message body exceeds Signal's 64 KiB long-message limit".into(),
+            ));
+        }
+        let check_now = now_ms();
+        let (target_ts, existing_quote, is_note_to_self, orig_expire_timer, wire_atts) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed before editing message".into()));
@@ -6632,20 +7345,39 @@ impl SignalNet {
                 .ok_or_else(|| core_err("Message not found".into()))?;
             // Enforce Signal-Desktop send-side edit eligibility (`canEditMessage.dom.ts:12-32`):
             // outgoing only, not deleted/erased, not view-once/contact/voice-note, <=10 edits,
-            // and within the 24-hour send window (Note-to-Self exempt from 24h / 10-edit cap).
+            // within the 24-hour send window (Note-to-Self exempt), and chat not blocked/left!
             if m.get("type").and_then(Value::as_str) != Some("outgoing") {
                 return Err(core_err("Only outgoing messages can be edited".into()));
-            }
-            if new_body.len() > Self::MAX_LONG_BODY_BYTES {
-                return Err(core_err(
-                    "Edited message body exceeds Signal's 64 KiB long-message limit".into(),
-                ));
             }
             let is_group_c = c.get("type").and_then(Value::as_str) == Some("group");
             let is_nts = !is_group_c
                 && extract_recipients(&c, &creds.aci)
                     .first()
                     .is_some_and(|sid| sid.eq_ignore_ascii_case(&creds.aci));
+            let is_blocked_convo = c.get("isBlocked").and_then(Value::as_bool).unwrap_or(false)
+                || if is_group_c {
+                    let gid = c.get("groupId").and_then(Value::as_str).unwrap_or("");
+                    db.is_group_blocked(gid, Some(conversation_id))
+                } else if !is_nts {
+                    extract_recipients(&c, &creds.aci)
+                        .first()
+                        .is_some_and(|sid| db.is_service_id_blocked(sid))
+                } else {
+                    false
+                };
+            if is_blocked_convo {
+                return Err(core_err(
+                    "Cannot edit messages in a blocked contact or group — unblock first".into(),
+                ));
+            }
+            if is_group_c {
+                if c.get("left").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(core_err("You are no longer a member of this group".into()));
+                }
+                if c.get("terminated").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err(core_err("This group has been terminated".into()));
+                }
+            }
             let our_cid = db.find_conversation_id_by_service_id(&creds.aci);
             let is_self_state_key = |k: &str| {
                 k.eq_ignore_ascii_case(&creds.aci)
@@ -6714,7 +7446,7 @@ impl SignalNet {
             if is_voice_note {
                 return Err(core_err("Voice messages cannot be edited".into()));
             }
-            if new_body.trim().is_empty() && hydrated_atts.is_empty() {
+            if wire_body.trim().is_empty() && hydrated_atts.is_empty() {
                 return Err(core_err("Edited message text cannot be empty".into()));
             }
             let orig_ts = m
@@ -6724,7 +7456,7 @@ impl SignalNet {
                 .ok_or_else(|| core_err("Target message missing timestamp".into()))?;
             if !is_nts {
                 const SEND_EDIT_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
-                if now.saturating_sub(orig_ts) > SEND_EDIT_MAX_AGE_MS {
+                if check_now.saturating_sub(orig_ts) > SEND_EDIT_MAX_AGE_MS {
                     return Err(core_err(
                         "Messages older than 24 hours cannot be edited".into(),
                     ));
@@ -6793,67 +7525,59 @@ impl SignalNet {
                     })
                 })
                 .collect();
-            (c, ts, quote, is_nts, orig_exp, wire_atts)
+            (ts, quote, is_nts, orig_exp, wire_atts)
         };
 
-        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
-        let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
-            master_key: decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec()),
-            revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
-            group_change: None,
-        });
-        let expire_timer_version = (!is_group)
-            .then(|| {
-                convo_raw
-                    .get("expireTimerVersion")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32)
-            })
-            .flatten();
         let mut wire_atts = wire_atts;
         let (dm_body, long_text_att) = self
-            .prepare_wire_body_and_long_attachment(new_body)
+            .prepare_wire_body_and_long_attachment(&wire_body)
             .await?;
         if let Some(long_ptr) = long_text_att {
             wire_atts.insert(0, long_ptr);
         }
-        let dm = DataMessage {
-            body: dm_body.or_else(|| Some(String::new())),
-            attachments: wire_atts,
-            group_v2,
-            quote: existing_quote,
-            expire_timer: (orig_expire_timer > 0).then_some(orig_expire_timer),
-            expire_timer_version,
-            timestamp: Some(now),
-            ..Default::default()
-        };
-        let edit_proto = signalservice::EditMessage {
-            target_sent_timestamp: Some(target_ts),
-            data_message: Some(dm),
-        };
-        let content = Content {
-            content: Some(signalservice::content::Content::EditMessage(edit_proto.clone())),
-            ..Default::default()
-        };
-        let recipients = extract_recipients(&convo_raw, &creds.aci);
-        let group_id_bytes = decode_group_v2_master_key(&convo_raw).map(|mk| {
-            zkgroup::groups::GroupSecretParams::derive_from_master_key(
-                zkgroup::groups::GroupMasterKey::new(mk),
-            )
-            .get_public_params()
-            .get_group_identifier()
-            .to_vec()
-        });
 
         // Phase 2 (matching Signal-Desktop `sendEditedMessage.preload.ts:160-210`):
-        // Durably persist the new edit revision with `"Pending"` per-recipient states +
-        // `"aizuPendingEdit": true` BEFORE transmitting to any recipient! If Aizu crashes
-        // mid-group-delivery (after 1 recipient received it and while another is still pending),
-        // restart recovers the exact revision as Retryable instead of losing the edit!
-        {
+        // Reload fresh conversation & message state AFTER any long-body CDN upload, verify no
+        // linked device superseded `target_ts` during upload, allocate a strictly monotonic
+        // `now > target_ts` (immune to backward clock jumps!), capture the exact `planned_recipients`
+        // set for Phase 3 (preventing disclosure to members added mid-upload), and durably persist
+        // the new revision with `"Pending"` states + `"aizuPendingEdit": true` BEFORE transmitting!
+        let (now, convo_raw, planned_recipients, pending_wire_msg) = {
             let db = self.db.lock().map_err(|_| core_err("db poisoned".into()))?;
             if self.current_account_epoch() != op_epoch {
                 return Err(core_err("Account changed before persisting edit".into()));
+            }
+            let fresh_convo = db
+                .get_conversation_raw(conversation_id)
+                .ok_or_else(|| core_err("Conversation disappeared before persisting edit".into()))?;
+            let is_group_c = fresh_convo.get("type").and_then(Value::as_str) == Some("group");
+            let is_blocked_now = fresh_convo
+                .get("isBlocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || if is_group_c {
+                    let gid = fresh_convo.get("groupId").and_then(Value::as_str).unwrap_or("");
+                    db.is_group_blocked(gid, Some(conversation_id))
+                } else if !is_note_to_self {
+                    extract_recipients(&fresh_convo, &creds.aci)
+                        .first()
+                        .is_some_and(|sid| db.is_service_id_blocked(sid))
+                } else {
+                    false
+                };
+            if is_blocked_now {
+                return Err(core_err(
+                    "Cannot edit messages in a blocked contact or group — unblock first".into(),
+                ));
+            }
+            if is_group_c
+                && (fresh_convo.get("left").and_then(Value::as_bool).unwrap_or(false)
+                    || fresh_convo
+                        .get("terminated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+            {
+                return Err(core_err("You are no longer a member of this group".into()));
             }
             let Some(mut msg) = db.get_message_raw(message_id) else {
                 return Err(core_err("Message disappeared before persisting edit".into()));
@@ -6868,6 +7592,19 @@ impl SignalNet {
                 .or_else(|| msg.get("sent_at"))
                 .and_then(Value::as_u64)
                 .unwrap_or(target_ts);
+            let current_latest_ts = msg
+                .get("editMessageTimestamp")
+                .or_else(|| msg.get("sent_at"))
+                .or_else(|| msg.get("timestamp"))
+                .and_then(Value::as_u64)
+                .unwrap_or(orig_ts);
+            if current_latest_ts != target_ts {
+                return Err(core_err(
+                    "Message was edited on another device while preparing your edit — review the latest text and edit again."
+                        .into(),
+                ));
+            }
+            let now = self.next_outgoing_timestamp_after(target_ts);
             let orig_recv = msg.get("received_at").and_then(Value::as_u64).unwrap_or(orig_ts);
             let orig_recv_ms = msg
                 .get("received_at_ms")
@@ -6917,17 +7654,21 @@ impl SignalNet {
                 vec![orig_entry]
             };
 
+            let fresh_recipients = extract_recipients(&fresh_convo, &creds.aci);
+            let mut planned_recipients: HashSet<String> = HashSet::new();
             let mut pending_states = serde_json::Map::new();
             if is_note_to_self {
                 let norm = normalize_service_id(&creds.aci);
+                planned_recipients.insert(norm.clone());
                 let state_key = db
                     .find_conversation_id_by_service_id(&norm)
                     .unwrap_or(norm);
                 pending_states.insert(state_key, json!({ "status": "Pending", "updatedAt": now }));
             } else {
-                for sid in &recipients {
+                for sid in &fresh_recipients {
                     let norm = normalize_service_id(sid);
                     if !db.is_service_id_blocked(&norm) && !db.is_service_id_unregistered(&norm) {
+                        planned_recipients.insert(norm.clone());
                         let state_key = db
                             .find_conversation_id_by_service_id(&norm)
                             .unwrap_or(norm);
@@ -6939,8 +7680,8 @@ impl SignalNet {
 
             let mut edited_rev = json!({
                 "attachments": orig_atts,
-                "body": new_body,
-                "bodyRanges": [],
+                "body": wire_body,
+                "bodyRanges": db_body_ranges,
                 "preview": [],
                 "timestamp": now,
                 "received_at": now,
@@ -6954,8 +7695,8 @@ impl SignalNet {
             }
             history.insert(0, edited_rev);
             if let Some(obj) = msg.as_object_mut() {
-                obj.insert("body".into(), Value::String(new_body.to_owned()));
-                obj.insert("bodyRanges".into(), json!([]));
+                obj.insert("body".into(), Value::String(wire_body.clone()));
+                obj.insert("bodyRanges".into(), Value::Array(db_body_ranges));
                 obj.insert("preview".into(), json!([]));
                 obj.remove("bodyAttachment");
                 obj.insert("editHistory".into(), Value::Array(history));
@@ -6986,14 +7727,58 @@ impl SignalNet {
                 db.record_edited_message_row(message_id, conversation_id, now, 0)?;
                 Ok(u)
             })?;
-            self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(pending_updated));
+            self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(pending_updated.clone()));
             if let Ok(c) = db.get_conversation(conversation_id, false) {
                 self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![c]));
             }
-        }
+            (now, fresh_convo, planned_recipients, pending_updated)
+        };
 
-        // Phase 3: Transmit edit to recipients, then finalize recipient outcomes + send log +
-        // queued linked-device sync transcript in ONE atomic SQLite savepoint!
+        let is_group = convo_raw.get("type").and_then(Value::as_str) == Some("group");
+        let group_v2 = is_group.then(|| signalservice::GroupContextV2 {
+            master_key: decode_group_v2_master_key(&convo_raw).map(|b| b.to_vec()),
+            revision: Some(convo_raw.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32),
+            group_change: None,
+        });
+        let expire_timer_version = (!is_group)
+            .then(|| {
+                convo_raw
+                    .get("expireTimerVersion")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+            })
+            .flatten();
+        let dm = DataMessage {
+            body: dm_body.or_else(|| Some(String::new())),
+            attachments: wire_atts,
+            body_ranges: proto_body_ranges,
+            group_v2,
+            quote: existing_quote,
+            expire_timer: (orig_expire_timer > 0).then_some(orig_expire_timer),
+            expire_timer_version,
+            timestamp: Some(now),
+            ..Default::default()
+        };
+        let edit_proto = signalservice::EditMessage {
+            target_sent_timestamp: Some(target_ts),
+            data_message: Some(dm),
+        };
+        let content = Content {
+            content: Some(signalservice::content::Content::EditMessage(edit_proto.clone())),
+            ..Default::default()
+        };
+        let group_id_bytes = decode_group_v2_master_key(&convo_raw).map(|mk| {
+            zkgroup::groups::GroupSecretParams::derive_from_master_key(
+                zkgroup::groups::GroupMasterKey::new(mk),
+            )
+            .get_public_params()
+            .get_group_identifier()
+            .to_vec()
+        });
+
+        // Phase 3: Transmit edit strictly to `planned_recipients` (intersected with live group
+        // membership, matching Desktop `sendNormalMessage.preload.ts:532` so members added mid-upload
+        // never receive an edit outside its saved recipient list!), then finalize outcomes cleanly!
         let mut delivered_outcomes_all: Vec<(String, bool)> = Vec::new();
         let mut delivered_for_send_log: Option<(Vec<String>, Content)> = None;
         let mut delivery_err: Option<CoreError> = None;
@@ -7033,7 +7818,7 @@ impl SignalNet {
                 false,
                 true,
                 ContentHint::Resendable,
-                None,
+                Some(&planned_recipients),
             ))
             .await
             {
@@ -7065,7 +7850,7 @@ impl SignalNet {
                     delivered_outcomes_all
                         .first()
                         .map(|(s, _)| s.clone())
-                        .or_else(|| recipients.first().cloned())
+                        .or_else(|| planned_recipients.iter().next().cloned())
                 } else {
                     None
                 };
@@ -7091,10 +7876,11 @@ impl SignalNet {
 
         let mut mem_send_log_entry: Option<(Vec<String>, Content)> = None;
         let mut queued_sync_id: Option<String> = None;
+        let mut finalize_warn: Option<String> = None;
         let deferred_sync_bytes = deferred_sync_content.as_ref().map(|c| c.encode_to_vec());
         if let Ok(db) = self.db.lock() {
             if self.current_account_epoch() != op_epoch {
-                return Err(core_err("Account changed while editing message".into()));
+                return Ok(None);
             }
             if let Some(mut msg) = db.get_message_raw(message_id) {
                 if !db.is_message_alive_for_media(message_id, now_ms())
@@ -7103,6 +7889,8 @@ impl SignalNet {
                     self.purge_sent_content_with_db(&db, message_id);
                     return Ok(None);
                 }
+                let is_still_latest =
+                    msg.get("editMessageTimestamp").and_then(Value::as_u64) == Some(now);
                 let mut delivered_sids: Vec<String> = Vec::new();
                 let mut unid_sids: Vec<String> = Vec::new();
                 let mut delivered_set: HashSet<String> = HashSet::new();
@@ -7134,7 +7922,7 @@ impl SignalNet {
                             json!({ "status": "Failed", "updatedAt": now }),
                         );
                     } else {
-                        for sid in &recipients {
+                        for sid in &planned_recipients {
                             let norm = normalize_service_id(sid);
                             if !delivered_set.contains(&norm)
                                 && !db.is_service_id_blocked(&norm)
@@ -7152,14 +7940,11 @@ impl SignalNet {
                     }
                 }
                 if let Some(obj) = msg.as_object_mut() {
-                    obj.remove("aizuPendingEdit");
-                    obj.insert("editSynced".into(), json!(is_note_to_self && delivery_err.is_none()));
-                    obj.insert("sent_to".into(), json!(delivered_sids));
-                    obj.insert("unidentifiedDeliveries".into(), json!(unid_sids));
-                    // Preserve any fast receipts that already transitioned a recipient to Delivered/Read/Viewed
-                    if let Some(existing_states) = obj
-                        .get("sendStateByConversationId")
-                        .and_then(Value::as_object)
+                    // Preserve any fast receipts that already transitioned a recipient on THIS revision
+                    if is_still_latest
+                        && let Some(existing_states) = obj
+                            .get("sendStateByConversationId")
+                            .and_then(Value::as_object)
                     {
                         for (k, v) in existing_states {
                             if matches!(
@@ -7170,10 +7955,6 @@ impl SignalNet {
                             }
                         }
                     }
-                    obj.insert(
-                        "sendStateByConversationId".into(),
-                        Value::Object(new_send_states.clone()),
-                    );
                     if let Some(hist) = obj.get_mut("editHistory").and_then(Value::as_array_mut) {
                         for rev in hist.iter_mut() {
                             if rev.get("timestamp").and_then(Value::as_u64) == Some(now)
@@ -7183,16 +7964,35 @@ impl SignalNet {
                                     "sendStateByConversationId".into(),
                                     Value::Object(new_send_states.clone()),
                                 );
+                                robj.insert(
+                                    "editSynced".into(),
+                                    json!(is_note_to_self && delivery_err.is_none()),
+                                );
                             }
                         }
                     }
-                    if let Some(ref derr) = delivery_err {
+                    // ONLY update root status/recipients/errors when NO newer linked-device edit
+                    // superseded `now` while Phase 3 was transmitting!
+                    if is_still_latest {
+                        obj.remove("aizuPendingEdit");
                         obj.insert(
-                            "errors".into(),
-                            json!([{ "message": sanitize_user_error(&derr.to_string()) }]),
+                            "editSynced".into(),
+                            json!(is_note_to_self && delivery_err.is_none()),
                         );
-                    } else {
-                        obj.remove("errors");
+                        obj.insert("sent_to".into(), json!(delivered_sids));
+                        obj.insert("unidentifiedDeliveries".into(), json!(unid_sids));
+                        obj.insert(
+                            "sendStateByConversationId".into(),
+                            Value::Object(new_send_states),
+                        );
+                        if let Some(ref derr) = delivery_err {
+                            obj.insert(
+                                "errors".into(),
+                                json!([{ "message": sanitize_user_error(&derr.to_string()) }]),
+                            );
+                        } else {
+                            obj.remove("errors");
+                        }
                     }
                 }
                 let send_log_payload = delivered_for_send_log.take().map(|(recips, sent_content)| {
@@ -7203,7 +8003,7 @@ impl SignalNet {
                         .collect();
                     (recips, sent_content, content_bytes, recip_devices)
                 });
-                let (updated, qid) = db.in_savepoint("aizu_finalize_edit_atomic", || {
+                match db.in_savepoint("aizu_finalize_edit_atomic", || {
                     let u = db.update_message_json(message_id, &msg, false)?;
                     if let Some((_, _, ref content_bytes, ref recip_devices)) = send_log_payload {
                         db.try_store_send_log_entry(
@@ -7228,16 +8028,34 @@ impl SignalNet {
                         None
                     };
                     Ok((u, qid))
-                })?;
-                queued_sync_id = qid;
-                if let Some((recips, sent_content, _, _)) = send_log_payload {
-                    mem_send_log_entry = Some((recips, sent_content));
+                }) {
+                    Ok((updated, qid)) => {
+                        queued_sync_id = qid;
+                        if let Some((recips, sent_content, _, _)) = send_log_payload {
+                            mem_send_log_entry = Some((recips, sent_content));
+                        }
+                        self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(updated));
+                        if let Ok(c) = db.get_conversation(conversation_id, false) {
+                            self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![c]));
+                        }
+                        self.flush_early_receipts_locked(&db, op_epoch, now);
+                    }
+                    Err(e) => {
+                        // Phase 2 ALREADY committed the edit revision with `aizuPendingEdit: true`!
+                        // Never return `Err` (which would reopen Edit); immediately surface an
+                        // Error/Retryable UI state so the user can click Retry in this same session
+                        // once disk space is available (no restart needed!).
+                        let safe = sanitize_user_error(&e.to_string());
+                        log::error!("aizu_finalize_edit_atomic failed for {message_id}: {e}");
+                        let mut err_wire = pending_wire_msg.clone();
+                        err_wire.status = Some(aizu_protocol::MessageStatus::Error);
+                        err_wire.error_text = Some(format!(
+                            "Edit finalization failed ({safe}) — click Retry once disk space is available"
+                        ));
+                        self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(err_wire));
+                        finalize_warn = Some(format!("could not persist final status: {safe}"));
+                    }
                 }
-                self.emit_for_epoch(op_epoch, CoreEvent::MessageUpdated(updated));
-                if let Ok(c) = db.get_conversation(conversation_id, false) {
-                    self.emit_for_epoch(op_epoch, CoreEvent::ConversationsUpdated(vec![c]));
-                }
-                self.flush_early_receipts_locked(&db, op_epoch, now);
             } else {
                 self.purge_sent_content_with_db(&db, message_id);
             }
@@ -7283,10 +8101,10 @@ impl SignalNet {
             .await;
         }
         if let Some(err) = delivery_err {
-            // Revision IS already committed locally with failed recipients + Retry button;
-            // return `Ok(Some(warning))` so the UI points to Retry WITHOUT reopening
-            // `ComposerMode::Edit` (which would create rev 2 targeting rev 1!).
             return Ok(Some(sanitize_user_error(&err.to_string())));
+        }
+        if let Some(warn) = finalize_warn {
+            return Ok(Some(warn));
         }
         Ok(None)
     }
@@ -8961,10 +9779,22 @@ impl SignalNet {
                     .get("sendStateByConversationId")
                     .and_then(Value::as_object)
                     .is_some_and(|m| {
-                        m.values()
-                            .any(|v| v.get("status").and_then(Value::as_str) == Some("Failed"))
+                        m.values().any(|v| {
+                            matches!(
+                                v.get("status").and_then(Value::as_str),
+                                Some("Failed" | "Pending")
+                            )
+                        })
                     });
-                (has_hist && has_failed_state).then_some(ets)
+                let has_errors = msg
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let has_pending_edit = msg
+                    .get("aizuPendingEdit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (has_hist && (has_failed_state || has_errors || has_pending_edit)).then_some(ets)
             })
         };
         if let Some(edit_ts) = maybe_failed_edit_ts {
@@ -9818,7 +10648,10 @@ impl SignalNet {
                 .and_then(Value::as_object)
             {
                 for (key, entry) in map {
-                    if entry.get("status").and_then(Value::as_str) != Some("Failed") {
+                    if !matches!(
+                        entry.get("status").and_then(Value::as_str),
+                        Some("Failed" | "Pending")
+                    ) {
                         continue;
                     }
                     let sid_opt = db
@@ -9844,6 +10677,25 @@ impl SignalNet {
                         failed_sids.insert(sid);
                     } else {
                         departed_failed_keys.insert(key.clone());
+                    }
+                }
+            }
+            // Fallback for an errored/pending edit whose recipient was previously excluded from
+            // `sendStateByConversationId` (e.g. blocked when edited, then unblocked before Retry):
+            // retry all live recipients not yet recorded as delivered instead of falling back to
+            // an ordinary non-edit DataMessage!
+            let has_edit_errors = msg
+                .get("errors")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || msg
+                    .get("aizuPendingEdit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if failed_sids.is_empty() && has_edit_errors && !is_nts {
+                for sid in &live_recipients {
+                    if !all_prior_outcomes.iter().any(|(s, _)| s.eq_ignore_ascii_case(sid)) {
+                        failed_sids.insert(sid.clone());
                     }
                 }
             }
@@ -10080,27 +10932,67 @@ impl SignalNet {
                 }
                 let advance_states = |states: &mut serde_json::Map<String, Value>| {
                     for departed_key in &departed_failed_keys {
-                        if states
-                            .get(departed_key)
-                            .and_then(|v| v.get("status"))
-                            .and_then(Value::as_str)
-                            == Some("Failed")
-                        {
+                        if matches!(
+                            states
+                                .get(departed_key)
+                                .and_then(|v| v.get("status"))
+                                .and_then(Value::as_str),
+                            Some("Failed" | "Pending")
+                        ) {
                             states.remove(departed_key);
                         }
                     }
                     for (k, entry) in states.iter_mut() {
                         if let Some(eobj) = entry.as_object_mut()
-                            && eobj.get("status").and_then(Value::as_str) == Some("Failed")
-                            && (delivered_keys.contains(k) || (failed_sids.is_empty() && safe_err.is_none()))
+                            && matches!(
+                                eobj.get("status").and_then(Value::as_str),
+                                Some("Failed" | "Pending")
+                            )
                         {
-                            eobj.insert("status".into(), json!("Sent"));
-                            eobj.insert("updatedAt".into(), json!(now_after));
-                            eobj.remove("error");
+                            if delivered_keys.contains(k)
+                                || (failed_sids.is_empty() && safe_err.is_none())
+                            {
+                                eobj.insert("status".into(), json!("Sent"));
+                                eobj.insert("updatedAt".into(), json!(now_after));
+                                eobj.remove("error");
+                            } else if safe_err.is_some() {
+                                eobj.insert("status".into(), json!("Failed"));
+                                eobj.insert("updatedAt".into(), json!(now_after));
+                            }
+                        }
+                    }
+                    for (sid, _) in &delivered_outcomes {
+                        let norm = normalize_service_id(sid);
+                        let key = db
+                            .find_conversation_id_by_service_id(&norm)
+                            .unwrap_or(norm);
+                        if !states.contains_key(&key) {
+                            states.insert(
+                                key,
+                                json!({ "status": "Sent", "updatedAt": now_after }),
+                            );
+                        }
+                    }
+                    if safe_err.is_some() {
+                        for sid in &failed_sids {
+                            let norm = normalize_service_id(sid);
+                            if delivered_keys.contains(&norm) {
+                                continue;
+                            }
+                            let key = db
+                                .find_conversation_id_by_service_id(&norm)
+                                .unwrap_or(norm);
+                            if !delivered_keys.contains(&key) && !states.contains_key(&key) {
+                                states.insert(
+                                    key,
+                                    json!({ "status": "Failed", "updatedAt": now_after }),
+                                );
+                            }
                         }
                     }
                 };
                 if let Some(obj) = msg.as_object_mut() {
+                    obj.remove("aizuPendingEdit");
                     let mut sent_to: Vec<String> = obj
                         .get("sent_to")
                         .and_then(Value::as_array)
@@ -14601,6 +15493,8 @@ fn apply_edit_to_existing_message(
         obj.insert("editMessageReceivedAt".into(), json!(latest_recv));
         obj.insert("editMessageReceivedAtMs".into(), json!(latest_recv_ms));
         if is_outgoing_sync && prepended_as_latest {
+            obj.remove("aizuPendingEdit");
+            obj.remove("errors");
             obj.insert("delivered_to".into(), json!([]));
             obj.insert("delivered".into(), json!(0));
             obj.insert("read_by".into(), json!([]));
@@ -18716,5 +19610,205 @@ mod tests {
                 "unwrapped edit recipient-update transcript must also update editHistory[0]"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn round17_regression_storage_edits_blocking_and_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let hex_key = aizu_keyring::os_crypt::SecretHexKey::parse("56".repeat(32)).unwrap();
+        let our_aci = "88888888-8888-4888-8888-888888888888";
+        let alice = "11111111-1111-4111-8111-111111111111";
+        let bob = "22222222-2222-4222-8222-222222222222";
+        let kp_aci = IdentityKeyPair::generate(&mut rand::rng());
+        let creds = AccountCredentials {
+            aci: our_aci.to_owned(),
+            device_id: 2,
+            pni: None,
+            e164: Some("+15553334444".into()),
+            password: "pw".into(),
+            profile_key: None,
+            aci_identity_pub: kp_aci.public_key().serialize().to_vec(),
+            aci_identity_priv: kp_aci.private_key().serialize().to_vec(),
+            aci_registration_id: 1010,
+            pni_identity_pub: None,
+            pni_identity_priv: None,
+            pni_registration_id: None,
+            sender_certificate: None,
+        };
+        let db = SignalDb::open(dir.path(), &hex_key).unwrap();
+        db.save_account_credentials(&creds).unwrap();
+        let alice_cid = db.ensure_direct_conversation(alice, Some("Alice")).unwrap();
+        let bob_cid = db.ensure_direct_conversation(bob, Some("Bob")).unwrap();
+        // Seed a future outgoing message to test Round 17 M2 clock-backward timestamp monotonicity!
+        let future_ts = now_ms() + 120_000;
+        db.save_message(
+            &json!({
+                "id": "m-r17-future-sent",
+                "conversationId": alice_cid,
+                "type": "outgoing",
+                "body": "original hello",
+                "sent": true,
+                "sent_at": future_ts,
+                "timestamp": future_ts,
+                "received_at": future_ts,
+                "sendStateByConversationId": {
+                    &alice_cid: { "status": "Sent", "updatedTimestamp": future_ts }
+                }
+            }),
+            false,
+        )
+        .unwrap();
+        let db_arc = Arc::new(Mutex::new(db));
+        let net = SignalNet::new(Arc::clone(&db_arc), Some(creds.clone()), Arc::new(|_| {}));
+
+        // 1. Round 17 M2 + M5: `send_edit_with_mentions` allocates `edit_ts > future_ts` even when
+        //    system clock is behind `target_ts`, AND preserves rich-text `bodyRanges` + mentions!
+        let edit_mentions = vec![("Bob".to_owned(), bob.to_owned())];
+        let edit_warn = net
+            .send_edit_with_mentions(
+                &alice_cid,
+                "m-r17-future-sent",
+                "hey @Bob **bold** ||secret||",
+                &edit_mentions,
+            )
+            .await
+            .expect("edit must persist locally and return retryable warning offline")
+            .expect("offline send must surface retry warning");
+        assert!(!edit_warn.is_empty());
+        {
+            let db = db_arc.lock().unwrap();
+            let raw = db.get_message_raw("m-r17-future-sent").unwrap();
+            let edit_ts = raw["editMessageTimestamp"].as_u64().unwrap();
+            assert!(
+                edit_ts > future_ts,
+                "edit timestamp ({edit_ts}) must be strictly greater than target timestamp ({future_ts})"
+            );
+            let ranges = raw["bodyRanges"].as_array().expect("bodyRanges must be persisted on edit");
+            assert!(
+                ranges.iter().any(|r| r.get("mentionAci").and_then(Value::as_str) == Some(bob)),
+                "mentionAci must survive edit (got {ranges:?})"
+            );
+            assert!(
+                ranges.iter().any(|r| r.get("style").and_then(Value::as_i64) == Some(3)),
+                "spoiler style must survive edit (got {ranges:?})"
+            );
+            assert!(
+                raw["editHistory"][0]["bodyRanges"].as_array().is_some_and(|a| !a.is_empty()),
+                "editHistory[0] (newest revision) must also persist bodyRanges"
+            );
+        }
+
+        // 2. Round 17 H5: `send_edit` refuses editing in a blocked DM BEFORE persisting, AND
+        //    `retry_message` on an errored edit with empty `Failed` map STILL routes to edit retry
+        //    (never sending an ordinary duplicate DataMessage at the original timestamp!).
+        {
+            let db = db_arc.lock().unwrap();
+            db.set_blocked_status(&bob_cid, true).unwrap();
+            let bob_ts = now_ms();
+            db.save_message(
+                &json!({
+                    "id": "m-r17-blocked-dm",
+                    "conversationId": bob_cid,
+                    "type": "outgoing",
+                    "body": "before block",
+                    "sent": true,
+                    "sent_at": bob_ts,
+                    "timestamp": bob_ts,
+                    "received_at": bob_ts,
+                    "sendStateByConversationId": {
+                        &bob_cid: { "status": "Sent", "updatedTimestamp": bob_ts }
+                    }
+                }),
+                false,
+            )
+            .unwrap();
+        }
+        let blocked_edit_err = net
+            .send_edit(&bob_cid, "m-r17-blocked-dm", "edited while blocked")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            blocked_edit_err.contains("blocked"),
+            "editing in a blocked DM must fail before committing (got: {blocked_edit_err})"
+        );
+        {
+            let db = db_arc.lock().unwrap();
+            let raw = db.get_message_raw("m-r17-blocked-dm").unwrap();
+            assert_eq!(raw["body"].as_str(), Some("before block"));
+            assert!(raw.get("editHistory").is_none());
+        }
+        // Simulate a legacy errored edit whose `sendStateByConversationId` had NO `Failed` entry:
+        // unblocking Bob and calling `retry_message` must route to `retry_failed_edit_message`
+        // (preserving `editMessageTimestamp` and recording Bob as `Failed` offline, NOT clearing
+        // edit state or sending an ordinary message!).
+        {
+            let db = db_arc.lock().unwrap();
+            db.set_blocked_status(&bob_cid, false).unwrap();
+            let orig_ts = now_ms() + 200_000;
+            let edit_ts = orig_ts + 500;
+            db.save_message(
+                &json!({
+                    "id": "m-r17-errored-edit-no-failed-map",
+                    "conversationId": bob_cid,
+                    "type": "outgoing",
+                    "body": "new edited body",
+                    "sent": true,
+                    "sent_at": orig_ts,
+                    "timestamp": orig_ts,
+                    "received_at": orig_ts,
+                    "editMessageTimestamp": edit_ts,
+                    "errors": [{ "message": "previously blocked" }],
+                    "sendStateByConversationId": {},
+                    "editHistory": [
+                        { "body": "old body", "timestamp": orig_ts },
+                        { "body": "new edited body", "timestamp": edit_ts, "sendStateByConversationId": {} }
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+        }
+        let _ = net.retry_message("m-r17-errored-edit-no-failed-map").await;
+        {
+            let db = db_arc.lock().unwrap();
+            let raw = db.get_message_raw("m-r17-errored-edit-no-failed-map").unwrap();
+            assert_eq!(
+                raw["sendStateByConversationId"][&bob_cid]["status"].as_str(),
+                Some("Failed"),
+                "edit retry must target live DM recipient Bob and mark edit Failed offline"
+            );
+            assert!(
+                raw["editMessageTimestamp"].as_u64().is_some(),
+                "editMessageTimestamp must be preserved by edit retry"
+            );
+        }
+
+        // 3. Round 17 H6: Signal Storage Service key derivation (masterKey -> storageServiceKey ->
+        //    manifestKey / itemKey with BOTH legacy HMAC and HKDF `recordIkm`) + AES-256-GCM
+        //    encrypt/decrypt round-trip!
+        let master_key = [0x42u8; 32];
+        let ssk = SignalNet::derive_storage_service_key(&master_key);
+        let mkey = SignalNet::derive_storage_manifest_key(&ssk, 7);
+        let item_id = [0x99u8; 16];
+        let legacy_ikey = SignalNet::derive_storage_item_key(&ssk, &[], &item_id);
+        let hkdf_ikey = SignalNet::derive_storage_item_key(&ssk, &[0x11u8; 32], &item_id);
+        assert_ne!(legacy_ikey, hkdf_ikey, "recordIkm HKDF item key must differ from legacy HMAC key");
+        let plaintext = b"storage-service-contact-record-payload";
+        let blob_m = SignalNet::encrypt_storage_blob(plaintext, &mkey).unwrap();
+        assert_eq!(SignalNet::decrypt_storage_blob(&blob_m, &mkey).unwrap(), plaintext);
+        let blob_i = SignalNet::encrypt_storage_blob(plaintext, &hkdf_ikey).unwrap();
+        assert_eq!(SignalNet::decrypt_storage_blob(&blob_i, &hkdf_ikey).unwrap(), plaintext);
+        assert!(SignalNet::decrypt_storage_blob(&blob_i, &legacy_ikey).is_err());
+
+        // 4. Round 17 C4: `LocalSubmitGuard` tracks in-flight local submits and unacked failures!
+        let guard = net.acquire_local_submit_guard();
+        assert!(net.unacked_local_submit_failure().is_none());
+        let fid = guard.record_failure("disk full".into());
+        drop(guard);
+        net.wait_for_local_submits();
+        assert_eq!(net.unacked_local_submit_failure().as_deref(), Some("disk full"));
+        net.ack_failed_local_submit(fid);
+        assert!(net.unacked_local_submit_failure().is_none());
     }
 }

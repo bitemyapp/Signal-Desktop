@@ -263,6 +263,7 @@ pub enum Msg {
         account_gen: u64,
         conversation_id: String,
         submission_id: Option<String>,
+        failed_submit_id: Option<u64>,
         failed_draft: Option<SavedDraft>,
         result: Result<Option<WireMessage>, String>,
     },
@@ -272,6 +273,7 @@ pub enum Msg {
         message_id: String,
         original_body: String,
         attempted_body: String,
+        attempted_mentions: Vec<(String, String)>,
         result: Result<Option<String>, String>,
     },
     StartReply(String),
@@ -500,9 +502,14 @@ pub struct AizuState {
 
     pub composer: EditorContent,
     pub drafts: HashMap<String, SavedDraft>,
-    /// Failed edit buffers preserved per conversation (`(message_id, original_body, attempted_body)`)
-    /// so an offline or transient edit error never discards the user's replacement text!
-    pub pending_failed_edits: HashMap<String, (String, String, String)>,
+    /// Superseded `aizu_pending_submissions.id` rows whose atomic restore-to-draft failed (e.g.
+    /// disk full), cleared inside the next successful draft write or resubmit savepoint so a
+    /// resend can NEVER resurrect an older caption!
+    pub stale_submission_ids: HashMap<String, Vec<String>>,
+    /// Failed edit buffers preserved per conversation
+    /// (`(message_id, original_body, attempted_body, attempted_mentions)`)
+    /// so an offline or transient edit error never discards the user's replacement text or mentions!
+    pub pending_failed_edits: HashMap<String, (String, String, String, Vec<(String, String)>)>,
     pub active_mentions: Vec<(String, String)>,
     pub revealed_spoilers: HashSet<String>,
     pub voice_recording: VoiceRecordingState,
@@ -569,6 +576,7 @@ impl AizuState {
             in_chat_results: Vec::new(),
             composer: EditorContent::new(""),
             drafts: HashMap::new(),
+            stale_submission_ids: HashMap::new(),
             pending_failed_edits: HashMap::new(),
             active_mentions: Vec::new(),
             revealed_spoilers: HashSet::new(),

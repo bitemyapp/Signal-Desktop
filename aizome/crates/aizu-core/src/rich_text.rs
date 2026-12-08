@@ -1,6 +1,7 @@
 //! Pure-Rust Signal rich text (`BodyRange` formatting + `@mention` U+FFFC UTF-16 offsets)
 //! and `SyncMessage::Contacts` length-delimited stream parser.
 
+use aizu_protocol::{BodyRangeKind, WireBodyRange};
 use prost::Message as _;
 use serde_json::{Value, json};
 
@@ -292,6 +293,142 @@ pub fn encode_outbound_rich_text(
     (out, ranges, db_json)
 }
 
+/// Reconstruct editable inline-markdown + `@DisplayName` composer text and `(display_name, aci)`
+/// mention mappings from a message's stored `body` + UTF-16 `body_ranges` so editing a single word
+/// preserves untouched `@mentions` and inline formatting (`**bold**`, `*italic*`, `~~strike~~`,
+/// `||spoiler||`, `` `code` ``) across the revision!
+pub fn decode_rich_text_for_editing(
+    body: &str,
+    ranges: &[WireBodyRange],
+) -> (String, Vec<(String, String)>) {
+    if ranges.is_empty() {
+        return (body.to_owned(), Vec::new());
+    }
+    let mut mention_at_u16: std::collections::HashMap<u32, (String, String)> =
+        std::collections::HashMap::new();
+    let mut mentions_out: Vec<(String, String)> = Vec::new();
+    let mut style_spans: Vec<(u32, u32, &'static str)> = Vec::new();
+    let total_u16 = body.encode_utf16().count() as u32;
+
+    for r in ranges {
+        let start = r.start;
+        let end = start.saturating_add(r.length);
+        if r.length == 0 || start >= total_u16 || end > total_u16 {
+            continue;
+        }
+        match r.kind {
+            BodyRangeKind::Mention => {
+                if let Some(ref aci) = r.mention_aci
+                    && !aci.is_empty()
+                {
+                    let raw_name = r
+                        .mention_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(aci.as_str());
+                    let display = raw_name.trim_start_matches('@').to_owned();
+                    let aci_low = aci.to_lowercase();
+                    if !mentions_out
+                        .iter()
+                        .any(|(n, a)| n == &display && a.eq_ignore_ascii_case(&aci_low))
+                    {
+                        mentions_out.push((display.clone(), aci_low.clone()));
+                    }
+                    mention_at_u16.insert(start, (display, aci_low));
+                }
+            }
+            BodyRangeKind::Bold => style_spans.push((start, end, "**")),
+            BodyRangeKind::Italic => style_spans.push((start, end, "*")),
+            BodyRangeKind::Spoiler => style_spans.push((start, end, "||")),
+            BodyRangeKind::Strikethrough => style_spans.push((start, end, "~~")),
+            BodyRangeKind::Monospace => style_spans.push((start, end, "`")),
+        }
+    }
+
+    // Keep non-overlapping outer style spans in ascending start order (matching `encode_outbound_rich_text`,
+    // which parses non-nested style spans around plain text & mentions), and move any leading or
+    // trailing whitespace outside non-monospace delimiters so `encode_outbound_rich_text` always
+    // re-parses spans authored by Signal-Desktop/iOS/Android!
+    let mut u16_chars: Vec<(u32, u32, char)> = Vec::new();
+    {
+        let mut pos = 0u32;
+        for ch in body.chars() {
+            let len = ch.len_utf16() as u32;
+            u16_chars.push((pos, pos + len, ch));
+            pos += len;
+        }
+    }
+    for sp in &mut style_spans {
+        if sp.2 == "`" {
+            continue;
+        }
+        while let Some(&(_, next_pos, ch)) = u16_chars.iter().find(|&&(s, _, _)| s == sp.0) {
+            if sp.0 < sp.1 && ch.is_whitespace() {
+                sp.0 = next_pos;
+            } else {
+                break;
+            }
+        }
+        while let Some(&(prev_pos, _, ch)) = u16_chars.iter().find(|&&(_, e, _)| e == sp.1) {
+            if sp.0 < sp.1 && ch.is_whitespace() {
+                sp.1 = prev_pos;
+            } else {
+                break;
+            }
+        }
+    }
+    style_spans.retain(|sp| sp.0 < sp.1);
+    style_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut clean_styles: Vec<(u32, u32, &'static str)> = Vec::new();
+    for sp in style_spans {
+        if clean_styles.last().is_none_or(|prev| sp.0 >= prev.1) {
+            clean_styles.push(sp);
+        }
+    }
+
+    let mut out = String::with_capacity(body.len() + clean_styles.len() * 4);
+    let mut u16_pos = 0u32;
+    let mut style_idx = 0usize;
+    let mut active_close: Option<(u32, &'static str)> = None;
+
+    for ch in body.chars() {
+        if let Some((end_u16, delim)) = active_close
+            && u16_pos >= end_u16
+        {
+            out.push_str(delim);
+            active_close = None;
+        }
+        while active_close.is_none() && style_idx < clean_styles.len() {
+            let (s, e, delim) = clean_styles[style_idx];
+            if s == u16_pos {
+                out.push_str(delim);
+                active_close = Some((e, delim));
+                style_idx += 1;
+                break;
+            } else if s < u16_pos {
+                style_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if ch == MENTION_PLACEHOLDER
+            && let Some((display, _)) = mention_at_u16.get(&u16_pos)
+        {
+            out.push('@');
+            out.push_str(display);
+        } else {
+            out.push(ch);
+        }
+        u16_pos += ch.len_utf16() as u32;
+    }
+    if let Some((_, delim)) = active_close {
+        out.push_str(delim);
+    }
+
+    (out, mentions_out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +534,56 @@ mod tests {
         assert_eq!(parsed[0].avatar_bytes.as_deref(), Some(&[0xFF, 0xD8, 0xFF, 0xE0][..]));
         assert_eq!(parsed[1].details.name.as_deref(), Some("Bob"));
         assert!(parsed[1].avatar_bytes.is_none());
+    }
+
+    #[test]
+    fn decode_rich_text_for_editing_roundtrips_mentions_and_styles() {
+        let alice_aci = "11111111-1111-4111-8111-111111111111";
+        let mentions = vec![("Alice Smith".to_owned(), alice_aci.to_owned())];
+        let (wire_body, proto_ranges, _) =
+            encode_outbound_rich_text("Hello @Alice Smith check ||secret|| and **bold**!", &mentions);
+        let wire_ranges: Vec<WireBodyRange> = proto_ranges
+            .iter()
+            .filter_map(|r| {
+                let start = r.start?;
+                let length = r.length?;
+                match r.associated_value.as_ref()? {
+                    signalservice::body_range::AssociatedValue::MentionAci(aci) => {
+                        Some(WireBodyRange {
+                            start,
+                            length,
+                            kind: BodyRangeKind::Mention,
+                            mention_aci: Some(aci.clone()),
+                            mention_name: Some("Alice Smith".into()),
+                        })
+                    }
+                    signalservice::body_range::AssociatedValue::Style(s) => {
+                        let kind = match s {
+                            1 => BodyRangeKind::Bold,
+                            2 => BodyRangeKind::Italic,
+                            3 => BodyRangeKind::Spoiler,
+                            4 => BodyRangeKind::Strikethrough,
+                            5 => BodyRangeKind::Monospace,
+                            _ => return None,
+                        };
+                        Some(WireBodyRange {
+                            start,
+                            length,
+                            kind,
+                            mention_aci: None,
+                            mention_name: None,
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let (editable, edit_mentions) = decode_rich_text_for_editing(&wire_body, &wire_ranges);
+        assert_eq!(editable, "Hello @Alice Smith check ||secret|| and **bold**!");
+        assert_eq!(edit_mentions, vec![("Alice Smith".to_owned(), alice_aci.to_owned())]);
+        let edited = editable.replace("Hello", "Hi");
+        let (re_body, re_ranges, _) = encode_outbound_rich_text(&edited, &edit_mentions);
+        assert!(re_body.contains(MENTION_PLACEHOLDER));
+        assert_eq!(re_ranges.len(), 3);
     }
 }

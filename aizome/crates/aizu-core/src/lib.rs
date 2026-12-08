@@ -295,8 +295,29 @@ impl NativeCore {
         )
     }
 
+    pub fn acquire_local_submit_guard(&self) -> Result<net::LocalSubmitGuard, CoreError> {
+        Ok(self.net()?.acquire_local_submit_guard())
+    }
+
+    pub fn ack_failed_local_submit(&self, id: u64) {
+        if let Ok(net) = self.net() {
+            net.ack_failed_local_submit(id);
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.voice_notes.is_shutting_down()))
+            .unwrap_or(true)
+    }
+
+    /// Pass 1 (100% local disk + SQLCipher, ZERO network I/O): stage attachments into
+    /// `attachments.noindex` and commit the outgoing `messages` row + delete `submission_id` &
+    /// `draft_voice_note_id` atomically so clean close never loses submitted clipboard images!
     #[allow(clippy::too_many_arguments)]
-    pub fn send_message_with_options_for_epoch(
+    pub fn persist_message_locally_for_epoch(
         &self,
         op_epoch: u64,
         conversation_id: &str,
@@ -305,7 +326,7 @@ impl NativeCore {
         attachments: &[ComposerAttachment],
         mentions: &[(String, String)],
         submission_id: Option<&str>,
-    ) -> Result<Option<WireMessage>, CoreError> {
+    ) -> Result<net::PersistedOutgoingMessage, CoreError> {
         let (net, db_arc, temp_dir) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
             let sess = g.as_ref().ok_or(CoreError::Disconnected)?;
@@ -384,7 +405,7 @@ impl NativeCore {
         let mentions = mentions.to_vec();
         let sub_id = submission_id.map(ToOwned::to_owned);
         let res = self.rt.block_on(async move {
-            net.send_text_message_with_options(
+            net.persist_outgoing_message_locally(
                 &cid,
                 &body,
                 quote.as_deref(),
@@ -404,16 +425,49 @@ impl NativeCore {
         res
     }
 
+    /// Pass 2 (network I/O): upload locally persisted attachments to CDN & send over WebSocket.
+    pub fn transmit_persisted_message(
+        &self,
+        persisted: net::PersistedOutgoingMessage,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let net = self.net()?;
+        self.rt
+            .block_on(async move { net.transmit_persisted_outgoing_message(persisted).await })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_message_with_options_for_epoch(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        body: &str,
+        quote_message_id: Option<&str>,
+        attachments: &[ComposerAttachment],
+        mentions: &[(String, String)],
+        submission_id: Option<&str>,
+    ) -> Result<Option<WireMessage>, CoreError> {
+        let persisted = self.persist_message_locally_for_epoch(
+            op_epoch,
+            conversation_id,
+            body,
+            quote_message_id,
+            attachments,
+            mentions,
+            submission_id,
+        )?;
+        self.transmit_persisted_message(persisted)
+    }
+
     /// Durably record an isolated per-submission caption in `aizu_pending_submissions` (and
-    /// optionally clear `conversations.json["draft"]`) in ONE atomic SQLCipher savepoint BEFORE
-    /// spawning an outgoing send worker. Multiple concurrent submissions in the same chat each
-    /// hold their own independent row so neither clobbers the other or races with newly typed text!
-    pub fn begin_submission_draft(
+    /// optionally clear `conversations.json["draft"]` + delete any `stale_submission_ids` from
+    /// prior failed restores) in ONE atomic SQLCipher savepoint BEFORE clearing the composer!
+    pub fn begin_submission_draft_with_stale(
         &self,
         op_epoch: u64,
         conversation_id: &str,
         body: &str,
         clear_convo_draft: bool,
+        stale_submission_ids: &[String],
     ) -> Result<Option<String>, CoreError> {
         let (db_arc, net) = {
             let g = self.session.lock().map_err(|_| core_err("session poisoned".into()))?;
@@ -424,7 +478,39 @@ impl NativeCore {
         if net.current_account_epoch() != op_epoch {
             return Err(core_err("Account changed before recording submission draft".into()));
         }
-        db.begin_submission_draft(conversation_id, body, clear_convo_draft)
+        db.begin_submission_draft_with_stale(
+            conversation_id,
+            body,
+            clear_convo_draft,
+            stale_submission_ids,
+        )
+    }
+
+    pub fn begin_submission_draft(
+        &self,
+        op_epoch: u64,
+        conversation_id: &str,
+        body: &str,
+        clear_convo_draft: bool,
+    ) -> Result<Option<String>, CoreError> {
+        self.begin_submission_draft_with_stale(op_epoch, conversation_id, body, clear_convo_draft, &[])
+    }
+
+    /// Atomically persist `draft_text` into `conversations.json["draft"]` AND delete all
+    /// `submission_ids` from `aizu_pending_submissions` in ONE SQLCipher savepoint!
+    pub fn set_conversation_draft_and_delete_submissions(
+        &self,
+        conversation_id: &str,
+        draft_text: &str,
+        submission_ids: &[String],
+    ) -> Result<Option<u64>, CoreError> {
+        self.with_db(|db| {
+            db.set_conversation_draft_and_delete_submissions(
+                conversation_id,
+                draft_text,
+                submission_ids,
+            )
+        })
     }
 
     pub fn delete_pending_submission(&self, submission_id: &str) {
@@ -661,6 +747,19 @@ impl NativeCore {
             EncodedVoiceNote::Complete { ogg_bytes, duration_ms, .. } => (ogg_bytes, duration_ms),
             EncodedVoiceNote::Interrupted { ogg_bytes, duration_ms, error, .. } => {
                 let draft_res = persist_durable_draft(&ogg_bytes, duration_ms);
+                if let Err(ref db_err) = draft_res
+                    && net.current_account_epoch() == op_epoch
+                {
+                    let uid = vn.allocate_recording_id();
+                    vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
+                        id: uid,
+                        op_epoch,
+                        conversation_id: cid.clone(),
+                        duration_ms,
+                        ogg_bytes,
+                        last_error: db_err.clone(),
+                    });
+                }
                 drop(finish_guard);
                 let (msg, draft) = match draft_res {
                     Ok(d) => (
@@ -680,30 +779,51 @@ impl NativeCore {
             }
         };
 
-        // Durably persist into `aizu_draft_voice_notes` FIRST while the shutdown guard keeps the
-        // account epoch & SQLCipher handle open, THEN release `finish_guard`!
-        let durable_draft_res = persist_durable_draft(&ogg_bytes, duration_ms);
-        drop(finish_guard);
-
-        // If the app is closing cleanly, ONLY succeed when the durable SQLCipher draft row actually
-        // committed; surface any persistence error (e.g. disk full) instead of silently succeeding!
-        if vn.is_shutting_down() {
-            return match durable_draft_res {
-                Ok(_) => Ok(None),
-                Err(e) => {
-                    log::error!("Failed to persist voice note draft during clean shutdown: {e}");
-                    Err((format!("Failed to persist voice note during shutdown: {e}"), None))
+        // Durably persist into `aizu_draft_voice_notes` FIRST while `finish_guard` keeps the
+        // account epoch & SQLCipher handle open! If persistence fails (e.g. full disk), retain the
+        // encoded Ogg bytes in `vn.unsaved_recordings` BEFORE releasing `finish_guard` and stop
+        // immediately so `prepare_clean_shutdown` vetoes closing (and retries saving once disk
+        // space is freed) without racing a duplicate send attempt!
+        let durable_draft = match persist_durable_draft(&ogg_bytes, duration_ms) {
+            Ok(d) => {
+                drop(finish_guard);
+                d
+            }
+            Err(db_err) => {
+                if net.current_account_epoch() == op_epoch {
+                    let uid = vn.allocate_recording_id();
+                    vn.retain_unsaved_recording(crate::voice_note::UnsavedVoiceRecording {
+                        id: uid,
+                        op_epoch,
+                        conversation_id: cid.clone(),
+                        duration_ms,
+                        ogg_bytes,
+                        last_error: db_err.clone(),
+                    });
                 }
-            };
+                drop(finish_guard);
+                log::error!("Failed to persist voice note draft before send: {db_err}");
+                return Err((
+                    format!(
+                        "Unable to save voice note ({db_err}) — recording retained in memory; free disk space before closing."
+                    ),
+                    None,
+                ));
+            }
+        };
+
+        // If the app is closing cleanly, the voice note is now durably persisted in SQLCipher and
+        // will automatically recover into the composer on next launch!
+        if vn.is_shutting_down() {
+            return Ok(None);
         }
-        let durable_draft = durable_draft_res.ok();
 
         // Write temporary plaintext Ogg under `db_arc.lock()` fenced on `op_epoch` so an account
         // switch cannot recreate Account A media after wipe, then unlink unconditionally below.
         let ogg_path = {
             let _db_guard = db_arc
                 .lock()
-                .map_err(|_| ("db poisoned during voice note staging".to_owned(), durable_draft.clone()))?;
+                .map_err(|_| ("db poisoned during voice note staging".to_owned(), Some(durable_draft.clone())))?;
             if net.current_account_epoch() != op_epoch {
                 return Err(("Account switched during voice note encoding".into(), None));
             }
@@ -715,7 +835,7 @@ impl NativeCore {
             ));
             if let Err(e) = fs::write(&p, &ogg_bytes) {
                 let _ = fs::remove_file(&p);
-                return Err((format!("write voice note: {e}"), durable_draft));
+                return Err((format!("write voice note: {e}"), Some(durable_draft)));
             }
             p
         };
@@ -726,7 +846,7 @@ impl NativeCore {
             content_type: Some("audio/ogg; codecs=opus".into()),
             is_voice_note: true,
             voice_duration_ms: Some(duration_ms),
-            draft_voice_note_id: durable_draft.as_ref().map(|d| d.id.clone()),
+            draft_voice_note_id: Some(durable_draft.id.clone()),
         };
         let cid_send = cid.clone();
         let net_for_send = Arc::clone(&net);
@@ -750,11 +870,7 @@ impl NativeCore {
         match res {
             Ok(w) => Ok(w),
             Err(e) => {
-                let draft = if net.current_account_epoch() == op_epoch {
-                    durable_draft.or_else(|| persist_durable_draft(&ogg_bytes, duration_ms).ok())
-                } else {
-                    None
-                };
+                let draft = (net.current_account_epoch() == op_epoch).then_some(durable_draft);
                 Err((e.to_string(), draft))
             }
         }
@@ -823,11 +939,23 @@ impl NativeCore {
         message_id: &str,
         body: &str,
     ) -> Result<Option<String>, CoreError> {
+        self.edit_message_with_mentions(conversation_id, message_id, body, &[])
+    }
+
+    pub fn edit_message_with_mentions(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        body: &str,
+        mentions: &[(String, String)],
+    ) -> Result<Option<String>, CoreError> {
         let net = self.net()?;
         let cid = conversation_id.to_owned();
         let mid = message_id.to_owned();
         let body = body.to_owned();
-        self.rt.block_on(async move { net.send_edit(&cid, &mid, &body).await })
+        let mentions = mentions.to_vec();
+        self.rt
+            .block_on(async move { net.send_edit_with_mentions(&cid, &mid, &body, &mentions).await })
     }
 
     pub fn delete_message(&self, message_id: &str, for_everyone: bool) -> Result<(), CoreError> {
@@ -1429,13 +1557,49 @@ impl NativeCore {
         })
     }
 
-    /// Clean, fast (< 150ms worst-case, < 20ms typical) shutdown: disconnects WebSocket and checkpoints SQLCipher WAL.
-    pub fn shutdown(&self) {
+    /// Phase 1 of clean window close: wait for all in-flight voice-note encodings AND local
+    /// outgoing submission staging (`attachments.noindex` + `save_message`) to finish, and verify
+    /// every voice note committed durably to SQLCipher! Returns `Err(reason)` (canceling shutdown
+    /// so the UI can veto closing and let the user free disk space!) if any voice note could not
+    /// be persisted, and NEVER tears down `net` or closes SQLCipher until `finish_shutdown()` runs!
+    pub fn prepare_clean_shutdown(&self) -> Result<(), String> {
+        let (vn, net, db_arc) = {
+            let g = self.session.lock().map_err(|_| "session poisoned".to_owned())?;
+            let Some(sess) = g.as_ref() else {
+                return Ok(());
+            };
+            (
+                Arc::clone(&sess.voice_notes),
+                Arc::clone(&sess.net),
+                Arc::clone(&sess.db),
+            )
+        };
+        vn.begin_shutdown_and_wait();
+        net.wait_for_local_submits();
+        let flush_res = {
+            let cur_epoch = net.current_account_epoch();
+            match db_arc.lock() {
+                Ok(db) => vn.flush_unsaved_recordings(&db, cur_epoch),
+                Err(_) => Err("database mutex poisoned".into()),
+            }
+        };
+        if let Err(e) = flush_res {
+            vn.cancel_shutdown();
+            return Err(e);
+        }
+        if let Some(local_err) = net.unacked_local_submit_failure() {
+            vn.cancel_shutdown();
+            return Err(format!("pending message could not be saved locally: {local_err}"));
+        }
+        Ok(())
+    }
+
+    /// Phase 2 of clean window close (call ONLY after `prepare_clean_shutdown()` returned `Ok(())`
+    /// and any temporary clipboard attachments have been cleaned up): stops WebSocket/runtime and
+    /// cleanly checkpoints SQLCipher WAL.
+    pub fn finish_shutdown(&self) {
         let sess = self.session.lock().ok().and_then(|mut g| g.take());
         if let Some(sess) = sess {
-            // Wait for any already-submitted voice note to finish Opus encoding and commit its
-            // durable `aizu_draft_voice_notes` row BEFORE `net.stop()` tears down the epoch/DB!
-            sess.voice_notes.begin_shutdown_and_wait();
             self.rt.block_on(async {
                 sess.net.stop().await;
             });
@@ -1444,6 +1608,13 @@ impl NativeCore {
             }
             drop(sess);
         }
+    }
+
+    /// Clean, fast (< 150ms worst-case, < 20ms typical) shutdown: waits for in-flight local
+    /// voice/submit durability, disconnects WebSocket, and checkpoints SQLCipher WAL.
+    pub fn shutdown(&self) {
+        let _ = self.prepare_clean_shutdown();
+        self.finish_shutdown();
     }
 }
 

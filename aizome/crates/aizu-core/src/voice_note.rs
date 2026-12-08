@@ -411,6 +411,18 @@ impl Drop for ActivePlayback {
     }
 }
 
+/// Encoded voice note retained in memory when SQLCipher draft persistence fails during clean
+/// shutdown (e.g. full disk), so closing is vetoed until disk space is freed and the next close
+/// attempt commits it durably into `aizu_draft_voice_notes`!
+pub struct UnsavedVoiceRecording {
+    pub id: u64,
+    pub op_epoch: u64,
+    pub conversation_id: String,
+    pub duration_ms: u64,
+    pub ogg_bytes: Vec<u8>,
+    pub last_error: String,
+}
+
 /// Manages voice-note recording and inline playback over PipeWire.
 pub struct VoiceNoteManager {
     on_event: EventCb,
@@ -431,6 +443,7 @@ pub struct VoiceNoteManager {
     live_epoch: Mutex<Option<Arc<AtomicU64>>>,
     shutting_down: Arc<AtomicBool>,
     in_flight_finishes: Arc<(Mutex<usize>, Condvar)>,
+    unsaved_recordings: Mutex<Vec<UnsavedVoiceRecording>>,
 }
 
 impl VoiceNoteManager {
@@ -449,11 +462,76 @@ impl VoiceNoteManager {
             live_epoch: Mutex::new(None),
             shutting_down: Arc::new(AtomicBool::new(false)),
             in_flight_finishes: Arc::new((Mutex::new(0), Condvar::new())),
+            unsaved_recordings: Mutex::new(Vec::new()),
         }
     }
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn cancel_shutdown(&self) {
+        self.shutting_down.store(false, Ordering::Release);
+    }
+
+    /// Retain an encoded voice note in memory if SQLCipher draft persistence failed (e.g. full
+    /// disk) BEFORE dropping `VoiceFinishGuard`, so `prepare_clean_shutdown` vetoes closing and
+    /// retries saving it once disk space is freed!
+    pub fn retain_unsaved_recording(&self, rec: UnsavedVoiceRecording) {
+        if let Ok(mut list) = self.unsaved_recordings.lock() {
+            list.push(rec);
+        }
+    }
+
+    /// Attempt to flush all retained unsaved recordings into `aizu_draft_voice_notes` for the
+    /// current account epoch. Returns `Ok(())` when every recording is durably persisted (or
+    /// belonged to a superseded account epoch), or `Err(msg)` while retaining any still-unsaved
+    /// recordings in memory!
+    pub fn flush_unsaved_recordings(
+        &self,
+        db: &crate::db::SignalDb,
+        current_epoch: u64,
+    ) -> Result<Vec<aizu_protocol::WireDraftVoiceNote>, String> {
+        let mut pending = match self.unsaved_recordings.lock() {
+            Ok(mut g) => std::mem::take(&mut *g),
+            Err(_) => return Err("unsaved voice-note queue poisoned".into()),
+        };
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner = db.our_aci();
+        let mut saved = Vec::new();
+        let mut still_failed = Vec::new();
+        let mut first_err: Option<String> = None;
+        for mut item in pending.drain(..) {
+            if item.op_epoch != current_epoch {
+                continue;
+            }
+            let res = match owner.as_deref() {
+                Some(aci) => db
+                    .save_draft_voice_note(aci, &item.conversation_id, item.duration_ms, &item.ogg_bytes)
+                    .map_err(|e| e.to_string()),
+                None => Err("Not linked (missing local ACI)".into()),
+            };
+            match res {
+                Ok(w) => saved.push(w),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.clone());
+                    }
+                    item.last_error = e;
+                    still_failed.push(item);
+                }
+            }
+        }
+        if !still_failed.is_empty() {
+            if let Ok(mut g) = self.unsaved_recordings.lock() {
+                still_failed.append(&mut *g);
+                *g = still_failed;
+            }
+            return Err(first_err.unwrap_or_else(|| "Failed to save voice note draft".into()));
+        }
+        Ok(saved)
     }
 
     /// Begin clean application shutdown: reject new recordings, stop any active un-submitted
@@ -517,6 +595,9 @@ impl VoiceNoteManager {
     /// writes from older accounts or relink prep windows) and cancel/stop any active recording and playback.
     pub fn invalidate_epoch_and_stop(&self, min_epoch: u64) {
         self.min_account_epoch.fetch_max(min_epoch, Ordering::AcqRel);
+        if let Ok(mut list) = self.unsaved_recordings.lock() {
+            list.retain(|r| r.op_epoch >= min_epoch);
+        }
         self.cancel_recording();
         self.stop_playback();
     }

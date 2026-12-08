@@ -93,7 +93,7 @@ impl AizuApp {
 
         // Persist any unsaved composer/stowed drafts into the outgoing profile BEFORE shutting down
         // its core so switching profiles directly never drops the user's latest draft edits!
-        self.persist_active_draft_before_exit();
+        let _ = self.persist_active_draft_before_exit();
         // Bump `core_gen` BEFORE shutting down the old core so ANY late `CoreEvent` emitted by
         // the old `NativeCore` across a network await is unconditionally discarded!
         self.state.core_gen = self.state.core_gen.wrapping_add(1);
@@ -287,11 +287,16 @@ impl AizuApp {
         self.paste_temp_dir = None;
     }
 
-    /// Persist a conversation's normalized draft text to SQLCipher synchronously when it changed.
-    /// ONLY updates cached `c.draft` / `c.draft_timestamp` when SQLCipher actually commits (`Ok`),
-    /// returning `true` when already in sync or persisted and `false` on SQLCipher failure (so
-    /// callers retain dirty drafts for retry on clean exit instead of treating disk-full as success!).
-    fn persist_conversation_draft_text(&mut self, cid: &str, raw_text: &str) -> bool {
+    /// Persist a conversation's normalized draft text to SQLCipher synchronously AND atomically
+    /// delete any `extra_sub_ids` + previously failed `stale_submission_ids` for `cid` inside ONE
+    /// SQLCipher savepoint (eliminating any crash duplication window between restore and delete!).
+    /// ONLY updates cached `c.draft` / `c.draft_timestamp` on SQLCipher `Ok`.
+    fn persist_conversation_draft_text_with_subs(
+        &mut self,
+        cid: &str,
+        raw_text: &str,
+        extra_sub_ids: &[String],
+    ) -> bool {
         if self.state.options.demo {
             return true;
         }
@@ -310,11 +315,28 @@ impl AizuApp {
             .find(|c| c.id == cid)
             .and_then(|c| c.draft.as_deref())
             .unwrap_or("");
-        if normalized == prev {
+        let mut all_sub_ids: Vec<String> = self
+            .state
+            .stale_submission_ids
+            .get(cid)
+            .cloned()
+            .unwrap_or_default();
+        for sid in extra_sub_ids {
+            if !sid.is_empty() && !all_sub_ids.iter().any(|x| x == sid) {
+                all_sub_ids.push(sid.clone());
+            }
+        }
+        if normalized == prev && all_sub_ids.is_empty() {
             return true;
         }
-        match core.set_conversation_draft_silent(cid, normalized) {
+        let res = if all_sub_ids.is_empty() {
+            core.set_conversation_draft_silent(cid, normalized)
+        } else {
+            core.set_conversation_draft_and_delete_submissions(cid, normalized, &all_sub_ids)
+        };
+        match res {
             Ok(updated_ts) => {
+                self.state.stale_submission_ids.remove(cid);
                 if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
                     c.draft = (!normalized.is_empty()).then_some(normalized.to_owned());
                     c.draft_timestamp = if normalized.is_empty() { None } else { updated_ts };
@@ -322,10 +344,19 @@ impl AizuApp {
                 true
             }
             Err(e) => {
+                if !all_sub_ids.is_empty() {
+                    self.state
+                        .stale_submission_ids
+                        .insert(cid.to_owned(), all_sub_ids);
+                }
                 log::warn!("persist_conversation_draft_text({cid}) failed: {e}");
                 false
             }
         }
+    }
+
+    fn persist_conversation_draft_text(&mut self, cid: &str, raw_text: &str) -> bool {
+        self.persist_conversation_draft_text_with_subs(cid, raw_text, &[])
     }
 
     /// Match Signal-Desktop `Attachment.std.ts:807-850` + `net.rs::mime_for_path`:
@@ -395,10 +426,12 @@ impl AizuApp {
     /// drafts in `self.state.drafts` to SQLCipher synchronously before exit or relinking (never
     /// persisting `ComposerMode::Edit`, and NEVER letting attachment-only recovery entries such as
     /// boot-restored voice notes overwrite an existing SQLCipher text draft with `""`!).
-    fn persist_active_draft_before_exit(&mut self) {
+    /// Returns `true` ONLY when EVERY touched draft committed cleanly to SQLCipher!
+    fn persist_active_draft_before_exit(&mut self) -> bool {
         if self.state.options.demo || self.state.core.is_none() {
-            return;
+            return true;
         }
+        let mut all_ok = true;
         if let Some(cid) = self.state.active_conversation_id.clone() {
             if matches!(self.state.composer_mode, ComposerMode::Edit { .. }) {
                 if let Some(stowed_text) = self
@@ -408,11 +441,15 @@ impl AizuApp {
                     .filter(|d| d.text_touched)
                     .map(|d| d.text.clone())
                 {
-                    self.persist_conversation_draft_text(&cid, &stowed_text);
+                    if !self.persist_conversation_draft_text(&cid, &stowed_text) {
+                        all_ok = false;
+                    }
                 }
             } else {
                 let draft_text = self.state.composer.text();
-                self.persist_conversation_draft_text(&cid, &draft_text);
+                if !self.persist_conversation_draft_text(&cid, &draft_text) {
+                    all_ok = false;
+                }
             }
         }
         let inactive_touched: Vec<(String, String)> = self
@@ -426,8 +463,70 @@ impl AizuApp {
             .map(|(cid, d)| (cid.clone(), d.text.clone()))
             .collect();
         for (cid, text) in inactive_touched {
-            self.persist_conversation_draft_text(&cid, &text);
+            if !self.persist_conversation_draft_text(&cid, &text) {
+                all_ok = false;
+            }
         }
+        // Flush any remaining conversations that still carry uncleaned `stale_submission_ids` from
+        // an earlier failed restore so their pending rows are atomically reconciled before exit!
+        let remaining_stale_cids: Vec<String> = self
+            .state
+            .stale_submission_ids
+            .keys()
+            .cloned()
+            .collect();
+        for cid in remaining_stale_cids {
+            let text = self
+                .state
+                .drafts
+                .get(&cid)
+                .map(|d| d.text.clone())
+                .or_else(|| {
+                    self.state
+                        .conversations
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .and_then(|c| c.draft.clone())
+                })
+                .unwrap_or_default();
+            if !self.persist_conversation_draft_text(&cid, &text) {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    /// Cleanly flush all drafts, wait for in-flight voice-note encodings & local attachment staging
+    /// BEFORE deleting clipboard temp files, and veto closing with an explicit error banner if any
+    /// draft or voice note failed to persist (e.g. disk full)!
+    fn try_clean_shutdown(&mut self, cx: &mut Cx<Msg>) -> bool {
+        if !self.persist_active_draft_before_exit() {
+            self.state.status_banner = Some((
+                "Unable to save unsent drafts before closing (disk full?) — free disk space and try closing again."
+                    .into(),
+                true,
+            ));
+            return false;
+        }
+        if let Some(core) = self.state.core.as_ref()
+            && let Err(e) = core.prepare_clean_shutdown()
+        {
+            self.state.status_banner = Some((
+                format!(
+                    "Unable to save pending voice note before closing ({e}) — free disk space and try closing again."
+                ),
+                true,
+            ));
+            return false;
+        }
+        // Only clean up clipboard temp attachments AFTER `prepare_clean_shutdown()` verified all
+        // in-flight local submit workers have already staged their files into `attachments.noindex`!
+        self.cleanup_all_temp_attachments();
+        if let Some(core) = self.state.core.take() {
+            core.finish_shutdown();
+        }
+        cx.quit();
+        true
     }
 
     /// Stow the current non-edit draft for the active conversation before switching into `Edit` mode.
@@ -485,6 +584,7 @@ impl AizuApp {
         self.state.loading_older = false;
         self.state.composer = EditorContent::new("");
         self.state.drafts.clear();
+        self.state.stale_submission_ids.clear();
         self.state.pending_failed_edits.clear();
         self.state.composer_mode = ComposerMode::Normal;
         self.state.active_mentions.clear();
@@ -593,10 +693,13 @@ impl AizuApp {
         self.state.group_rename_draft = None;
         self.state.staged_attachments = next_draft.attachments;
         self.state.emoji_popover_open = false;
-        if let Some((mid, orig_body, attempted_body)) = self.state.pending_failed_edits.remove(&id) {
+        if let Some((mid, orig_body, attempted_body, attempted_mentions)) =
+            self.state.pending_failed_edits.remove(&id)
+        {
             self.stow_active_draft_before_edit();
             self.state.composer_mode = ComposerMode::Edit { message_id: mid, original_body: orig_body };
             self.state.composer = EditorContent::new(&attempted_body);
+            self.state.active_mentions = attempted_mentions;
         }
         self.state.unseen_while_scrolled_up = 0;
         self.state.snap_bottom_token += 1;
@@ -874,13 +977,7 @@ impl Program for AizuApp {
     }
 
     fn close_requested(&mut self, _window: WindowKey, cx: &mut Cx<Msg>) -> bool {
-        self.persist_active_draft_before_exit();
-        self.cleanup_all_temp_attachments();
-        if let Some(core) = self.state.core.take() {
-            core.shutdown();
-        }
-        cx.quit();
-        true
+        self.try_clean_shutdown(cx)
     }
 
     fn window_state(&mut self, _window: WindowKey, state: WindowState, cx: &mut Cx<Msg>) {
@@ -1055,7 +1152,7 @@ impl Program for AizuApp {
             Msg::StartLinkingNewDevice => {
                 // Flush active & stowed unsaved text drafts to SQLCipher BEFORE linking starts so
                 // relinking the same account never discards what the user was typing!
-                self.persist_active_draft_before_exit();
+                let _ = self.persist_active_draft_before_exit();
                 self.state.overlay = Overlay::None;
                 if let Some(core) = self.state.core.clone() {
                     self.state.phase = Phase::Linking {
@@ -1510,10 +1607,18 @@ impl Program for AizuApp {
                     })
                 {
                     let id = last_mine.id.clone();
-                    let body = last_mine.body.clone();
+                    let (editable_body, edit_mentions) =
+                        aizu_core::rich_text::decode_rich_text_for_editing(
+                            &last_mine.body,
+                            &last_mine.body_ranges,
+                        );
                     self.stow_active_draft_before_edit();
-                    self.state.composer_mode = ComposerMode::Edit { message_id: id, original_body: body.clone() };
-                    self.state.composer = EditorContent::new(&body);
+                    self.state.composer_mode = ComposerMode::Edit {
+                        message_id: id,
+                        original_body: editable_body.clone(),
+                    };
+                    self.state.composer = EditorContent::new(&editable_body);
+                    self.state.active_mentions = edit_mentions;
                 }
             }
             Msg::ComposerPasteNonText => {
@@ -1601,6 +1706,7 @@ impl Program for AizuApp {
                     else {
                         unreachable!();
                     };
+                    let edit_mentions = std::mem::take(&mut self.state.active_mentions);
                     self.restore_draft_after_edit(&cid);
                     self.state.emoji_popover_open = false;
                     self.state.last_typing_sent = None;
@@ -1608,14 +1714,16 @@ impl Program for AizuApp {
                         if let Some(list) = self.state.messages.get_mut(&cid)
                             && let Some(m) = list.iter_mut().find(|m| m.id == message_id)
                         {
-                            m.body = trimmed;
+                            let (wire_body, _, _) =
+                                aizu_core::rich_text::encode_outbound_rich_text(&trimmed, &edit_mentions);
+                            m.body = wire_body;
                             m.is_edited = true;
                         }
                     } else if let Some(core) = self.state.core.clone() {
                         let account_gen = self.state.account_gen;
                         cx.spawn(move || {
                             let res = core
-                                .edit_message(&cid, &message_id, &trimmed)
+                                .edit_message_with_mentions(&cid, &message_id, &trimmed, &edit_mentions)
                                 .map_err(|e| e.to_string());
                             Msg::EditCompleted {
                                 account_gen,
@@ -1623,6 +1731,7 @@ impl Program for AizuApp {
                                 message_id,
                                 original_body,
                                 attempted_body: trimmed,
+                                attempted_mentions: edit_mentions,
                                 result: res,
                             }
                         });
@@ -1633,414 +1742,531 @@ impl Program for AizuApp {
                     return;
                 }
 
+                if self.state.options.demo {
+                    let mode = std::mem::take(&mut self.state.composer_mode);
+                    let staged = std::mem::take(&mut self.state.staged_attachments);
+                    let mentions = std::mem::take(&mut self.state.active_mentions);
+                    self.state.composer = EditorContent::new("");
+                    self.state.drafts.remove(&cid);
+                    self.state.emoji_popover_open = false;
+                    self.state.last_typing_sent = None;
+                    self.state.snap_bottom_token += 1;
+
+                    self.state.demo_next_msg_id += 1;
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let quote = match mode {
+                        ComposerMode::Reply { author_name, preview, .. } => Some(WireQuote {
+                            id: now_ms.saturating_sub(1000),
+                            author_id: "demo-reply".into(),
+                            author_name,
+                            text: preview,
+                            has_attachment: false,
+                            referenced_message_not_found: false,
+                        }),
+                        _ => None,
+                    };
+                    let attachments: Vec<WireAttachment> = staged
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, s)| WireAttachment {
+                            index: i,
+                            content_type: if s.is_image {
+                                "image/png".into()
+                            } else {
+                                "application/octet-stream".into()
+                            },
+                            file_name: Some(s.file_name),
+                            size: s.size_bytes,
+                            width: None,
+                            height: None,
+                            caption: None,
+                            is_voice_note: false,
+                            duration_ms: None,
+                            path: Some(s.path.display().to_string()),
+                            thumbnail_path: None,
+                            local_key: None,
+                            version: None,
+                            pending: false,
+                            blur_hash: None,
+                        })
+                        .collect();
+                    let (wire_body, proto_ranges, _) =
+                        aizu_core::rich_text::encode_outbound_rich_text(&trimmed, &mentions);
+                    let demo_ranges: Vec<aizu_protocol::WireBodyRange> = proto_ranges
+                        .into_iter()
+                        .filter_map(|r| {
+                            let start = r.start?;
+                            let length = r.length?;
+                            match r.associated_value? {
+                                aizu_core::proto::signalservice::body_range::AssociatedValue::MentionAci(aci) => {
+                                    let name = mentions
+                                        .iter()
+                                        .find(|(_, a)| a.eq_ignore_ascii_case(&aci))
+                                        .map(|(n, _)| n.clone());
+                                    Some(aizu_protocol::WireBodyRange {
+                                        start,
+                                        length,
+                                        kind: aizu_protocol::BodyRangeKind::Mention,
+                                        mention_aci: Some(aci),
+                                        mention_name: name,
+                                    })
+                                }
+                                aizu_core::proto::signalservice::body_range::AssociatedValue::Style(s) => {
+                                    let kind = match s {
+                                        1 => aizu_protocol::BodyRangeKind::Bold,
+                                        2 => aizu_protocol::BodyRangeKind::Italic,
+                                        3 => aizu_protocol::BodyRangeKind::Spoiler,
+                                        4 => aizu_protocol::BodyRangeKind::Strikethrough,
+                                        5 => aizu_protocol::BodyRangeKind::Monospace,
+                                        _ => return None,
+                                    };
+                                    Some(aizu_protocol::WireBodyRange {
+                                        start,
+                                        length,
+                                        kind,
+                                        mention_aci: None,
+                                        mention_name: None,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    let msg = WireMessage {
+                        id: format!("demo-sent-{}", self.state.demo_next_msg_id),
+                        conversation_id: cid.clone(),
+                        timestamp: now_ms,
+                        received_at: now_ms,
+                        server_timestamp: Some(now_ms),
+                        kind: MessageKind::Outgoing,
+                        author_id: "demo-self".into(),
+                        author_name: "You".into(),
+                        author_color: "ultramarine".into(),
+                        body: wire_body,
+                        body_ranges: demo_ranges,
+                        is_edited: false,
+                        edit_timestamp: None,
+                        is_deleted: false,
+                        is_view_once: false,
+                        expire_timer: 0,
+                        expiration_start_timestamp: None,
+                        status: Some(MessageStatus::Delivered),
+                        error_text: None,
+                        quote,
+                        reactions: vec![],
+                        attachments,
+                        link_previews: vec![],
+                        sticker_emoji: None,
+                        is_sticker: false,
+                        has_story_reply: false,
+                    };
+                    self.upsert_message(msg, cx);
+                    if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
+                        c.last_message = Some(trimmed);
+                        c.last_message_timestamp = Some(now_ms);
+                        c.active_at = Some(now_ms);
+                        c.last_message_status = Some("delivered".into());
+                    }
+                    return;
+                }
+
+                let Some(core) = self.state.core.clone() else {
+                    return;
+                };
+                let op_epoch = core.current_account_epoch();
+                let account_gen = self.state.account_gen;
+                let stale_subs = self
+                    .state
+                    .stale_submission_ids
+                    .get(&cid)
+                    .cloned()
+                    .unwrap_or_default();
+
+                // Atomically stash THIS submission's caption in its own isolated
+                // `aizu_pending_submissions` row, clear `conversations.json["draft"]`, AND delete
+                // any stale prior submission rows BEFORE clearing the composer or launching the
+                // worker! If SQLCipher fails (e.g. disk full), abort submit with an explicit banner
+                // and leave all user input intact in the composer!
+                let submission_id = match core.begin_submission_draft_with_stale(
+                    op_epoch,
+                    &cid,
+                    &trimmed,
+                    true,
+                    &stale_subs,
+                ) {
+                    Ok(sid) => {
+                        self.state.stale_submission_ids.remove(&cid);
+                        if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
+                            c.draft = None;
+                            c.draft_timestamp = None;
+                        }
+                        sid
+                    }
+                    Err(e) => {
+                        log::warn!("begin_submission_draft_with_stale({cid}) failed: {e}");
+                        self.state.status_banner = Some((
+                            format!("Unable to save message before sending ({e}) — your draft was kept."),
+                            true,
+                        ));
+                        return;
+                    }
+                };
+
                 let mode = std::mem::take(&mut self.state.composer_mode);
                 let staged = std::mem::take(&mut self.state.staged_attachments);
+                let quote_id = match &mode {
+                    ComposerMode::Reply { message_id, .. } => Some(message_id.clone()),
+                    _ => None,
+                };
+                let mut pending_text = (!trimmed.is_empty()).then_some(trimmed);
+                let mut pending_mentions = std::mem::take(&mut self.state.active_mentions);
+                let mut pending_quote_id = quote_id;
+                let mut pending_mode = mode;
+                let mut pending_sub_id = submission_id;
                 self.state.composer = EditorContent::new("");
                 self.state.drafts.remove(&cid);
                 self.state.emoji_popover_open = false;
                 self.state.last_typing_sent = None;
                 self.state.snap_bottom_token += 1;
 
-                match mode {
-                    ComposerMode::Edit { .. } => unreachable!(),
-                    ComposerMode::Normal | ComposerMode::Reply { .. } => {
-                        let quote_id = match &mode {
-                            ComposerMode::Reply { message_id, .. } => Some(message_id.clone()),
-                            _ => None,
-                        };
-                        if self.state.options.demo {
-                            self.state.demo_next_msg_id += 1;
-                            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                            let quote = match mode {
-                                ComposerMode::Reply { author_name, preview, .. } => Some(WireQuote {
-                                    id: now_ms.saturating_sub(1000),
-                                    author_id: "demo-reply".into(),
-                                    author_name,
-                                    text: preview,
-                                    has_attachment: false,
-                                    referenced_message_not_found: false,
-                                }),
-                                _ => None,
+                // Partition staged attachments IN EXACT USER-STAGED ORDER matching Signal-Desktop
+                // `Attachment.std.ts:807-850`:
+                // - Consecutive non-GIF visual media (images & playable videos) batch into albums
+                //   of up to 32 attachments per `DataMessage`.
+                // - Documents, PDFs, GIFs, audio, unknown files stay standalone 1-attachment
+                //   `DataMessage`s in their exact user-staged position (NEVER reordered behind
+                //   later photos, and retaining caption + quote when staged first!).
+                // - Voice notes stay standalone 1-attachment `DataMessage`s with empty body; if
+                //   caption text hasn't been emitted before a leading voice note, emit a text-only
+                //   `SendUnit` right before that voice note.
+                const MAX_MEDIA_ALBUM_ATTACHMENTS: usize = 32;
+                struct SendUnit {
+                    body: String,
+                    quote_id: Option<String>,
+                    mode: ComposerMode,
+                    mentions: Vec<(String, String)>,
+                    submission_id: Option<String>,
+                    attachments: Vec<StagedAttachment>,
+                }
+
+                let mut units: Vec<SendUnit> = Vec::new();
+                let mut visual_run: Vec<StagedAttachment> = Vec::new();
+
+                let flush_visual_run = |visual_run: &mut Vec<StagedAttachment>,
+                                        units: &mut Vec<SendUnit>,
+                                        pending_text: &mut Option<String>,
+                                        pending_mentions: &mut Vec<(String, String)>,
+                                        pending_quote_id: &mut Option<String>,
+                                        pending_mode: &mut ComposerMode,
+                                        pending_sub_id: &mut Option<String>| {
+                    if visual_run.is_empty() {
+                        return;
+                    }
+                    let chunk = std::mem::take(visual_run);
+                    let body = pending_text.take().unwrap_or_default();
+                    let mentions = if !body.is_empty() {
+                        std::mem::take(pending_mentions)
+                    } else {
+                        Vec::new()
+                    };
+                    let sub_id = if !body.is_empty() {
+                        pending_sub_id.take()
+                    } else {
+                        None
+                    };
+                    let qid = pending_quote_id.take();
+                    let unit_mode = if qid.is_some() {
+                        std::mem::replace(pending_mode, ComposerMode::Normal)
+                    } else {
+                        ComposerMode::Normal
+                    };
+                    units.push(SendUnit {
+                        body,
+                        quote_id: qid,
+                        mode: unit_mode,
+                        mentions,
+                        submission_id: sub_id,
+                        attachments: chunk,
+                    });
+                };
+
+                for s in staged {
+                    if s.is_voice_note || s.draft_voice_note_id.is_some() {
+                        flush_visual_run(
+                            &mut visual_run,
+                            &mut units,
+                            &mut pending_text,
+                            &mut pending_mentions,
+                            &mut pending_quote_id,
+                            &mut pending_mode,
+                            &mut pending_sub_id,
+                        );
+                        if let Some(body) = pending_text.take() {
+                            let qid = pending_quote_id.take();
+                            let unit_mode = if qid.is_some() {
+                                std::mem::replace(&mut pending_mode, ComposerMode::Normal)
+                            } else {
+                                ComposerMode::Normal
                             };
-                            let attachments: Vec<WireAttachment> = staged
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, s)| WireAttachment {
-                                    index: i,
-                                    content_type: if s.is_image {
-                                        "image/png".into()
-                                    } else {
-                                        "application/octet-stream".into()
-                                    },
-                                    file_name: Some(s.file_name),
-                                    size: s.size_bytes,
-                                    width: None,
-                                    height: None,
-                                    caption: None,
-                                    is_voice_note: false,
-                                    duration_ms: None,
-                                    path: Some(s.path.display().to_string()),
-                                    thumbnail_path: None,
-                                    local_key: None,
-                                    version: None,
-                                    pending: false,
-                                    blur_hash: None,
-                                })
-                                .collect();
-                            let mentions = std::mem::take(&mut self.state.active_mentions);
-                            let (wire_body, proto_ranges, _) =
-                                aizu_core::rich_text::encode_outbound_rich_text(&trimmed, &mentions);
-                            let demo_ranges: Vec<aizu_protocol::WireBodyRange> = proto_ranges
-                                .into_iter()
-                                .filter_map(|r| {
-                                    let start = r.start?;
-                                    let length = r.length?;
-                                    match r.associated_value? {
-                                        aizu_core::proto::signalservice::body_range::AssociatedValue::MentionAci(aci) => {
-                                            let name = mentions
-                                                .iter()
-                                                .find(|(_, a)| a.eq_ignore_ascii_case(&aci))
-                                                .map(|(n, _)| n.clone());
-                                            Some(aizu_protocol::WireBodyRange {
-                                                start,
-                                                length,
-                                                kind: aizu_protocol::BodyRangeKind::Mention,
-                                                mention_aci: Some(aci),
-                                                mention_name: name,
-                                            })
-                                        }
-                                        aizu_core::proto::signalservice::body_range::AssociatedValue::Style(s) => {
-                                            let kind = match s {
-                                                1 => aizu_protocol::BodyRangeKind::Bold,
-                                                2 => aizu_protocol::BodyRangeKind::Italic,
-                                                3 => aizu_protocol::BodyRangeKind::Spoiler,
-                                                4 => aizu_protocol::BodyRangeKind::Strikethrough,
-                                                5 => aizu_protocol::BodyRangeKind::Monospace,
-                                                _ => return None,
-                                            };
-                                            Some(aizu_protocol::WireBodyRange {
-                                                start,
-                                                length,
-                                                kind,
-                                                mention_aci: None,
-                                                mention_name: None,
-                                            })
-                                        }
-                                        _ => None,
-                                    }
-                                })
-                                .collect();
-                            let msg = WireMessage {
-                                id: format!("demo-sent-{}", self.state.demo_next_msg_id),
-                                conversation_id: cid.clone(),
-                                timestamp: now_ms,
-                                received_at: now_ms,
-                                server_timestamp: Some(now_ms),
-                                kind: MessageKind::Outgoing,
-                                author_id: "demo-self".into(),
-                                author_name: "You".into(),
-                                author_color: "ultramarine".into(),
-                                body: wire_body,
-                                body_ranges: demo_ranges,
-                                is_edited: false,
-                                edit_timestamp: None,
-                                is_deleted: false,
-                                is_view_once: false,
-                                expire_timer: 0,
-                                expiration_start_timestamp: None,
-                                status: Some(MessageStatus::Delivered),
-                                error_text: None,
-                                quote,
-                                reactions: vec![],
-                                attachments,
-                                link_previews: vec![],
-                                sticker_emoji: None,
-                                is_sticker: false,
-                                has_story_reply: false,
-                            };
-                            self.upsert_message(msg, cx);
-                            if let Some(c) = self.state.conversations.iter_mut().find(|c| c.id == cid) {
-                                c.last_message = Some(trimmed);
-                                c.last_message_timestamp = Some(now_ms);
-                                c.active_at = Some(now_ms);
-                                c.last_message_status = Some("delivered".into());
-                            }
-                        } else if let Some(core) = self.state.core.clone() {
-                            let op_epoch = core.current_account_epoch();
-                            let account_gen = self.state.account_gen;
-                            // Atomically stash THIS submission's caption in its own isolated
-                            // `aizu_pending_submissions` row AND clear `conversations.json["draft"]`
-                            // BEFORE spawning workers! Concurrent submissions in the same chat each
-                            // hold their own independent crash-recovery row and never clobber one
-                            // another or race with newly typed text.
-                            let submission_id = match core.begin_submission_draft(
-                                op_epoch,
-                                &cid,
-                                &trimmed,
-                                true,
-                            ) {
-                                Ok(sid) => {
-                                    if let Some(c) =
-                                        self.state.conversations.iter_mut().find(|c| c.id == cid)
-                                    {
-                                        c.draft = None;
-                                        c.draft_timestamp = None;
-                                    }
-                                    sid
-                                }
-                                Err(e) => {
-                                    log::warn!("begin_submission_draft({cid}) failed: {e}");
-                                    None
-                                }
-                            };
-
-                            // Partition staged attachments to match Signal-Desktop
-                            // `Attachment.std.ts:807-850`:
-                            // - Voice notes: standalone 1-attachment `DataMessage`s (no text).
-                            // - Visual media (non-GIF images & playable videos): batched up to 32
-                            //   per `DataMessage` album.
-                            // - Documents, PDFs, GIFs, audio, unknown files: standalone 1-attachment
-                            //   `DataMessage`s so Desktop NEVER drops the second file!
-                            const MAX_MEDIA_ALBUM_ATTACHMENTS: usize = 32;
-                            let mut voice_notes: Vec<StagedAttachment> = Vec::new();
-                            let mut visual_media: Vec<StagedAttachment> = Vec::new();
-                            let mut standalone_files: Vec<StagedAttachment> = Vec::new();
-                            for s in staged {
-                                if s.is_voice_note || s.draft_voice_note_id.is_some() {
-                                    voice_notes.push(s);
-                                } else if Self::is_batchable_visual_media(&s) {
-                                    visual_media.push(s);
-                                } else {
-                                    standalone_files.push(s);
-                                }
-                            }
-
-                            struct SendUnit {
-                                body: String,
-                                quote_id: Option<String>,
-                                mode: ComposerMode,
-                                mentions: Vec<(String, String)>,
-                                submission_id: Option<String>,
-                                attachments: Vec<StagedAttachment>,
-                            }
-
-                            let mut pending_text = (!trimmed.is_empty()).then_some(trimmed);
-                            let mut pending_mentions = std::mem::take(&mut self.state.active_mentions);
-                            let mut pending_quote_id = quote_id;
-                            let mut pending_mode = mode;
-                            let mut pending_sub_id = submission_id;
-                            let mut units: Vec<SendUnit> = Vec::new();
-
-                            if !visual_media.is_empty() {
-                                let mut remaining = visual_media;
-                                while !remaining.is_empty() {
-                                    let take_n = remaining.len().min(MAX_MEDIA_ALBUM_ATTACHMENTS);
-                                    let chunk: Vec<StagedAttachment> = remaining.drain(..take_n).collect();
-                                    let body = pending_text.take().unwrap_or_default();
-                                    let mentions = if !body.is_empty() {
-                                        std::mem::take(&mut pending_mentions)
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    let sub_id = if !body.is_empty() {
-                                        pending_sub_id.take()
-                                    } else {
-                                        None
-                                    };
-                                    let qid = pending_quote_id.take();
-                                    let unit_mode = if qid.is_some() {
-                                        std::mem::replace(&mut pending_mode, ComposerMode::Normal)
-                                    } else {
-                                        ComposerMode::Normal
-                                    };
-                                    units.push(SendUnit {
-                                        body,
-                                        quote_id: qid,
-                                        mode: unit_mode,
-                                        mentions,
-                                        submission_id: sub_id,
-                                        attachments: chunk,
-                                    });
-                                }
-                            }
-                            for file_att in standalone_files {
-                                let body = pending_text.take().unwrap_or_default();
-                                let mentions = if !body.is_empty() {
-                                    std::mem::take(&mut pending_mentions)
-                                } else {
-                                    Vec::new()
-                                };
-                                let sub_id = if !body.is_empty() {
-                                    pending_sub_id.take()
-                                } else {
-                                    None
-                                };
-                                let qid = pending_quote_id.take();
-                                let unit_mode = if qid.is_some() {
-                                    std::mem::replace(&mut pending_mode, ComposerMode::Normal)
-                                } else {
-                                    ComposerMode::Normal
-                                };
-                                units.push(SendUnit {
-                                    body,
-                                    quote_id: qid,
-                                    mode: unit_mode,
-                                    mentions,
-                                    submission_id: sub_id,
-                                    attachments: vec![file_att],
-                                });
-                            }
-                            if let Some(body) = pending_text.take() {
-                                let qid = pending_quote_id.take();
-                                let unit_mode = if qid.is_some() {
-                                    std::mem::replace(&mut pending_mode, ComposerMode::Normal)
-                                } else {
-                                    ComposerMode::Normal
-                                };
-                                units.push(SendUnit {
-                                    body,
-                                    quote_id: qid,
-                                    mode: unit_mode,
-                                    mentions: std::mem::take(&mut pending_mentions),
-                                    submission_id: pending_sub_id.take(),
-                                    attachments: Vec::new(),
-                                });
-                            }
-                            for vn in voice_notes {
-                                let qid = pending_quote_id.take();
-                                let unit_mode = if qid.is_some() {
-                                    std::mem::replace(&mut pending_mode, ComposerMode::Normal)
-                                } else {
-                                    ComposerMode::Normal
-                                };
-                                units.push(SendUnit {
-                                    body: String::new(),
-                                    quote_id: qid,
-                                    mode: unit_mode,
-                                    mentions: Vec::new(),
-                                    submission_id: pending_sub_id.take(),
-                                    attachments: vec![vn],
-                                });
-                            }
-
-                            // Execute all units from this submission sequentially in one worker so
-                            // multi-document / text+voice sends preserve strict wire & timeline
-                            // order, monotonically increasing timestamps, and accurate per-unit
-                            // draft restoration on pre-persist failure!
-                            let core_send = core.clone();
-                            let cid_send = cid.clone();
-                            cx.spawn(move || {
-                                let mut last_msg: Option<WireMessage> = None;
-                                let mut first_err: Option<String> = None;
-                                let mut failed_text = String::new();
-                                let mut failed_text_touched = false;
-                                let mut failed_atts: Vec<StagedAttachment> = Vec::new();
-                                let mut failed_mode = ComposerMode::Normal;
-                                let mut failed_mentions: Vec<(String, String)> = Vec::new();
-                                let mut failed_sub_id: Option<String> = None;
-
-                                for unit in units {
-                                    let composer_atts: Vec<aizu_core::ComposerAttachment> = unit
-                                        .attachments
-                                        .iter()
-                                        .map(|s| {
-                                            if let Some(ref did) = s.draft_voice_note_id {
-                                                aizu_core::ComposerAttachment::DraftVoiceNote {
-                                                    draft_id: did.clone(),
-                                                    duration_ms: s.duration_ms.unwrap_or(100),
-                                                }
-                                            } else {
-                                                aizu_core::ComposerAttachment::FilePath(s.path.clone())
-                                            }
-                                        })
-                                        .collect();
-                                    let temp_paths: Vec<PathBuf> = unit
-                                        .attachments
-                                        .iter()
-                                        .filter(|s| s.is_temp)
-                                        .map(|s| s.path.clone())
-                                        .collect();
-                                    match core_send.send_message_with_options_for_epoch(
-                                        op_epoch,
-                                        &cid_send,
-                                        &unit.body,
-                                        unit.quote_id.as_deref(),
-                                        &composer_atts,
-                                        &unit.mentions,
-                                        unit.submission_id.as_deref(),
-                                    ) {
-                                        Ok(w) => {
-                                            for tp in temp_paths {
-                                                let _ = fs::remove_file(tp);
-                                            }
-                                            if w.is_some() {
-                                                last_msg = w;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if first_err.is_none() {
-                                                first_err = Some(e.to_string());
-                                            }
-                                            if !unit.body.is_empty() {
-                                                if failed_text.is_empty() {
-                                                    failed_text = unit.body;
-                                                } else {
-                                                    failed_text.push('\n');
-                                                    failed_text.push_str(&unit.body);
-                                                }
-                                                failed_text_touched = true;
-                                            }
-                                            if failed_sub_id.is_none() {
-                                                failed_sub_id = unit.submission_id;
-                                            }
-                                            failed_atts.extend(unit.attachments);
-                                            failed_mentions.extend(unit.mentions);
-                                            if matches!(failed_mode, ComposerMode::Normal)
-                                                && !matches!(unit.mode, ComposerMode::Normal)
-                                            {
-                                                failed_mode = unit.mode;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                match first_err {
-                                    None => Msg::MessageSent {
-                                        account_gen,
-                                        conversation_id: cid_send,
-                                        submission_id: None,
-                                        failed_draft: None,
-                                        result: Ok(last_msg),
-                                    },
-                                    Some(err) => {
-                                        let failed_draft = Some(SavedDraft {
-                                            text: failed_text,
-                                            text_touched: failed_text_touched,
-                                            attachments: failed_atts,
-                                            mode: failed_mode,
-                                            mentions: failed_mentions,
-                                        });
-                                        Msg::MessageSent {
-                                            account_gen,
-                                            conversation_id: cid_send,
-                                            submission_id: failed_sub_id,
-                                            failed_draft,
-                                            result: Err(err),
-                                        }
-                                    }
-                                }
+                            units.push(SendUnit {
+                                body,
+                                quote_id: qid,
+                                mode: unit_mode,
+                                mentions: std::mem::take(&mut pending_mentions),
+                                submission_id: pending_sub_id.take(),
+                                attachments: Vec::new(),
                             });
                         }
+                        let qid = pending_quote_id.take();
+                        let unit_mode = if qid.is_some() {
+                            std::mem::replace(&mut pending_mode, ComposerMode::Normal)
+                        } else {
+                            ComposerMode::Normal
+                        };
+                        units.push(SendUnit {
+                            body: String::new(),
+                            quote_id: qid,
+                            mode: unit_mode,
+                            mentions: Vec::new(),
+                            submission_id: None,
+                            attachments: vec![s],
+                        });
+                    } else if Self::is_batchable_visual_media(&s) {
+                        visual_run.push(s);
+                        if visual_run.len() >= MAX_MEDIA_ALBUM_ATTACHMENTS {
+                            flush_visual_run(
+                                &mut visual_run,
+                                &mut units,
+                                &mut pending_text,
+                                &mut pending_mentions,
+                                &mut pending_quote_id,
+                                &mut pending_mode,
+                                &mut pending_sub_id,
+                            );
+                        }
+                    } else {
+                        flush_visual_run(
+                            &mut visual_run,
+                            &mut units,
+                            &mut pending_text,
+                            &mut pending_mentions,
+                            &mut pending_quote_id,
+                            &mut pending_mode,
+                            &mut pending_sub_id,
+                        );
+                        let body = pending_text.take().unwrap_or_default();
+                        let mentions = if !body.is_empty() {
+                            std::mem::take(&mut pending_mentions)
+                        } else {
+                            Vec::new()
+                        };
+                        let sub_id = if !body.is_empty() {
+                            pending_sub_id.take()
+                        } else {
+                            None
+                        };
+                        let qid = pending_quote_id.take();
+                        let unit_mode = if qid.is_some() {
+                            std::mem::replace(&mut pending_mode, ComposerMode::Normal)
+                        } else {
+                            ComposerMode::Normal
+                        };
+                        units.push(SendUnit {
+                            body,
+                            quote_id: qid,
+                            mode: unit_mode,
+                            mentions,
+                            submission_id: sub_id,
+                            attachments: vec![s],
+                        });
                     }
                 }
+                flush_visual_run(
+                    &mut visual_run,
+                    &mut units,
+                    &mut pending_text,
+                    &mut pending_mentions,
+                    &mut pending_quote_id,
+                    &mut pending_mode,
+                    &mut pending_sub_id,
+                );
+                if let Some(body) = pending_text.take() {
+                    let qid = pending_quote_id.take();
+                    let unit_mode = if qid.is_some() {
+                        std::mem::replace(&mut pending_mode, ComposerMode::Normal)
+                    } else {
+                        ComposerMode::Normal
+                    };
+                    units.push(SendUnit {
+                        body,
+                        quote_id: qid,
+                        mode: unit_mode,
+                        mentions: std::mem::take(&mut pending_mentions),
+                        submission_id: pending_sub_id.take(),
+                        attachments: Vec::new(),
+                    });
+                }
+
+                // Acquire `LocalSubmitGuard` SYNCHRONOUSLY on the UI thread BEFORE spawning the
+                // worker so clean window close waits for Pass 1 (local attachment staging into
+                // `attachments.noindex` + SQLCipher `save_message`) BEFORE deleting clipboard temp
+                // files or closing SQLCipher, while NEVER blocking close on Pass 2 CDN/WS I/O!
+                let submit_guard = core.acquire_local_submit_guard().ok();
+                let core_send = core.clone();
+                let cid_send = cid.clone();
+                cx.spawn(move || {
+                    let mut persisted_units: Vec<aizu_core::net::PersistedOutgoingMessage> =
+                        Vec::with_capacity(units.len());
+                    let mut last_msg: Option<WireMessage> = None;
+                    let mut first_err: Option<String> = None;
+                    let mut failed_text = String::new();
+                    let mut failed_text_touched = false;
+                    let mut failed_atts: Vec<StagedAttachment> = Vec::new();
+                    let mut failed_mode = ComposerMode::Normal;
+                    let mut failed_mentions: Vec<(String, String)> = Vec::new();
+                    let mut failed_sub_id: Option<String> = None;
+                    let mut failed_submit_id: Option<u64> = None;
+
+                    // Pass 1 (100% local disk + SQLCipher, zero network I/O).
+                    for unit in units {
+                        let composer_atts: Vec<aizu_core::ComposerAttachment> = unit
+                            .attachments
+                            .iter()
+                            .map(|s| {
+                                if let Some(ref did) = s.draft_voice_note_id {
+                                    aizu_core::ComposerAttachment::DraftVoiceNote {
+                                        draft_id: did.clone(),
+                                        duration_ms: s.duration_ms.unwrap_or(100),
+                                    }
+                                } else {
+                                    aizu_core::ComposerAttachment::FilePath(s.path.clone())
+                                }
+                            })
+                            .collect();
+                        let temp_paths: Vec<PathBuf> = unit
+                            .attachments
+                            .iter()
+                            .filter(|s| s.is_temp)
+                            .map(|s| s.path.clone())
+                            .collect();
+                        match core_send.persist_message_locally_for_epoch(
+                            op_epoch,
+                            &cid_send,
+                            &unit.body,
+                            unit.quote_id.as_deref(),
+                            &composer_atts,
+                            &unit.mentions,
+                            unit.submission_id.as_deref(),
+                        ) {
+                            Ok(persisted) => {
+                                for tp in temp_paths {
+                                    let _ = fs::remove_file(tp);
+                                }
+                                persisted_units.push(persisted);
+                            }
+                            Err(e) => {
+                                let err_str = e.to_string();
+                                if first_err.is_none() {
+                                    first_err = Some(err_str.clone());
+                                }
+                                if failed_submit_id.is_none()
+                                    && let Some(ref g) = submit_guard
+                                {
+                                    failed_submit_id = Some(g.record_failure(err_str));
+                                }
+                                if !unit.body.is_empty() {
+                                    if failed_text.is_empty() {
+                                        failed_text = unit.body;
+                                    } else {
+                                        failed_text.push('\n');
+                                        failed_text.push_str(&unit.body);
+                                    }
+                                    failed_text_touched = true;
+                                }
+                                if failed_sub_id.is_none() {
+                                    failed_sub_id = unit.submission_id;
+                                }
+                                failed_atts.extend(unit.attachments);
+                                failed_mentions.extend(unit.mentions);
+                                if matches!(failed_mode, ComposerMode::Normal)
+                                    && !matches!(unit.mode, ComposerMode::Normal)
+                                {
+                                    failed_mode = unit.mode;
+                                }
+                            }
+                        }
+                    }
+                    drop(submit_guard);
+
+                    // Pass 2 (network I/O): skip if clean shutdown began (persisted rows already
+                    // live in SQLCipher and startup recovers them into retryable bubbles).
+                    if !core_send.is_shutting_down() {
+                        for persisted in persisted_units {
+                            match core_send.transmit_persisted_message(persisted) {
+                                Ok(w) => {
+                                    if w.is_some() {
+                                        last_msg = w;
+                                    }
+                                }
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    match first_err {
+                        None => Msg::MessageSent {
+                            account_gen,
+                            conversation_id: cid_send,
+                            submission_id: None,
+                            failed_submit_id: None,
+                            failed_draft: None,
+                            result: Ok(last_msg),
+                        },
+                        Some(err) => {
+                            let failed_draft = if failed_text_touched
+                                || !failed_atts.is_empty()
+                                || !failed_mentions.is_empty()
+                                || !matches!(failed_mode, ComposerMode::Normal)
+                            {
+                                Some(SavedDraft {
+                                    text: failed_text,
+                                    text_touched: failed_text_touched,
+                                    attachments: failed_atts,
+                                    mode: failed_mode,
+                                    mentions: failed_mentions,
+                                })
+                            } else {
+                                None
+                            };
+                            Msg::MessageSent {
+                                account_gen,
+                                conversation_id: cid_send,
+                                submission_id: failed_sub_id,
+                                failed_submit_id,
+                                failed_draft,
+                                result: Err(err),
+                            }
+                        }
+                    }
+                });
             }
             Msg::MessageSent {
                 account_gen,
                 conversation_id,
                 submission_id,
+                failed_submit_id,
                 failed_draft,
                 result,
             } => {
+                if let Some(fid) = failed_submit_id
+                    && let Some(core) = self.state.core.as_ref()
+                {
+                    core.ack_failed_local_submit(fid);
+                }
                 if account_gen != self.state.account_gen {
                     if let Some(draft) = failed_draft {
                         Self::unlink_temp_attachments(&draft.attachments);
@@ -2067,12 +2293,11 @@ impl Program for AizuApp {
                     Err(e) => {
                         // Restore/merge FULL unsent draft (text, staged attachments, reply mode,
                         // AND mentions) when sending failed before persisting a retryable message
-                        // row — NEVER discard text or unlink temp attachments if the user already
-                        // started composing another message, and NEVER overwrite an existing
-                        // SQLCipher text draft when a standalone voice note fails!
-                        // Delete `submission_id` from `aizu_pending_submissions` ONLY AFTER the
-                        // restored text has durably persisted into `conversations.json["draft"]`!
-                        let mut can_delete_submission = true;
+                        // row — AND atomically persist the restored text + delete `submission_id`
+                        // inside ONE SQLCipher savepoint (eliminating any crash duplication window
+                        // and tracking stale submission IDs if the write fails!).
+                        let sub_ids: Vec<String> = submission_id.clone().into_iter().collect();
+                        let mut handled_submission = false;
                         if let Some(mut draft) = failed_draft {
                             let draft_has_text = draft.text_touched || !draft.text.is_empty();
                             let is_active_chat = self.state.active_conversation_id.as_deref()
@@ -2104,16 +2329,16 @@ impl Program for AizuApp {
                                 }
                                 if draft_has_text {
                                     let active_text = self.state.composer.text();
-                                    can_delete_submission = self
-                                        .persist_conversation_draft_text(&conversation_id, &active_text);
+                                    let _ = self.persist_conversation_draft_text_with_subs(
+                                        &conversation_id,
+                                        &active_text,
+                                        &sub_ids,
+                                    );
+                                    handled_submission = true;
                                 }
                             } else if self.state.conversations.iter().any(|c| c.id == conversation_id)
                                 && !draft.is_empty()
                             {
-                                // Either the user switched to another chat OR is currently editing
-                                // an older message in this chat — stow/merge into `self.state.drafts`
-                                // (NEVER into an active Edit buffer!) and persist text ONLY when
-                                // the failed draft actually carried text!
                                 let persist_text = if let Some(existing) =
                                     self.state.drafts.get_mut(&conversation_id)
                                 {
@@ -2145,15 +2370,18 @@ impl Program for AizuApp {
                                     t
                                 };
                                 if let Some(merged_text) = persist_text {
-                                    can_delete_submission = self
-                                        .persist_conversation_draft_text(&conversation_id, &merged_text);
+                                    let _ = self.persist_conversation_draft_text_with_subs(
+                                        &conversation_id,
+                                        &merged_text,
+                                        &sub_ids,
+                                    );
+                                    handled_submission = true;
                                 }
                             } else {
-                                // Chat no longer exists — clean up temp attachments.
                                 Self::unlink_temp_attachments(&draft.attachments);
                             }
                         }
-                        if can_delete_submission
+                        if !handled_submission
                             && let Some(sid) = submission_id
                             && let Some(core) = self.state.core.as_ref()
                         {
@@ -2169,6 +2397,7 @@ impl Program for AizuApp {
                 message_id,
                 original_body,
                 attempted_body,
+                attempted_mentions,
                 result,
             } => {
                 if account_gen != self.state.account_gen {
@@ -2188,7 +2417,7 @@ impl Program for AizuApp {
                         ));
                     }
                     Err(e) => {
-                        // Never discard the user's edited text when an edit fails BEFORE committing!
+                        // Never discard the user's edited text or mentions when an edit fails BEFORE committing!
                         if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str())
                             && !matches!(self.state.composer_mode, ComposerMode::Edit { .. })
                         {
@@ -2196,11 +2425,13 @@ impl Program for AizuApp {
                             self.state.composer_mode =
                                 ComposerMode::Edit { message_id, original_body };
                             self.state.composer = EditorContent::new(&attempted_body);
+                            self.state.active_mentions = attempted_mentions;
                             cx.focus("composer-input");
                         } else if self.state.conversations.iter().any(|c| c.id == conversation_id) {
-                            self.state
-                                .pending_failed_edits
-                                .insert(conversation_id, (message_id, original_body, attempted_body));
+                            self.state.pending_failed_edits.insert(
+                                conversation_id,
+                                (message_id, original_body, attempted_body, attempted_mentions),
+                            );
                         }
                         self.state.status_banner = Some((format!("Failed to edit message: {e}"), true));
                     }
@@ -2238,10 +2469,15 @@ impl Program for AizuApp {
                     && !matches!(m.status, Some(MessageStatus::Error | MessageStatus::Sending))
                     && m.error_text.is_none()
                 {
-                    let body = m.body.clone();
+                    let (editable_body, edit_mentions) =
+                        aizu_core::rich_text::decode_rich_text_for_editing(&m.body, &m.body_ranges);
                     self.stow_active_draft_before_edit();
-                    self.state.composer_mode = ComposerMode::Edit { message_id, original_body: body.clone() };
-                    self.state.composer = EditorContent::new(&body);
+                    self.state.composer_mode = ComposerMode::Edit {
+                        message_id,
+                        original_body: editable_body.clone(),
+                    };
+                    self.state.composer = EditorContent::new(&editable_body);
+                    self.state.active_mentions = edit_mentions;
                     cx.focus("composer-input");
                 }
             }
@@ -3315,6 +3551,7 @@ impl Program for AizuApp {
                             account_gen,
                             conversation_id: target,
                             submission_id: None,
+                            failed_submit_id: None,
                             failed_draft: None,
                             result: res,
                         }
@@ -3510,6 +3747,7 @@ impl Program for AizuApp {
                                 account_gen,
                                 conversation_id: cid,
                                 submission_id: None,
+                                failed_submit_id: None,
                                 failed_draft: None,
                                 result: Ok(w),
                             },
@@ -3525,6 +3763,7 @@ impl Program for AizuApp {
                                     account_gen,
                                     conversation_id: cid,
                                     submission_id: None,
+                                    failed_submit_id: None,
                                     failed_draft,
                                     result: Err(err),
                                 }
@@ -3704,12 +3943,7 @@ impl Program for AizuApp {
                 }
             }
             Msg::QuitRequested => {
-                self.persist_active_draft_before_exit();
-                self.cleanup_all_temp_attachments();
-                if let Some(core) = self.state.core.take() {
-                    core.shutdown();
-                }
-                cx.quit();
+                let _ = self.try_clean_shutdown(cx);
             }
         }
     }

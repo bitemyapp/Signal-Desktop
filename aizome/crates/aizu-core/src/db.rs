@@ -31,8 +31,10 @@ pub(crate) fn core_err(message: String) -> CoreError {
 /// (required by Signal-Desktop `isPniString`/`QualifiedAddress` and `libsignal_core::ServiceId`).
 pub fn normalize_service_id(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("pni:") {
-        format!("PNI:{}", trimmed[4..].to_ascii_lowercase())
+    if trimmed.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"pni:"))
+        && let Some(rest) = trimmed.get(4..)
+    {
+        format!("PNI:{}", rest.to_ascii_lowercase())
     } else {
         trimmed.to_ascii_lowercase()
     }
@@ -201,6 +203,7 @@ pub struct StoredIdentityRow {
 pub struct PendingEnvelopeRow {
     pub id: String,
     pub source_sid: Option<String>,
+    pub source_e164: Option<String>,
     pub source_device: u32,
     pub timestamp: u64,
     pub server_timestamp: u64,
@@ -1761,6 +1764,7 @@ impl SignalDb {
                     id TEXT PRIMARY KEY NOT NULL,
                     owner_aci TEXT NOT NULL DEFAULT '',
                     source_sid TEXT,
+                    source_e164 TEXT,
                     source_device INTEGER NOT NULL,
                     timestamp INTEGER NOT NULL,
                     server_timestamp INTEGER NOT NULL,
@@ -2126,6 +2130,12 @@ impl SignalDb {
                 [aci],
             );
         }
+        let pe_cols = table_columns(&self.conn, "aizu_pending_envelopes");
+        if !pe_cols.contains("source_e164") {
+            let _ = self
+                .conn
+                .execute("ALTER TABLE aizu_pending_envelopes ADD COLUMN source_e164 TEXT", []);
+        }
         let pba_cols = table_columns(&self.conn, "aizu_pending_body_attachments");
         if !pba_cols.contains("attempts") {
             let _ = self.conn.execute(
@@ -2182,6 +2192,7 @@ impl SignalDb {
         &self,
         owner_aci: &str,
         source_sid: Option<&str>,
+        source_e164: Option<&str>,
         source_device: u32,
         timestamp: u64,
         server_timestamp: u64,
@@ -2195,12 +2206,13 @@ impl SignalDb {
         self.conn
             .execute(
                 "INSERT INTO aizu_pending_envelopes
-                 (id, owner_aci, source_sid, source_device, timestamp, server_timestamp, was_sealed, updated_pni, content_bytes, created_at, attempts, next_retry_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0)",
+                 (id, owner_aci, source_sid, source_e164, source_device, timestamp, server_timestamp, was_sealed, updated_pni, content_bytes, created_at, attempts, next_retry_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0)",
                 params![
                     &id,
                     &owner_norm,
                     source_sid.map(normalize_service_id),
+                    source_e164,
                     source_device as i64,
                     timestamp as i64,
                     server_timestamp as i64,
@@ -2300,7 +2312,7 @@ impl SignalDb {
         }
         let mut out = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, source_sid, source_device, timestamp, server_timestamp, was_sealed, updated_pni, content_bytes
+            "SELECT id, source_sid, source_e164, source_device, timestamp, server_timestamp, was_sealed, updated_pni, content_bytes
              FROM aizu_pending_envelopes
              WHERE lower(owner_aci) = lower(?1) AND next_retry_at <= ?2
              ORDER BY next_retry_at ASC, created_at ASC
@@ -2309,12 +2321,13 @@ impl SignalDb {
             Ok(PendingEnvelopeRow {
                 id: r.get(0)?,
                 source_sid: r.get(1)?,
-                source_device: r.get::<_, i64>(2)?.max(0) as u32,
-                timestamp: r.get::<_, i64>(3)?.max(0) as u64,
-                server_timestamp: r.get::<_, i64>(4)?.max(0) as u64,
-                was_sealed: r.get::<_, i64>(5)? != 0,
-                updated_pni: r.get(6)?,
-                content_bytes: r.get(7)?,
+                source_e164: r.get(2)?,
+                source_device: r.get::<_, i64>(3)?.max(0) as u32,
+                timestamp: r.get::<_, i64>(4)?.max(0) as u64,
+                server_timestamp: r.get::<_, i64>(5)?.max(0) as u64,
+                was_sealed: r.get::<_, i64>(6)? != 0,
+                updated_pni: r.get(7)?,
+                content_bytes: r.get(8)?,
             })
         }) {
             for row in rows.flatten() {
@@ -3149,15 +3162,14 @@ impl SignalDb {
     }
 
     /// Atomically persist an in-flight submitted caption into its OWN unique row in
-    /// `aizu_pending_submissions` AND clear `conversations.json["draft"]` inside ONE SQLite
-    /// savepoint — so multiple overlapping submissions in one chat NEVER overwrite each other's
-    /// crash-recovery text, and retyping identical text in the composer is NEVER cleared by an
-    /// earlier in-flight send!
-    pub fn begin_submission_draft(
+    /// `aizu_pending_submissions`, optionally clear `conversations.json["draft"]`, AND delete any
+    /// superseded `stale_submission_ids` from prior failed restores — all inside ONE savepoint!
+    pub fn begin_submission_draft_with_stale(
         &self,
         conversation_id: &str,
         body: &str,
         clear_convo_draft: bool,
+        stale_submission_ids: &[String],
     ) -> Result<Option<String>, CoreError> {
         if self.read_only || !table_exists(&self.conn, "aizu_pending_submissions") {
             return Ok(None);
@@ -3168,6 +3180,16 @@ impl SignalDb {
         let owner_norm = normalize_service_id(&owner_aci);
         let sub_id = (!body.trim().is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         self.in_savepoint("aizu_begin_submission_draft", || {
+            for stale_id in stale_submission_ids {
+                if !stale_id.is_empty() {
+                    self.conn
+                        .execute(
+                            "DELETE FROM aizu_pending_submissions WHERE id = ?1",
+                            [stale_id],
+                        )
+                        .map_err(|e| core_err(format!("delete stale submission: {e}")))?;
+                }
+            }
             if let Some(ref sid) = sub_id {
                 self.conn
                     .execute(
@@ -3184,6 +3206,111 @@ impl SignalDb {
             Ok(())
         })?;
         Ok(sub_id)
+    }
+
+    pub fn begin_submission_draft(
+        &self,
+        conversation_id: &str,
+        body: &str,
+        clear_convo_draft: bool,
+    ) -> Result<Option<String>, CoreError> {
+        self.begin_submission_draft_with_stale(conversation_id, body, clear_convo_draft, &[])
+    }
+
+    /// Atomically persist `draft_text` into `conversations.json["draft"]` AND delete all
+    /// `submission_ids` from `aizu_pending_submissions` inside ONE SQLite savepoint — eliminating
+    /// any crash window between restoring a failed submission and removing its journal row!
+    pub fn set_conversation_draft_and_delete_submissions(
+        &self,
+        conversation_id: &str,
+        draft_text: &str,
+        submission_ids: &[String],
+    ) -> Result<Option<u64>, CoreError> {
+        self.in_savepoint("aizu_restore_submission_draft", || {
+            let ts = self.set_conversation_draft(conversation_id, draft_text)?;
+            if table_exists(&self.conn, "aizu_pending_submissions") {
+                for sid in submission_ids {
+                    if !sid.is_empty() {
+                        self.conn
+                            .execute("DELETE FROM aizu_pending_submissions WHERE id = ?1", [sid])
+                            .map_err(|e| core_err(format!("delete restored submission: {e}")))?;
+                    }
+                }
+            }
+            Ok(ts)
+        })
+    }
+
+    /// Return the maximum `sent_at` / `editMessageTimestamp` among recent outgoing messages so
+    /// `SignalNet::next_outgoing_timestamp` stays monotonic even after a backward system clock jump!
+    pub fn max_outgoing_timestamp(&self) -> u64 {
+        if !table_exists(&self.conn, "messages") {
+            return 0;
+        }
+        let max_sent: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sent_at), 0) FROM messages
+                 WHERE COALESCE(type, json_extract(json, '$.type')) = 'outgoing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let max_edit: i64 = if table_exists(&self.conn, "edited_messages") {
+            self.conn
+                .query_row("SELECT COALESCE(MAX(sentAt), 0) FROM edited_messages", [], |r| r.get(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (max_sent.max(max_edit)).max(0) as u64
+    }
+
+    /// Load a binary/base64 item value (e.g. `storageKey` or `masterKey`) from Signal-Desktop's `items`.
+    pub fn load_item_bytes(&self, item_id: &str) -> Option<Vec<u8>> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT json FROM items WHERE id = ?1", [item_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let val = v.get("value")?;
+        if let Some(s) = val.as_str() {
+            B64.decode(s.trim()).ok()
+        } else if let Some(arr) = val.as_array() {
+            let bytes: Option<Vec<u8>> = arr
+                .iter()
+                .map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            bytes
+        } else {
+            None
+        }
+    }
+
+    /// Update a contact conversation's Storage Service metadata after uploading an updated
+    /// `ContactRecord` (`storageID`, `storageVersion`, and clearing `needsStorageServiceSync`).
+    pub fn update_conversation_storage_metadata(
+        &self,
+        service_id: &str,
+        storage_id_b64: &str,
+        storage_version: u64,
+    ) -> Result<(), CoreError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let sid = normalize_service_id(service_id);
+        if let Some(cid) = self.find_conversation_id_by_service_id(&sid)
+            && let Some(mut c) = self.get_conversation_raw(&cid)
+            && let Some(obj) = c.as_object_mut()
+        {
+            obj.insert("storageID".into(), json!(storage_id_b64));
+            obj.insert("storageVersion".into(), json!(storage_version));
+            obj.insert("needsStorageServiceSync".into(), json!(false));
+            self.upsert_conversation_raw(&cid, &c)?;
+        }
+        Ok(())
     }
 
     pub fn delete_pending_submission(&self, submission_id: &str) {
@@ -5810,16 +5937,17 @@ impl SignalDb {
         Ok(())
     }
 
-    /// Load a normalized Signal-Desktop root `long-message` (`bodyAttachment`) row from
-    /// `message_attachments` (which Desktop strips from `messages.json` per `Server.node.ts:2792`
-    /// and hydrates back at `hydration.std.ts:289`) as JSON so edits preserve the original pointer!
-    pub fn load_root_long_message_attachment_json(&self, message_id: &str) -> Option<Value> {
+    /// Load ALL normalized Signal-Desktop `long-message` (`bodyAttachment`) rows for `message_id`
+    /// keyed by `editHistoryIndex` (`-1` = root, `0..N` = `editHistory[idx]`) so deferred hydration
+    /// still finds pending pointers even after Signal-Desktop strips `bodyAttachment` from JSON!
+    pub fn load_all_long_message_attachments_json(&self, message_id: &str) -> HashMap<i64, Value> {
+        let mut out = HashMap::new();
         if !self.has_message_attachments || !table_exists(&self.conn, "message_attachments") {
-            return None;
+            return out;
         }
         let cols = table_columns(&self.conn, "message_attachments");
         if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
-            return None;
+            return out;
         }
         let cdn_key_col = if cols.contains("transitCdnKey") {
             "transitCdnKey"
@@ -5832,33 +5960,69 @@ impl SignalDb {
             "NULL"
         };
         let sql = format!(
-            "SELECT contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}
+            "SELECT editHistoryIndex, contentType, size, key, digest, pending, {cdn_key_col}, {cdn_num_col}
              FROM message_attachments
-             WHERE messageId = ?1 AND editHistoryIndex = -1 AND attachmentType = 'long-message'
-             ORDER BY orderInMessage ASC LIMIT 1"
+             WHERE messageId = ?1 AND attachmentType = 'long-message'
+             ORDER BY editHistoryIndex ASC, orderInMessage ASC"
         );
-        self.conn
-            .query_row(&sql, [message_id], |r| {
-                let ct: Option<String> = r.get(0)?;
-                let size: Option<i64> = r.get(1)?;
-                let key: Option<String> = r.get(2)?;
-                let digest: Option<String> = r.get(3)?;
-                let pending: Option<i64> = r.get(4)?;
-                let cdn_key: Option<String> = r.get(5)?;
-                let cdn_num: Option<i64> = r.get(6)?;
-                Ok(json!({
-                    "contentType": ct.unwrap_or_else(|| "text/x-signal-plain".into()),
-                    "size": size.map(|s| s.max(0) as u64),
-                    "key": key,
-                    "digest": digest,
-                    "cdnKey": cdn_key,
-                    "cdnNumber": cdn_num.map(|n| n.max(0) as u32).unwrap_or(0),
-                    "pending": pending.unwrap_or(0) != 0,
-                }))
+        if let Ok(mut stmt) = self.conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([message_id], |r| {
+                let idx: i64 = r.get(0)?;
+                let ct: Option<String> = r.get(1)?;
+                let size: Option<i64> = r.get(2)?;
+                let key: Option<String> = r.get(3)?;
+                let digest: Option<String> = r.get(4)?;
+                let pending: Option<i64> = r.get(5)?;
+                let cdn_key: Option<String> = r.get(6)?;
+                let cdn_num: Option<i64> = r.get(7)?;
+                Ok((
+                    idx,
+                    json!({
+                        "contentType": ct.unwrap_or_else(|| "text/x-signal-plain".into()),
+                        "size": size.map(|s| s.max(0) as u64),
+                        "key": key,
+                        "digest": digest,
+                        "cdnKey": cdn_key,
+                        "cdnNumber": cdn_num.map(|n| n.max(0) as u32).unwrap_or(0),
+                        "pending": pending.unwrap_or(0) != 0,
+                    }),
+                ))
             })
-            .optional()
-            .ok()
-            .flatten()
+        {
+            for (idx, val) in rows.flatten() {
+                out.entry(idx).or_insert(val);
+            }
+        }
+        out
+    }
+
+    /// Clear `pending = 0` (or remove hydrated row) on a normalized `message_attachments`
+    /// `long-message` row at `edit_history_index` (`-1` for root, `>= 0` for `editHistory[idx]`)
+    /// after Aizu hydrates or permanently resolves its text!
+    pub fn clear_long_message_attachment_row(&self, message_id: &str, edit_history_index: i64) {
+        if self.read_only
+            || !self.has_message_attachments
+            || !table_exists(&self.conn, "message_attachments")
+        {
+            return;
+        }
+        let cols = table_columns(&self.conn, "message_attachments");
+        if !(cols.contains("editHistoryIndex") && cols.contains("attachmentType")) {
+            return;
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM message_attachments
+             WHERE messageId = ?1 AND editHistoryIndex = ?2 AND attachmentType = 'long-message'",
+            params![message_id, edit_history_index],
+        );
+    }
+
+    /// Load a normalized Signal-Desktop root `long-message` (`bodyAttachment`) row from
+    /// `message_attachments` (which Desktop strips from `messages.json` per `Server.node.ts:2792`
+    /// and hydrates back at `hydration.std.ts:289`) as JSON so edits preserve the original pointer!
+    pub fn load_root_long_message_attachment_json(&self, message_id: &str) -> Option<Value> {
+        self.load_all_long_message_attachments_json(message_id)
+            .remove(&-1)
     }
 
     /// Maintain normalized `message_attachments` `long-message` rows across edits (matching
@@ -6930,27 +7094,36 @@ impl SignalDb {
             }
         }
 
-        // Also recover any Aizu-initiated edits that crashed mid-delivery (`aizuPendingEdit: true`,
+        // Also recover ALL Aizu-initiated edits that crashed mid-delivery (`aizuPendingEdit: true`,
+        // paginated with keyset cursor so >200 crashed edits all recover in a single launch,
         // leaving Signal-Desktop's own queued edits untouched!), converting remaining `"Pending"`
         // recipients to `"Failed"` so the user can immediately Retry the interrupted revision!
         let edit_sql = format!(
             "SELECT {select_cols} FROM messages \
              WHERE COALESCE(type, json_extract(json, '$.type')) = 'outgoing' \
                AND COALESCE(json_extract(json, '$.aizuPendingEdit'), 0) != 0 \
-             LIMIT 200"
+               AND id > ?1 \
+             ORDER BY id ASC LIMIT 200"
         );
-        if let Ok(mut stmt) = self.conn.prepare(&edit_sql) {
-            let pending_edits: Vec<Value> = stmt
-                .query_map([], |r| Ok(self.hydrate_message_row(r)))
-                .ok()
-                .map(|it| it.flatten().collect())
-                .unwrap_or_default();
-            drop(stmt);
+        let mut edit_cursor_id = String::new();
+        loop {
+            let pending_edits: Vec<Value> = match self.conn.prepare(&edit_sql) {
+                Ok(mut stmt) => stmt
+                    .query_map([&edit_cursor_id], |r| Ok(self.hydrate_message_row(r)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+                    .unwrap_or_default(),
+                Err(_) => break,
+            };
+            if pending_edits.is_empty() {
+                break;
+            }
             for mut msg in pending_edits {
                 let id = msg.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                 if id.is_empty() {
                     continue;
                 }
+                edit_cursor_id = id.clone();
                 let edit_ts = msg.get("editMessageTimestamp").and_then(Value::as_u64);
                 let flip_pending = |states: &mut serde_json::Map<String, Value>| {
                     for v in states.values_mut() {
@@ -7510,13 +7683,30 @@ impl SignalDb {
         {
             return false;
         }
+        // Match Signal-Desktop `ts/util/isInSystemContacts.std.ts:4-19` +
+        // `ts/util/isConversationAccepted.preload.ts:95`: system address-book contacts are trusted!
+        let is_in_system_contacts = |c: &Value| -> bool {
+            let direct = matches!(
+                c.get("type").and_then(Value::as_str),
+                Some("private" | "direct")
+            );
+            direct
+                && (c.get("name").and_then(Value::as_str).is_some()
+                    || c.get("systemGivenName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    || c.get("systemFamilyName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()))
+        };
         let is_group = raw.get("type").and_then(Value::as_str) == Some("group");
         if !is_group
-            && raw
+            && (raw
                 .get("serviceId")
                 .or_else(|| raw.get("uuid"))
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.eq_ignore_ascii_case(our_aci))
+                || is_in_system_contacts(&raw))
         {
             return true;
         }
@@ -7538,7 +7728,7 @@ impl SignalDb {
         }
         if is_group {
             // Accepted if we requested to join (`pendingAdminApprovalV2` includes our ACI) or were
-            // added by a trusted contact (`addedBy` has `profileSharing == true` or is us).
+            // added by a trusted contact (`addedBy` is us, in system contacts, or `profileSharing`).
             if raw
                 .get("pendingAdminApprovalV2")
                 .and_then(Value::as_array)
@@ -7558,10 +7748,11 @@ impl SignalDb {
                 }
                 if let Some(adder_cid) = self.find_conversation_id_by_service_id(adder)
                     && let Some(adder_raw) = self.get_conversation_raw(&adder_cid)
-                    && adder_raw
+                    && (adder_raw
                         .get("profileSharing")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
+                        || is_in_system_contacts(&adder_raw))
                 {
                     return true;
                 }
@@ -11426,7 +11617,7 @@ mod tests {
         db.clear_service_id_unregistered(alice);
         assert!(!db.is_service_id_unregistered(alice));
 
-        let pid = db.store_pending_envelope(alice, Some(alice), 1, now, now, true, None, b"proto").unwrap();
+        let pid = db.store_pending_envelope(alice, Some(alice), None, 1, now, now, true, None, b"proto").unwrap();
         assert_eq!(db.load_due_pending_envelopes(alice, now, 10).len(), 1);
         db.delete_pending_envelope(&pid);
         assert!(db.load_due_pending_envelopes(alice, now, 10).is_empty());
@@ -11524,8 +11715,8 @@ mod tests {
         assert!(after_noop.nonblocking_approval);
 
         // 4. Non-starving pending envelope exponential backoff + early delete buffer + cross-account isolation!
-        let p1 = db.store_pending_envelope(our_aci, Some(alice), 1, now, now, true, None, b"p1").unwrap();
-        let p2 = db.store_pending_envelope(our_aci, Some(alice), 1, now + 1, now + 1, true, None, b"p2").unwrap();
+        let p1 = db.store_pending_envelope(our_aci, Some(alice), None, 1, now, now, true, None, b"p1").unwrap();
+        let p2 = db.store_pending_envelope(our_aci, Some(alice), None, 1, now + 1, now + 1, true, None, b"p2").unwrap();
         db.mark_pending_envelope_retry(&p1, now);
         let due = db.load_due_pending_envelopes(our_aci, now, 1);
         assert_eq!(due.len(), 1);
@@ -12769,6 +12960,169 @@ mod tests {
         assert!(
             db_idx.has_pending_sync_transcript(&ver_qid),
             "verified:<aci> sync rows must NOT be pruned as orphaned message transcripts"
+        );
+
+        // 37. Round 17 C1: `normalize_service_id` NEVER panics on multibyte UTF-8 at byte 4!
+        assert_eq!(normalize_service_id("a🔥bc"), "a🔥bc");
+        assert_eq!(normalize_service_id("🔥"), "🔥");
+        assert_eq!(normalize_service_id("ABCD-EF"), "abcd-ef");
+        assert_eq!(normalize_service_id("pni:ABCD"), "PNI:abcd");
+
+        // 38. Round 17 H1: `store_pending_envelope` durably persists `source_e164` for replay!
+        let pend_id = db_idx
+            .store_pending_envelope(
+                our_aci,
+                Some("e164-only-peer-aci"),
+                Some("+15559990001"),
+                1,
+                now_ms(),
+                now_ms(),
+                false,
+                None,
+                b"dummy-plaintext",
+            )
+            .unwrap();
+        let due_rows = db_idx.load_due_pending_envelopes(our_aci, now_ms() + 10_000, 50);
+        let found_pend = due_rows
+            .iter()
+            .find(|r| r.id == pend_id)
+            .expect("pending envelope must be returned");
+        assert_eq!(found_pend.source_e164.as_deref(), Some("+15559990001"));
+        db_idx.delete_pending_envelope(&pend_id);
+
+        // 39. Round 17 M1: Atomic draft restore + submission deletion AND stale submission cleanup!
+        let sub_a = db_idx
+            .begin_submission_draft(&alice_cid, "caption A", true)
+            .unwrap()
+            .expect("submission A id");
+        let _ = db_idx
+            .set_conversation_draft_and_delete_submissions(
+                &alice_cid,
+                "caption A restored",
+                &[sub_a.clone()],
+            )
+            .unwrap();
+        assert_eq!(
+            db_idx.get_conversation_raw(&alice_cid).unwrap()["draft"].as_str(),
+            Some("caption A restored")
+        );
+        let sub_b = db_idx
+            .begin_submission_draft(&alice_cid, "stale caption", true)
+            .unwrap()
+            .expect("submission B id");
+        let sub_c = db_idx
+            .begin_submission_draft_with_stale(&alice_cid, "new caption", true, &[sub_b.clone()])
+            .unwrap()
+            .expect("submission C id");
+        let pending_subs: Vec<String> = db_idx
+            .conn
+            .prepare("SELECT id FROM aizu_pending_submissions WHERE conversation_id = ?1")
+            .unwrap()
+            .query_map([&alice_cid], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(!pending_subs.contains(&sub_a), "restored sub_a must be atomically deleted");
+        assert!(!pending_subs.contains(&sub_b), "stale sub_b must be atomically deleted");
+        assert!(pending_subs.contains(&sub_c), "new sub_c must be present");
+        db_idx.delete_pending_submission(&sub_c);
+
+        // 40. Round 17 M3: `load_all_long_message_attachments_json` reads normalized
+        //     `message_attachments` rows (editHistoryIndex -1 and >=0) and clears them cleanly!
+        let long_norm_ts = now_ms() + 50;
+        db_idx
+            .save_message(
+                &json!({
+                    "id": "m-r17-norm-long",
+                    "conversationId": alice_cid,
+                    "type": "incoming",
+                    "sourceServiceId": alice,
+                    "body": "truncated prefix",
+                    "sent_at": long_norm_ts,
+                    "timestamp": long_norm_ts,
+                    "received_at": long_norm_ts,
+                }),
+                false,
+            )
+            .unwrap();
+        db_idx
+            .conn
+            .execute(
+                "INSERT INTO message_attachments
+                 (messageId, editHistoryIndex, attachmentType, orderInMessage, conversationId, sentAt, size, contentType, transitCdnKey, transitCdnNumber, pending)
+                 VALUES ('m-r17-norm-long', -1, 'long-message', 0, ?1, ?2, 4096, 'text/x-signal-plain', 'cdn-long-key-1', 2, 1)",
+                params![&alice_cid, long_norm_ts as i64],
+            )
+            .unwrap();
+        let long_map = db_idx.load_all_long_message_attachments_json("m-r17-norm-long");
+        assert_eq!(
+            long_map.get(&-1).and_then(|v| v.get("cdnKey")).and_then(Value::as_str),
+            Some("cdn-long-key-1")
+        );
+        db_idx.clear_long_message_attachment_row("m-r17-norm-long", -1);
+        assert!(db_idx.load_all_long_message_attachments_json("m-r17-norm-long").is_empty());
+
+        // 41. Round 17 M4: `is_conversation_accepted_for_receipt` treats system address-book
+        //     contacts (`name` / `systemGivenName`) as trusted even before profile sharing!
+        let sys_peer = "abababab-abab-4aba-8aba-abababababab";
+        let sys_cid = db_idx.ensure_direct_conversation(sys_peer, None).unwrap();
+        {
+            let mut sraw = db_idx.get_conversation_raw(&sys_cid).unwrap();
+            sraw["profileSharing"] = json!(false);
+            sraw["systemGivenName"] = json!("Mom");
+            db_idx.upsert_conversation_raw(&sys_cid, &sraw).unwrap();
+        }
+        assert!(
+            db_idx.is_conversation_accepted_for_receipt(&sys_cid, our_aci),
+            "system address-book contact must be accepted for long-message fetch / receipts"
+        );
+
+        // 42. Round 17 L1: `mark_interrupted_sending_messages_as_failed` paginates past 200
+        //     pending edit rows so all 205 interrupted edits recover on a single launch!
+        let base_l1_ts = now_ms() + 1000;
+        for i in 0..205u64 {
+            let mid = format!("m-r17-l1-edit-{i:03}");
+            let ts = base_l1_ts + i;
+            db_idx
+                .save_message(
+                    &json!({
+                        "id": mid,
+                        "conversationId": alice_cid,
+                        "type": "outgoing",
+                        "body": "pending edit",
+                        "sent_at": ts,
+                        "timestamp": ts,
+                        "received_at": ts,
+                        "editMessageTimestamp": ts + 10,
+                        "aizuPendingEdit": true,
+                        "sendStateByConversationId": {
+                            &alice_cid: { "status": "Pending", "updatedAt": ts + 10 }
+                        },
+                        "editHistory": [
+                            { "body": "old", "timestamp": ts },
+                            {
+                                "body": "pending edit",
+                                "timestamp": ts + 10,
+                                "sendStateByConversationId": {
+                                    &alice_cid: { "status": "Pending", "updatedAt": ts + 10 }
+                                }
+                            }
+                        ]
+                    }),
+                    false,
+                )
+                .unwrap();
+        }
+        let recovered_l1 = db_idx.mark_interrupted_sending_messages_as_failed(0).unwrap();
+        assert!(
+            recovered_l1 >= 205,
+            "all 205 interrupted pending edits must recover in one startup pass (got {recovered_l1})"
+        );
+        let last_l1 = db_idx.get_message_raw("m-r17-l1-edit-204").unwrap();
+        assert!(last_l1.get("aizuPendingEdit").is_none());
+        assert_eq!(
+            last_l1["sendStateByConversationId"][&alice_cid]["status"].as_str(),
+            Some("Failed")
         );
     }
 }
