@@ -566,8 +566,78 @@ enum SingletonLockState {
 }
 
 #[cfg(unix)]
+fn proc_parent_pid_and_state(pid: u32) -> Option<(u32, char)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 1..)?.trim_start();
+    let mut parts = rest.split_whitespace();
+    let state = parts.next()?.chars().next()?;
+    let ppid = parts.next()?.parse::<u32>().ok()?;
+    Some((ppid, state))
+}
+
+#[cfg(unix)]
+fn cmdline_is_signal_client(cmdline_bytes: &[u8], exe_path: Option<&Path>) -> bool {
+    let args: Vec<String> = cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if args.is_empty() {
+        return false;
+    }
+    let argv0_base = Path::new(&args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&args[0])
+        .to_ascii_lowercase();
+    let exe_base = exe_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_end_matches(" (deleted)").to_ascii_lowercase());
+
+    let is_aizu_bin = |name: &str| name == "aizome-aizu" || name == ".aizome-aizu-wrapped";
+    if is_aizu_bin(&argv0_base) || exe_base.as_deref().is_some_and(is_aizu_bin) {
+        // Read-only probe and demo processes never contend for a writable Signal profile.
+        if args.iter().any(|a| a == "--verify-core" || a == "--demo") {
+            return false;
+        }
+        return true;
+    }
+
+    let is_signal_desktop_bin = |name: &str| name.contains("signal-desktop");
+    if is_signal_desktop_bin(&argv0_base)
+        || exe_base.as_deref().is_some_and(is_signal_desktop_bin)
+    {
+        return true;
+    }
+
+    let is_electron_bin = |name: &str| name == "electron" || name.starts_with("electron");
+    if is_electron_bin(&argv0_base) || exe_base.as_deref().is_some_and(is_electron_bin) {
+        return args.iter().skip(1).any(|a| {
+            let l = a.to_ascii_lowercase();
+            l.contains("signal-desktop") || l.contains("signal/resources")
+        });
+    }
+
+    false
+}
+
+#[cfg(unix)]
 fn any_other_signal_client_process_running() -> bool {
     let our_pid = std::process::id();
+    let mut ancestors = HashSet::new();
+    let mut cur = our_pid;
+    for _ in 0..64 {
+        if !ancestors.insert(cur) {
+            break;
+        }
+        match proc_parent_pid_and_state(cur) {
+            Some((ppid, _)) if ppid > 1 && ppid != cur => cur = ppid,
+            _ => break,
+        }
+    }
+
     let Ok(entries) = fs::read_dir("/proc") else {
         return true; // Fail closed if /proc is unreadable.
     };
@@ -578,14 +648,17 @@ fn any_other_signal_client_process_running() -> bool {
         let Ok(pid) = name.parse::<u32>() else {
             continue;
         };
-        if pid == our_pid {
+        if ancestors.contains(&pid) {
+            continue;
+        }
+        if matches!(proc_parent_pid_and_state(pid), Some((_, 'Z'))) {
             continue;
         }
         let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-        if lower.contains("signal-desktop") || lower.contains("aizome-aizu") {
+        let exe_path = fs::read_link(format!("/proc/{pid}/exe")).ok();
+        if cmdline_is_signal_client(&bytes, exe_path.as_deref()) {
             return true;
         }
     }
@@ -15045,5 +15118,51 @@ mod tests {
             !db_idx.is_signal_connection(h8_peer),
             "removed address-book contact with no other trust signal must NOT qualify as direct-call Signal Connection"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn singleton_process_detection_ignores_launcher_wrappers_and_matches_real_clients() {
+        // Sekka / Aizome launcher shell wrapper (`/bin/sh -c ... aizome-launch /path/to/aizome-aizu`)
+        // MUST NOT be misclassified as another running Aizu process!
+        assert!(!cmdline_is_signal_client(
+            b"/bin/sh\0-c\0exec 2>&1; \"$@\" & wait \"$!\"\0aizome-launch\0/home/callen/.local/bin/aizome-aizu\0",
+            Some(Path::new("/run/current-system/sw/bin/bash")),
+        ));
+        // Read-only `--verify-core` and `--demo` Aizu processes never contend for the live profile.
+        assert!(!cmdline_is_signal_client(
+            b"/home/callen/.local/bin/aizome-aizu\0--verify-core\0",
+            Some(Path::new("/home/callen/.local/bin/aizome-aizu")),
+        ));
+        assert!(!cmdline_is_signal_client(
+            b"/home/callen/.local/bin/aizome-aizu\0--demo\0",
+            Some(Path::new("/home/callen/.local/bin/aizome-aizu")),
+        ));
+        // Unrelated processes mentioning signal/aizu in arguments must NOT trigger false positives.
+        assert!(!cmdline_is_signal_client(
+            b"/usr/bin/steam-runtime-supervisor\0--terminate-when-signaled\0",
+            Some(Path::new("/usr/bin/steam-runtime-supervisor")),
+        ));
+        assert!(!cmdline_is_signal_client(
+            b"grep\0aizome-aizu\0/tmp/log\0",
+            Some(Path::new("/usr/bin/grep")),
+        ));
+        // Real Aizu (including atomically replaced `(deleted)` binary) and Signal-Desktop processes MUST match!
+        assert!(cmdline_is_signal_client(
+            b"/home/callen/.local/bin/aizome-aizu\0",
+            Some(Path::new("/home/callen/.local/bin/aizome-aizu")),
+        ));
+        assert!(cmdline_is_signal_client(
+            b"/home/callen/.local/bin/aizome-aizu\0",
+            Some(Path::new("/home/callen/.local/bin/aizome-aizu (deleted)")),
+        ));
+        assert!(cmdline_is_signal_client(
+            b"/nix/store/abc-signal-desktop/bin/.signal-desktop-wrapped\0--use-tray-icon\0",
+            Some(Path::new("/nix/store/abc-signal-desktop/bin/.signal-desktop-wrapped")),
+        ));
+        assert!(cmdline_is_signal_client(
+            b"/usr/bin/electron\0/usr/lib/signal-desktop/resources/app.asar\0",
+            Some(Path::new("/usr/lib/electron/electron")),
+        ));
     }
 }
