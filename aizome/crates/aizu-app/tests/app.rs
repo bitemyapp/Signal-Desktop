@@ -555,3 +555,95 @@ fn new_chat_rich_text_mentions_forwarding_and_voice_notes() {
     assert!(h.program().state.revealed_spoilers.contains(&spoiler_mention.id));
     h.render(w, 1.0);
 }
+
+#[test]
+fn timeline_scroll_wheel_moves_up_and_preserves_position_across_banners_and_overlays() {
+    let (mut h, w) = demo_harness();
+    let cid = h.program().state.active_conversation_id.clone().expect("active demo convo");
+    // Append enough messages so the timeline overflows vertically well past one viewport.
+    for i in 0..30 {
+        h.program_mut().state.composer.set_text(&format!("Scroll history message #{i:02}"));
+        h.send(Msg::ComposerSubmit);
+    }
+    h.render(w, 1.0);
+    assert!(
+        h.program().state.scroll_edges.overflow_y,
+        "timeline must overflow vertically with 30+ messages"
+    );
+    assert!(
+        h.program().state.scroll_edges.at_bottom,
+        "timeline should start pinned at bottom"
+    );
+
+    let timeline_rect = h.find_id(w, "timeline").expect("timeline scroll view rect");
+    let center = Point::new(
+        (timeline_rect.x0 + timeline_rect.x1) * 0.5,
+        (timeline_rect.y0 + timeline_rect.y1) * 0.5,
+    );
+    let newest_id = h.program().state.active_messages().last().expect("newest msg").id.clone();
+    let newest_before = h.find_id(w, &format!("msg-{newest_id}")).expect("newest msg rect");
+
+    // Scroll UP with the mouse wheel (negative y delta moves viewport up toward older messages).
+    for _ in 0..5 {
+        h.scroll(w, center, Vec2::new(0.0, -120.0));
+    }
+    h.render(w, 1.0);
+
+    assert!(
+        !h.program().state.scroll_edges.at_bottom,
+        "scrolling up with mouse wheel must NOT snap back to bottom"
+    );
+    assert!(
+        h.find(w, "Latest").is_some(),
+        "floating Latest jump pill should appear while scrolled up"
+    );
+    let newest_after_scroll = h.find_id(w, &format!("msg-{newest_id}")).expect("newest msg rect after scroll");
+    assert!(
+        newest_after_scroll.y0 > newest_before.y0 + 100.0,
+        "newest message must move downward as viewport scrolls up (before={}, after={})",
+        newest_before.y0,
+        newest_after_scroll.y0
+    );
+
+    // Continued upward mouse wheel scrolling while the floating Latest jump pill is mounted
+    // must keep moving upward toward earlier messages (overlay container must not swallow scroll).
+    for _ in 0..4 {
+        h.scroll(w, center, Vec2::new(0.0, -120.0));
+    }
+    h.render(w, 1.0);
+    let newest_after_more = h.find_id(w, &format!("msg-{newest_id}")).expect("newest msg rect after more scroll");
+    assert!(
+        newest_after_more.y0 > newest_after_scroll.y0 + 100.0,
+        "scrolling further up while Latest pill is visible must continue scrolling (prev={}, next={})",
+        newest_after_scroll.y0,
+        newest_after_more.y0
+    );
+
+    // Showing/dismissing a status banner, toggling inspector, and opening/closing overlays
+    // must NOT remount the timeline scroll view or snap back to the bottom!
+    h.send(Msg::CopyMessageText("Copied!".into()));
+    h.render(w, 1.0);
+    assert!(!h.program().state.scroll_edges.at_bottom, "status banner must preserve scroll position");
+    h.send(Msg::DismissBanner);
+    h.render(w, 1.0);
+    assert!(!h.program().state.scroll_edges.at_bottom, "dismissing banner must preserve scroll position");
+
+    h.send(Msg::ToggleInspector);
+    h.render(w, 1.0);
+    assert!(!h.program().state.scroll_edges.at_bottom, "opening inspector must preserve scroll position");
+    h.send(Msg::ToggleInspector);
+    h.render(w, 1.0);
+    assert!(!h.program().state.scroll_edges.at_bottom, "closing inspector must preserve scroll position");
+
+    h.send(Msg::OpenGlobalSearch);
+    h.render(w, 1.0);
+    h.send(Msg::CloseOverlay);
+    h.render(w, 1.0);
+    assert!(!h.program().state.scroll_edges.at_bottom, "closing overlay must preserve scroll position");
+
+    // Clicking the floating Latest pill snaps cleanly back to the bottom.
+    assert!(h.click_text(w, "Latest"), "floating Latest pill must be clickable");
+    h.render(w, 1.0);
+    assert!(h.program().state.scroll_edges.at_bottom, "clicking Latest must return to bottom");
+    let _ = cid;
+}

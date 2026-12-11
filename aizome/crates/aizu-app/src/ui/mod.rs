@@ -42,8 +42,8 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
         Phase::Ready => view_workspace(state),
     };
 
-    let with_banner: Element<Msg> = if let Some((msg, is_error)) = &state.status_banner {
-        let banner = container(
+    let banner_slot: Element<Msg> = if let Some((msg, is_error)) = &state.status_banner {
+        container(
             row![
                 icon(if *is_error { Icon::CircleX } else { Icon::CircleCheck }).size(14.0).role(if *is_error {
                     Role::Danger
@@ -59,19 +59,18 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
         .fill(Tone::Chrome)
         .edges(Edge::Line, Sides::BOTTOM)
         .left_bar(if *is_error { Edge::Color(Color::rgb(0.84, 0.27, 0.32)) } else { Edge::Focus }, 3.0)
-        .width(Fill);
-
-        column![banner, base].width(Fill).height(Fill).into()
+        .width(Fill)
+        .into()
     } else {
-        base
+        space(0.0)
     };
 
-    let with_call: Element<Msg> = if let Some(call) = &state.active_call {
+    let (fullscreen_call, call_slot): (Option<Element<Msg>>, Element<Msg>) = if let Some(call) = &state.active_call {
         if call.is_group_call {
             if state.video_call_expanded {
-                view_group_call_stage(state, call, true)
+                (Some(view_group_call_stage(state, call, true)), space(0.0))
             } else {
-                column![view_group_call_stage(state, call, false), with_banner].width(Fill).height(Fill).into()
+                (None, view_group_call_stage(state, call, false))
             }
         } else {
             let show_video_stage = call.phase != CallPhase::IncomingRinging
@@ -82,22 +81,31 @@ pub fn view_root(state: &AizuState) -> Element<Msg> {
                     || state.local_video_frame.is_some());
             if show_video_stage {
                 if state.video_call_expanded {
-                    view_video_stage(state, call, true)
+                    (Some(view_video_stage(state, call, true)), space(0.0))
                 } else {
-                    column![view_video_stage(state, call, false), with_banner].width(Fill).height(Fill).into()
+                    (None, view_video_stage(state, call, false))
                 }
             } else {
-                column![view_call_bar(call), with_banner].width(Fill).height(Fill).into()
+                (None, view_call_bar(call))
             }
         }
     } else {
-        with_banner
+        (None, space(0.0))
     };
 
-    let root: Element<Msg> = match &state.overlay {
-        Overlay::None => with_call,
-        overlay => stack![with_call, view_overlay(state, overlay)].width(Fill).height(Fill).into(),
+    // Keep `base` at a fixed tree path across status banners, call bars, and overlays so
+    // transient UIchrome never changes ancestor `NodeId`s or resets timeline scroll state.
+    let with_call: Element<Msg> = if let Some(fs) = fullscreen_call {
+        fs
+    } else {
+        column![call_slot, banner_slot, base].width(Fill).height(Fill).into()
     };
+
+    let mut root_layers: Vec<Element<Msg>> = vec![with_call];
+    if !matches!(state.overlay, Overlay::None) {
+        root_layers.push(view_overlay(state, &state.overlay));
+    }
+    let root: Element<Msg> = stack(root_layers).width(Fill).height(Fill).into();
 
     let overlay_open = !matches!(state.overlay, Overlay::None);
     let quick_switcher_open = matches!(state.overlay, Overlay::QuickSwitcher { .. });
@@ -558,13 +566,14 @@ fn view_workspace(state: &AizuState) -> Element<Msg> {
     let left = view_sidebar(state);
     let center = view_conversation_pane(state);
 
-    let main_area: Element<Msg> = if state.inspector_open
+    let inspector_slot: Element<Msg> = if state.inspector_open
         && let Some(convo) = state.active_conversation()
     {
-        row![center, view_inspector(state, convo)].width(Fill).height(Fill).into()
+        view_inspector(state, convo)
     } else {
-        center
+        space(0.0)
     };
+    let main_area: Element<Msg> = row![center, inspector_slot].width(Fill).height(Fill).into();
 
     split(left, main_area).first_size(state.sidebar_width).min_sizes(220.0, 420.0).width(Fill).height(Fill).into()
 }

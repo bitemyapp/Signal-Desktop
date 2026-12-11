@@ -938,7 +938,7 @@ impl AizuApp {
         }
         self.state.unseen_while_scrolled_up = 0;
         self.state.snap_bottom_token += 1;
-        self.state.scroll_edges.at_bottom = true;
+        self.state.scroll_edges = ScrollEdges { at_bottom: true, near_top: false, overflow_y: false };
         self.state.highlighted_message_id = None;
         self.state.in_chat_search_open = false;
         self.state.in_chat_query.clear();
@@ -1791,6 +1791,8 @@ impl Program for AizuApp {
                 match result {
                     Ok((mut msgs, has_more)) => {
                         self.state.has_more_older.insert(conversation_id.clone(), has_more);
+                        let is_active =
+                            self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str());
                         if prepend {
                             let entry = self.state.messages.entry(conversation_id.clone()).or_default();
                             let existing_ids: std::collections::HashSet<String> =
@@ -1800,13 +1802,17 @@ impl Program for AizuApp {
                                 msgs.append(entry);
                                 *entry = msgs;
                                 entry.sort_by(|a, b| a.received_at.cmp(&b.received_at).then_with(|| a.id.cmp(&b.id)));
-                                self.state.prepend_token += 1;
+                                if is_active {
+                                    self.state.prepend_token += 1;
+                                }
                             }
                         } else {
                             self.state.messages.insert(conversation_id.clone(), msgs);
-                            self.state.snap_bottom_token += 1;
+                            if is_active {
+                                self.state.snap_bottom_token += 1;
+                            }
                         }
-                        if self.state.active_conversation_id.as_deref() == Some(conversation_id.as_str()) {
+                        if is_active {
                             self.queue_active_media_decodes(cx);
                         }
                     }

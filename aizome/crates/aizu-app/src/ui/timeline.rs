@@ -389,6 +389,7 @@ fn view_timeline_stage(state: &AizuState, convo: &WireConversation) -> Element<M
         .width(Fill)
         .height(Fill);
 
+    let mut layers: Vec<Element<Msg>> = vec![timeline_scroll.into()];
     if !state.scroll_edges.at_bottom && state.scroll_edges.overflow_y {
         let label = if state.unseen_while_scrolled_up > 0 {
             format!("{} new", state.unseen_while_scrolled_up)
@@ -397,14 +398,18 @@ fn view_timeline_stage(state: &AizuState, convo: &WireConversation) -> Element<M
         };
         let jump_pill = container(button(label).icon(Icon::ArrowDown).primary().compact().on_press(Msg::JumpToBottom))
             .padding([0.0, 18.0, 14.0, 0.0]);
-
-        stack![timeline_scroll, container(jump_pill).align_x(Align::End).align_y(Align::End).width(Fill).height(Fill),]
-            .width(Fill)
-            .height(Fill)
-            .into()
-    } else {
-        timeline_scroll.into()
+        layers.push(
+            container(jump_pill)
+                .align_x(Align::End)
+                .align_y(Align::End)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+        );
     }
+    // Always keep `timeline_scroll` inside the same `stack` parent so flipping `at_bottom`
+    // to show/hide the floating jump pill never changes its `NodeId` or resets `ScrollState`!
+    stack(layers).width(Fill).height(Fill).into()
 }
 
 fn view_date_divider(ts_ms: u64) -> Element<Msg> {
