@@ -20,6 +20,7 @@
   - `❖↑` / `❖↓` — Previous / Next conversation
   - `Enter` sends, `⇧Enter` inserts a newline, `↑` in an empty composer edits your last sent message, `⎋` cancels reply/edit or closes overlays, and `❖V` pastes clipboard images directly as attachments.
   - Supports rich text (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `||spoiler||`), `@mention` autocomplete in groups, message forwarding, message-request Accept/Delete/Block, disappearing-message auto-expiry, and native Ogg Opus voice-note recording & inline playback.
+  - Web addresses in messages are links that open in your browser: the same ones Signal Desktop makes, leaving out those made to look like another site.
 - **Built-in offline preview**: Run `aizome-aizu --demo` to explore the full interface with synthetic data without touching any profile or keyring.
 
 ## Usage

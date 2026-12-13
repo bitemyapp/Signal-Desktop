@@ -3372,7 +3372,7 @@ impl Program for AizuApp {
                 }
             }
             Msg::OpenExternalUrl(url) => {
-                // Security: allowlist http/https only for untrusted remote link previews.
+                // Security: allowlist http/https only for untrusted message links and link previews.
                 let trimmed = url.trim();
                 let lower = trimmed.to_ascii_lowercase();
                 if lower.starts_with("https://") || lower.starts_with("http://") {

@@ -52,6 +52,7 @@ Rather than hacking around toolkit gaps in app code, general-purpose messaging p
 
 - **`Scroll` (`src/widgets/scroll.rs`)**: `ScrollEdges { at_bottom, near_top, overflow_y }`, `stick_to_bottom(bool)`, `scroll_to_bottom(u64)`, `preserve_top_prepend(u64)` (delta-adjusted scroll preservation when prepending older history), edge-transition-only `on_edge_change(...)`, and hit-testing priority for the scrollbar track/thumb over full-width clickable rows.
 - **`TextEditor` (`src/widgets/text_editor.rs`)**: `submit_on_return(Msg)` (Enter submits, Shift+Enter inserts newline, IME preedit respected), `auto_height(min, max)`, `on_escape(Msg)`, `on_up_when_empty(Msg)`, and `on_paste_non_text(Msg)` (for clipboard image paste).
+- **`RichText` (`src/text.rs`)**: `Span::link(target)` and `on_link(Msg)`: links that take clicks on any of their wrapped lines, while presses beside them, right clicks and `⌃`-clicks go to what's around the text.
 - **`Container` (`src/widgets/layout.rs`)**: `left_bar(Edge, f64)` hashed independently of `.border(..)`.
 - **Icons (`icons/lucide/`)**: Added ISC Lucide SVGs `check-check`, `paperclip`, `smile`, `reply`, and `forward`.
 

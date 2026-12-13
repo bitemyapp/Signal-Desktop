@@ -647,3 +647,53 @@ fn timeline_scroll_wheel_moves_up_and_preserves_position_across_banners_and_over
     assert!(h.program().state.scroll_edges.at_bottom, "clicking Latest must return to bottom");
     let _ = cid;
 }
+
+#[test]
+fn addresses_in_messages_open_in_the_browser_from_any_of_their_lines() {
+    const URL: &str = "https://x.com/_Sentrytower/status/2131099205452153120?a=sBI0jnA7nVT8ffcw2CA&s=20";
+    let (mut h, w) = demo_harness();
+    let cid = h.program().state.active_conversation_id.clone().expect("active chat");
+    // An incoming message and one with formatting of its own.
+    let messages = h.program_mut().state.messages.get_mut(&cid).expect("messages");
+    let incoming = |m: &&aizu_protocol::WireMessage| m.kind == aizu_protocol::MessageKind::Incoming;
+    let mut msg = messages.iter().find(incoming).expect("an incoming message").clone();
+    (msg.quote, msg.attachments, msg.link_previews) = (None, vec![], vec![]);
+    msg.id = "link-plain".into();
+    msg.body = format!("the thing I've been working on: {URL}");
+    messages.push(msg.clone());
+    msg.id = "link-bold".into();
+    msg.body_ranges = vec![aizu_protocol::WireBodyRange {
+        start: 0,
+        length: 9,
+        kind: aizu_protocol::BodyRangeKind::Bold,
+        mention_aci: None,
+        mention_name: None,
+    }];
+    messages.push(msg);
+    h.send(Msg::JumpToBottom);
+    h.render(w, 1.0);
+
+    for id in ["link-plain", "link-bold"] {
+        let bubble = h.find_id(w, &format!("msg-{id}")).expect("the message");
+        let lines: Vec<Rect> = h
+            .inspected(w)
+            .iter()
+            .flat_map(|e| e["parts"].as_array().cloned().unwrap_or_default())
+            .filter(|part| part["name"] == URL)
+            .map(|part| {
+                let r: Vec<f64> = part["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+                Rect::from_origin_size((r[0], r[1]), (r[2], r[3]))
+            })
+            .filter(|r| bubble.contains(r.center()))
+            .collect();
+        assert!(lines.len() >= 2, "the address wraps in {id}: {lines:?}");
+        for line in lines {
+            h.platform.opened_urls.clear();
+            h.click(w, line.center());
+            assert_eq!(h.platform.opened_urls, [URL], "{id} at {line:?}");
+        }
+    }
+    let snap_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/aizu-snapshots");
+    std::fs::create_dir_all(&snap_dir).expect("create snapshot dir");
+    h.save_png(w, snap_dir.join("09-links-night.png"), 2.0);
+}

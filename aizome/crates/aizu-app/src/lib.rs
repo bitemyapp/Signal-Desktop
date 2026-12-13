@@ -4,6 +4,7 @@ pub mod app;
 pub mod demo;
 pub mod format;
 pub mod instance;
+pub mod links;
 pub mod media;
 pub mod qr;
 pub mod state;

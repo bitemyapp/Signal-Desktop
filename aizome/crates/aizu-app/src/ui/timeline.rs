@@ -14,6 +14,7 @@ use crate::format::{
     day_key, format_bytes, format_date_divider, format_duration_ms, format_expire_timer, format_message_time,
     signal_accent_color,
 };
+use crate::links::{Link, find_links};
 use crate::state::{AizuState, Msg};
 use crate::ui::composer::view_composer;
 use crate::ui::sidebar::avatar_tile;
@@ -841,14 +842,27 @@ fn fit_dimensions(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
     ((w * scale).round().max(80.0), (h * scale).round().max(60.0))
 }
 
-/// Compute rendered text spans for a message with Signal `BodyRange` formatting and mentions.
-fn build_rich_message_spans(msg: &WireMessage, revealed: bool) -> Vec<(String, Span)> {
+/// The links of a message's text. A body still being fetched may stop in the middle of an
+/// address, so a link that runs up to its end isn't one yet.
+fn message_links(msg: &WireMessage) -> Vec<Link> {
+    let mut links = find_links(&msg.body);
+    if msg.body_incomplete {
+        links.retain(|l| l.range.end < msg.body.len());
+    }
+    links
+}
+
+/// Compute rendered text spans for a message with Signal `BodyRange` formatting, mentions and links.
+fn build_rich_message_spans(msg: &WireMessage, mut links: Vec<Link>, revealed: bool) -> Vec<(String, Span)> {
     // Map UTF-16 code-unit offsets to UTF-8 byte indices safely.
     let mut u16_to_byte: Vec<(u32, usize)> = Vec::new();
     let mut u16_off = 0u32;
-    for (byte_idx, ch) in msg.body.char_indices() {
-        u16_to_byte.push((u16_off, byte_idx));
-        u16_off += ch.len_utf16() as u32;
+    // Only formatting has UTF-16 offsets: a message with nothing but links needs no map.
+    if !msg.body_ranges.is_empty() {
+        for (byte_idx, ch) in msg.body.char_indices() {
+            u16_to_byte.push((u16_off, byte_idx));
+            u16_off += ch.len_utf16() as u32;
+        }
     }
     u16_to_byte.push((u16_off, msg.body.len()));
 
@@ -871,15 +885,26 @@ fn build_rich_message_spans(msg: &WireMessage, revealed: bool) -> Vec<(String, S
             mapped_ranges.push((s, e, r));
         }
     }
+    // A link shows all of where it leads: not one with a part masked, which opening it would give
+    // away, or with a part shown as someone's name.
+    links.retain(|l| {
+        !mapped_ranges.iter().any(|&(s, e, r)| {
+            let covers = r.kind == BodyRangeKind::Mention || (r.kind == BodyRangeKind::Spoiler && !revealed);
+            covers && s < l.range.end && l.range.start < e
+        })
+    });
+    cuts.extend(links.iter().flat_map(|l| [l.range.start, l.range.end]));
     cuts.sort_unstable();
     cuts.dedup();
 
+    let mut links = links.iter().peekable();
     let mut spans: Vec<(String, Span)> = Vec::new();
     for win in cuts.windows(2) {
         let (s, e) = (win[0], win[1]);
         if s >= e {
             continue;
         }
+        while links.next_if(|l| l.range.end <= s).is_some() {}
         let slice = &msg.body[s..e];
         let mut is_bold = false;
         let mut is_italic = false;
@@ -954,23 +979,28 @@ fn build_rich_message_spans(msg: &WireMessage, revealed: bool) -> Vec<(String, S
         if is_mono {
             sp = sp.mono().background(Color::rgba(0.5, 0.5, 0.55, 0.14));
         }
+        if let Some(link) = links.peek().filter(|l| l.range.start <= s) {
+            sp = sp.link(link.url.as_str());
+        }
         spans.push((slice.to_owned(), sp));
     }
     spans
 }
 
 /// Render message body with Signal `BodyRange` rich formatting (Bold, Italic, Strikethrough,
-/// Monospace, clickable Spoiler reveal) and `@Name` mention resolution using UTF-16 offsets.
+/// Monospace, clickable Spoiler reveal), `@Name` mention resolution using UTF-16 offsets, and
+/// links that open in the browser.
 fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> {
-    if msg.body_ranges.is_empty() {
+    let links = message_links(msg);
+    if msg.body_ranges.is_empty() && links.is_empty() {
         return text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into();
     }
 
     let revealed = state.revealed_spoilers.contains(&msg.id);
     let has_spoiler = msg.body_ranges.iter().any(|r| r.kind == BodyRangeKind::Spoiler);
-    let spans: Vec<Span> = build_rich_message_spans(msg, revealed).into_iter().map(|(_, s)| s).collect();
+    let spans: Vec<Span> = build_rich_message_spans(msg, links, revealed).into_iter().map(|(_, s)| s).collect();
 
-    let rt = rich_text(spans).font(FontSpec::ui(13.5)).wrap().width(Shrink);
+    let rt = rich_text(spans).font(FontSpec::ui(13.5)).wrap().width(Shrink).on_link(Msg::OpenExternalUrl);
     if has_spoiler && !revealed {
         mouse_area(rt).on_press(Msg::RevealSpoiler(msg.id.clone())).into()
     } else {
@@ -1051,9 +1081,8 @@ mod tests {
     use super::*;
     use aizu_protocol::{MessageKind, WireBodyRange};
 
-    #[test]
-    fn spoiler_covering_mention_masks_until_revealed() {
-        let msg = WireMessage {
+    fn message(body: &str, body_ranges: Vec<WireBodyRange>) -> WireMessage {
+        WireMessage {
             id: "m1".into(),
             conversation_id: "c1".into(),
             timestamp: 1,
@@ -1063,24 +1092,9 @@ mod tests {
             author_id: "a1".into(),
             author_name: "Bob".into(),
             author_color: "blue".into(),
-            body: "\u{FFFC}".into(),
+            body: body.into(),
             body_incomplete: false,
-            body_ranges: vec![
-                WireBodyRange {
-                    start: 0,
-                    length: 1,
-                    kind: BodyRangeKind::Mention,
-                    mention_aci: Some("11111111-1111-4111-8111-111111111111".into()),
-                    mention_name: Some("SecretPerson".into()),
-                },
-                WireBodyRange {
-                    start: 0,
-                    length: 1,
-                    kind: BodyRangeKind::Spoiler,
-                    mention_aci: None,
-                    mention_name: None,
-                },
-            ],
+            body_ranges,
             is_edited: false,
             edit_timestamp: None,
             is_deleted: false,
@@ -1096,12 +1110,73 @@ mod tests {
             sticker_emoji: None,
             is_sticker: false,
             has_story_reply: false,
+        }
+    }
+
+    fn range(start: u32, length: u32, kind: BodyRangeKind) -> WireBodyRange {
+        WireBodyRange { start, length, kind, mention_aci: None, mention_name: None }
+    }
+
+    /// The runs a message shows, each with what it opens.
+    fn runs(msg: &WireMessage, revealed: bool) -> Vec<(String, Option<String>)> {
+        build_rich_message_spans(msg, message_links(msg), revealed)
+            .into_iter()
+            .map(|(text, span)| (text, span.link.map(|l| l.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn spoiler_covering_mention_masks_until_revealed() {
+        let mention = WireBodyRange {
+            mention_aci: Some("11111111-1111-4111-8111-111111111111".into()),
+            mention_name: Some("SecretPerson".into()),
+            ..range(0, 1, BodyRangeKind::Mention)
         };
+        let msg = message("\u{FFFC}", vec![mention, range(0, 1, BodyRangeKind::Spoiler)]);
+        assert_eq!(runs(&msg, false), [("██████".to_owned(), None)]);
+        assert_eq!(runs(&msg, true), [("@SecretPerson".to_owned(), None)]);
+    }
 
-        let hidden: Vec<String> = build_rich_message_spans(&msg, false).into_iter().map(|(t, _)| t).collect();
-        assert_eq!(hidden, vec!["██████"]);
+    #[test]
+    fn links_keep_the_formatting_they_cross() {
+        // Bold from inside the address to the end of the text.
+        let msg = message("🔥 see https://signal.org/a now", vec![range(22, 9, BodyRangeKind::Bold)]);
+        let url = Some("https://signal.org/a".to_owned());
+        assert_eq!(
+            runs(&msg, true),
+            [
+                ("🔥 see ".to_owned(), None),
+                ("https://signal.".to_owned(), url.clone()),
+                ("org/a".to_owned(), url),
+                (" now".to_owned(), None),
+            ]
+        );
+    }
 
-        let shown: Vec<String> = build_rich_message_spans(&msg, true).into_iter().map(|(t, _)| t).collect();
-        assert_eq!(shown, vec!["@SecretPerson"]);
+    #[test]
+    fn a_link_never_gives_away_a_spoiler() {
+        let body = "https://signal.org/secret and https://signal.org/a";
+        for spoiler in [range(0, 25, BodyRangeKind::Spoiler), range(19, 6, BodyRangeKind::Spoiler)] {
+            let msg = message(body, vec![spoiler]);
+            let opens = |revealed| runs(&msg, revealed).into_iter().filter_map(|(_, url)| url).collect::<Vec<_>>();
+            assert_eq!(opens(false), ["https://signal.org/a"]);
+            assert!(opens(true).contains(&"https://signal.org/secret".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_name_shown_over_an_address_leaves_no_link() {
+        let mention = WireBodyRange { mention_name: Some("Bob".into()), ..range(8, 12, BodyRangeKind::Mention) };
+        let msg = message("https://evil.example/signal.org", vec![mention]);
+        assert!(runs(&msg, true).iter().all(|(_, url)| url.is_none()));
+    }
+
+    #[test]
+    fn an_address_cut_short_is_not_a_link_yet() {
+        let mut msg = message("https://signal.org/a then https://signal.org/lo", vec![]);
+        msg.body_incomplete = true;
+        assert_eq!(message_links(&msg).iter().map(|l| l.url.as_str()).collect::<Vec<_>>(), ["https://signal.org/a"]);
+        msg.body_incomplete = false;
+        assert_eq!(message_links(&msg).len(), 2);
     }
 }

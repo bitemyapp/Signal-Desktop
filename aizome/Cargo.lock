@@ -148,6 +148,8 @@ dependencies = [
  "aizu-protocol",
  "chrono",
  "env_logger",
+ "icu_properties",
+ "idna",
  "image",
  "libc",
  "log",
@@ -158,6 +160,7 @@ dependencies = [
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
  "unicode-segmentation",
+ "url",
  "zeroize",
 ]
 
