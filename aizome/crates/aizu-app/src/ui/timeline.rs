@@ -4,6 +4,7 @@
 //! floating "↓ Latest" jump pill.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use aizome_kit::{column, prelude::*, row, stack};
 use aizu_protocol::{
@@ -495,7 +496,7 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
     // Attachments (images, voice notes, files) — strictly hidden for deleted or view-once messages.
     if !msg.is_deleted && !msg.is_view_once {
         for att in &msg.attachments {
-            content.push(view_attachment_card(state, msg, att));
+            content.push(view_attachment_card(state, msg, att, highlighted));
         }
     }
 
@@ -525,7 +526,7 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
             .into(),
         );
     } else if !msg.body.is_empty() {
-        content.push(view_rich_message_body(state, msg));
+        content.push(view_rich_message_body(state, msg, highlighted));
     }
 
     // Link preview cards
@@ -672,13 +673,19 @@ fn view_message_row(state: &AizuState, msg: &WireMessage, show_author: bool, gro
     let is_note_to_self = state
         .active_conversation()
         .is_some_and(|c| c.is_note_to_self);
-    context_menu(row_el, build_message_context_menu(msg, is_note_to_self))
+    let revealed = state.revealed_spoilers.contains(&msg.id);
+    context_menu(row_el, build_message_context_menu(msg, is_note_to_self, revealed))
         .key(format!("msg-{}", msg.id))
         .id(format!("msg-{}", msg.id))
         .into()
 }
 
-fn view_attachment_card(state: &AizuState, msg: &WireMessage, att: &WireAttachment) -> Element<Msg> {
+fn view_attachment_card(
+    state: &AizuState,
+    msg: &WireMessage,
+    att: &WireAttachment,
+    highlighted: bool,
+) -> Element<Msg> {
     let media_key = format!("att:{}:{}", msg.id, att.index);
 
     if att.is_image() {
@@ -719,7 +726,7 @@ fn view_attachment_card(state: &AizuState, msg: &WireMessage, att: &WireAttachme
         if let Some(cap) = &att.caption
             && !cap.is_empty()
         {
-            col_items.push(text(cap.clone()).size(12.0).role(Role::Text2).wrap().into());
+            col_items.push(view_linkified_caption(cap, highlighted));
         }
         return column(col_items).spacing(4.0).into();
     }
@@ -842,6 +849,36 @@ fn fit_dimensions(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
     ((w * scale).round().max(80.0), (h * scale).round().max(60.0))
 }
 
+fn view_linkified_caption(caption: &str, highlighted: bool) -> Element<Msg> {
+    let links = find_links(caption);
+    if links.is_empty() {
+        return text(caption.to_owned()).size(12.0).role(Role::Text2).wrap().into();
+    }
+    let mut spans = Vec::with_capacity(links.len() * 2 + 1);
+    let mut pos = 0usize;
+    for link in links {
+        if link.range.start > pos {
+            spans.push(Span::new(&caption[pos..link.range.start]));
+        }
+        let mut sp = Span::new(&caption[link.range.clone()]).link(link.url.as_str());
+        if highlighted {
+            sp = sp.role(Role::OnSelection);
+        }
+        spans.push(sp);
+        pos = link.range.end;
+    }
+    if pos < caption.len() {
+        spans.push(Span::new(&caption[pos..]));
+    }
+    rich_text(spans)
+        .font(FontSpec::ui(12.0))
+        .role(Role::Text2)
+        .wrap()
+        .width(Shrink)
+        .on_link(Msg::OpenExternalUrl)
+        .into()
+}
+
 /// The links of a message's text. A body still being fetched may stop in the middle of an
 /// address, so a link that runs up to its end isn't one yet.
 fn message_links(msg: &WireMessage) -> Vec<Link> {
@@ -852,17 +889,16 @@ fn message_links(msg: &WireMessage) -> Vec<Link> {
     links
 }
 
-/// Compute rendered text spans for a message with Signal `BodyRange` formatting, mentions and links.
-fn build_rich_message_spans(msg: &WireMessage, mut links: Vec<Link>, revealed: bool) -> Vec<(String, Span)> {
-    // Map UTF-16 code-unit offsets to UTF-8 byte indices safely.
+/// Resolve UTF-16 `BodyRange`s on `msg.body` into valid UTF-8 byte ranges.
+fn map_body_ranges_to_bytes(msg: &WireMessage) -> Vec<(usize, usize, &aizu_protocol::WireBodyRange)> {
+    if msg.body_ranges.is_empty() {
+        return Vec::new();
+    }
     let mut u16_to_byte: Vec<(u32, usize)> = Vec::new();
     let mut u16_off = 0u32;
-    // Only formatting has UTF-16 offsets: a message with nothing but links needs no map.
-    if !msg.body_ranges.is_empty() {
-        for (byte_idx, ch) in msg.body.char_indices() {
-            u16_to_byte.push((u16_off, byte_idx));
-            u16_off += ch.len_utf16() as u32;
-        }
+    for (byte_idx, ch) in msg.body.char_indices() {
+        u16_to_byte.push((u16_off, byte_idx));
+        u16_off += ch.len_utf16() as u32;
     }
     u16_to_byte.push((u16_off, msg.body.len()));
 
@@ -873,26 +909,89 @@ fn build_rich_message_spans(msg: &WireMessage, mut links: Vec<Link>, revealed: b
         }
     };
 
-    // Collect sorted split boundaries.
-    let mut cuts: Vec<usize> = vec![0, msg.body.len()];
-    let mut mapped_ranges: Vec<(usize, usize, &aizu_protocol::WireBodyRange)> = Vec::new();
+    let mut mapped_ranges = Vec::with_capacity(msg.body_ranges.len());
     for r in &msg.body_ranges {
         let s = resolve_byte(r.start);
         let e = resolve_byte(r.start.saturating_add(r.length));
         if s < e && e <= msg.body.len() {
-            cuts.push(s);
-            cuts.push(e);
             mapped_ranges.push((s, e, r));
         }
     }
-    // A link shows all of where it leads: not one with a part masked, which opening it would give
-    // away, or with a part shown as someone's name.
+    mapped_ranges
+}
+
+/// Drop links overlapping mentions or unrevealed spoilers so hidden text is never leaked.
+fn retain_visible_links(
+    links: &mut Vec<Link>,
+    mapped_ranges: &[(usize, usize, &aizu_protocol::WireBodyRange)],
+    revealed: bool,
+) {
     links.retain(|l| {
         !mapped_ranges.iter().any(|&(s, e, r)| {
             let covers = r.kind == BodyRangeKind::Mention || (r.kind == BodyRangeKind::Spoiler && !revealed);
             covers && s < l.range.end && l.range.start < e
         })
     });
+}
+
+/// Collect unique visible URLs from a message's body, attachment captions, and link previews
+/// (strictly omitting links inside deleted/view-once tombstones, unrevealed spoilers, or
+/// incomplete trailing bodies).
+fn collect_visible_message_urls(msg: &WireMessage, revealed: bool) -> Vec<String> {
+    if msg.is_deleted || msg.is_view_once {
+        return Vec::new();
+    }
+    let mut urls = Vec::new();
+    let mut push_unique = |url: String| {
+        if !urls.iter().any(|u| u == &url) {
+            urls.push(url);
+        }
+    };
+    if !msg.body.is_empty() {
+        let mut links = message_links(msg);
+        if !links.is_empty() {
+            let mapped = map_body_ranges_to_bytes(msg);
+            retain_visible_links(&mut links, &mapped, revealed);
+            for link in links {
+                push_unique(link.url);
+            }
+        }
+    }
+    for att in &msg.attachments {
+        if let Some(cap) = &att.caption {
+            for link in find_links(cap) {
+                push_unique(link.url);
+            }
+        }
+    }
+    for lp in &msg.link_previews {
+        let trimmed = lp.url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            push_unique(trimmed.to_owned());
+        }
+    }
+    urls
+}
+
+/// Compute rendered text spans for a message with Signal `BodyRange` formatting, mentions and links.
+fn build_rich_message_spans(
+    msg: &WireMessage,
+    mut links: Vec<Link>,
+    revealed: bool,
+    highlighted: bool,
+) -> Vec<(String, Span)> {
+    let mapped_ranges = map_body_ranges_to_bytes(msg);
+
+    // Collect sorted split boundaries.
+    let mut cuts: Vec<usize> = vec![0, msg.body.len()];
+    for &(s, e, _) in &mapped_ranges {
+        cuts.push(s);
+        cuts.push(e);
+    }
+    // A link shows all of where it leads: not one with a part masked, which opening it would give
+    // away, or with a part shown as someone's name.
+    retain_visible_links(&mut links, &mapped_ranges, revealed);
     cuts.extend(links.iter().flat_map(|l| [l.range.start, l.range.end]));
     cuts.sort_unstable();
     cuts.dedup();
@@ -981,6 +1080,9 @@ fn build_rich_message_spans(msg: &WireMessage, mut links: Vec<Link>, revealed: b
         }
         if let Some(link) = links.peek().filter(|l| l.range.start <= s) {
             sp = sp.link(link.url.as_str());
+            if highlighted {
+                sp = sp.role(Role::OnSelection);
+            }
         }
         spans.push((slice.to_owned(), sp));
     }
@@ -990,7 +1092,7 @@ fn build_rich_message_spans(msg: &WireMessage, mut links: Vec<Link>, revealed: b
 /// Render message body with Signal `BodyRange` rich formatting (Bold, Italic, Strikethrough,
 /// Monospace, clickable Spoiler reveal), `@Name` mention resolution using UTF-16 offsets, and
 /// links that open in the browser.
-fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> {
+fn view_rich_message_body(state: &AizuState, msg: &WireMessage, highlighted: bool) -> Element<Msg> {
     let links = message_links(msg);
     if msg.body_ranges.is_empty() && links.is_empty() {
         return text(msg.body.clone()).size(13.5).wrap().width(Shrink).selectable().into();
@@ -998,7 +1100,8 @@ fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> 
 
     let revealed = state.revealed_spoilers.contains(&msg.id);
     let has_spoiler = msg.body_ranges.iter().any(|r| r.kind == BodyRangeKind::Spoiler);
-    let spans: Vec<Span> = build_rich_message_spans(msg, links, revealed).into_iter().map(|(_, s)| s).collect();
+    let spans: Vec<Span> =
+        build_rich_message_spans(msg, links, revealed, highlighted).into_iter().map(|(_, s)| s).collect();
 
     let rt = rich_text(spans).font(FontSpec::ui(13.5)).wrap().width(Shrink).on_link(Msg::OpenExternalUrl);
     if has_spoiler && !revealed {
@@ -1008,7 +1111,7 @@ fn view_rich_message_body(state: &AizuState, msg: &WireMessage) -> Element<Msg> 
     }
 }
 
-fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<Msg> {
+fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool, revealed: bool) -> Menu<Msg> {
     const SEND_EDIT_DELETE_MAX_AGE_MS: u64 = 24 * 3600 * 1000;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1036,6 +1139,26 @@ fn build_message_context_menu(msg: &WireMessage, is_note_to_self: bool) -> Menu<
     }
     if !msg.body.is_empty() {
         items.push(MenuItem::new("Copy Text", Msg::CopyMessageText(msg.body.clone())));
+    }
+    let visible_urls = collect_visible_message_urls(msg, revealed);
+    if visible_urls.len() == 1 {
+        let url = visible_urls[0].clone();
+        items.push(MenuItem::new("Open Link", Msg::OpenExternalUrl(url.clone())));
+        items.push(MenuItem::new("Copy Link", Msg::CopyLink(url)));
+    } else if visible_urls.len() > 1 {
+        let max_len = NonZeroUsize::new(48).unwrap();
+        let open_items: Vec<MenuItem<Msg>> = visible_urls
+            .iter()
+            .take(12)
+            .map(|u| MenuItem::new(aizome_kit::text::clip(u, max_len).into_owned(), Msg::OpenExternalUrl(u.clone())))
+            .collect();
+        let copy_items: Vec<MenuItem<Msg>> = visible_urls
+            .iter()
+            .take(12)
+            .map(|u| MenuItem::new(aizome_kit::text::clip(u, max_len).into_owned(), Msg::CopyLink(u.clone())))
+            .collect();
+        items.push(MenuItem::submenu(Menu::new("Open Link").items(open_items)));
+        items.push(MenuItem::submenu(Menu::new("Copy Link").items(copy_items)));
     }
     if msg.is_outgoing()
         && !msg.is_deleted
@@ -1119,7 +1242,7 @@ mod tests {
 
     /// The runs a message shows, each with what it opens.
     fn runs(msg: &WireMessage, revealed: bool) -> Vec<(String, Option<String>)> {
-        build_rich_message_spans(msg, message_links(msg), revealed)
+        build_rich_message_spans(msg, message_links(msg), revealed, false)
             .into_iter()
             .map(|(text, span)| (text, span.link.map(|l| l.to_string())))
             .collect()
@@ -1176,7 +1299,28 @@ mod tests {
         let mut msg = message("https://signal.org/a then https://signal.org/lo", vec![]);
         msg.body_incomplete = true;
         assert_eq!(message_links(&msg).iter().map(|l| l.url.as_str()).collect::<Vec<_>>(), ["https://signal.org/a"]);
+        assert_eq!(collect_visible_message_urls(&msg, false), ["https://signal.org/a"]);
         msg.body_incomplete = false;
         assert_eq!(message_links(&msg).len(), 2);
+    }
+
+    #[test]
+    fn highlighted_links_use_on_selection_and_visible_urls_hide_spoilers() {
+        let body = "Check https://sekka.computer/ and https://secret.example/";
+        let secret_start = body.find("https://secret").unwrap() as u32;
+        let secret_len = "https://secret.example/".len() as u32;
+        let msg = message(body, vec![range(secret_start, secret_len, BodyRangeKind::Spoiler)]);
+
+        assert_eq!(collect_visible_message_urls(&msg, false), ["https://sekka.computer/"]);
+        assert_eq!(
+            collect_visible_message_urls(&msg, true),
+            ["https://sekka.computer/", "https://secret.example/"]
+        );
+
+        let highlighted = build_rich_message_spans(&msg, message_links(&msg), false, true);
+        assert!(highlighted
+            .iter()
+            .filter(|(_, sp)| sp.link.is_some())
+            .all(|(_, sp)| sp.underline && sp.role == Some(Role::OnSelection)));
     }
 }

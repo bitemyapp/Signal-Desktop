@@ -697,3 +697,67 @@ fn addresses_in_messages_open_in_the_browser_from_any_of_their_lines() {
     std::fs::create_dir_all(&snap_dir).expect("create snapshot dir");
     h.save_png(w, snap_dir.join("09-links-night.png"), 2.0);
 }
+
+#[test]
+fn caption_links_open_and_copy_link_updates_clipboard() {
+    let (mut h, w) = demo_harness();
+    let cid = h.program().state.active_conversation_id.clone().expect("active chat");
+    let messages = h.program_mut().state.messages.get_mut(&cid).expect("messages");
+    let mut msg = messages.last().expect("msg").clone();
+    msg.id = "caption-link-msg".into();
+    msg.body = String::new();
+    msg.body_ranges.clear();
+    msg.quote = None;
+    msg.link_previews.clear();
+    msg.attachments = vec![aizu_protocol::WireAttachment {
+        index: 0,
+        content_type: "image/png".into(),
+        file_name: Some("shot.png".into()),
+        size: 1024,
+        width: Some(120),
+        height: Some(80),
+        caption: Some("Released at https://sekka.computer/ and https://aizome.computer/".into()),
+        is_voice_note: false,
+        duration_ms: None,
+        path: None,
+        thumbnail_path: None,
+        local_key: None,
+        version: None,
+        pending: false,
+        blur_hash: None,
+    }];
+    messages.push(msg);
+    h.send(Msg::JumpToBottom);
+    h.render(w, 1.0);
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+
+    let bubble = h.find_id(w, "msg-caption-link-msg").expect("caption bubble");
+    for url in ["https://sekka.computer/", "https://aizome.computer/"] {
+        let rect = h
+            .inspected(w)
+            .iter()
+            .flat_map(|e| e["parts"].as_array().cloned().unwrap_or_default())
+            .filter(|part| part["name"] == url)
+            .map(|part| {
+                let r: Vec<f64> = part["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+                Rect::from_origin_size((r[0], r[1]), (r[2], r[3]))
+            })
+            .find(|r| bubble.contains(r.center()))
+            .unwrap_or_else(|| panic!("caption link rect for {url}"));
+        h.move_to(w, rect.center());
+        assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+        h.platform.opened_urls.clear();
+        h.click(w, rect.center());
+        assert_eq!(h.platform.opened_urls, [url]);
+    }
+
+    h.send(Msg::CopyLink("https://sekka.computer/".into()));
+    assert_eq!(h.platform.clipboard.as_deref(), Some("https://sekka.computer/"));
+    assert!(
+        h.program()
+            .state
+            .status_banner
+            .as_ref()
+            .is_some_and(|(txt, is_err)| !is_err && txt.contains("link"))
+    );
+}

@@ -289,6 +289,7 @@ pub enum Msg {
     RemoveStagedAttachment(usize),
     DropFiles(Vec<PathBuf>),
     CopyMessageText(String),
+    CopyLink(String),
     ToggleReaction {
         message_id: String,
         emoji: String,

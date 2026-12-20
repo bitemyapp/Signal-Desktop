@@ -2972,6 +2972,10 @@ impl Program for AizuApp {
                 cx.set_clipboard_text(&t);
                 self.state.status_banner = Some(("Copied message text to clipboard.".into(), false));
             }
+            Msg::CopyLink(url) => {
+                cx.set_clipboard_text(&url);
+                self.state.status_banner = Some(("Copied link to clipboard.".into(), false));
+            }
             Msg::OpenReactionPicker(message_id) => {
                 self.state.overlay = Overlay::ReactionPicker { message_id };
             }
